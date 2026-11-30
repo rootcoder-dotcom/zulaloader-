@@ -10,6 +10,7 @@
 #include <cmath>
 #include <mutex>
 #include <cstdio>
+#include <cstdint>
 #include <algorithm>
 #include <cstdlib>
 #include "imgui.h"
@@ -1045,6 +1046,150 @@ static void cleanup()
     MH_Uninitialize();
 }
 
+/* ============ ASAMA 2: acknex entity taramasi (YALNIZCA LOG) ============
+   Cizim kodu Asama 3'e kadar YOK. Anchor'lar docs/acknex_anchors.md (Asama 1):
+     ENGINE_VARS = acknex_base + 0x243578 (0xAF4 bayt, .data, statik)
+     camera EV+0x918 (RVA 0x243E90) / me EV+0x928 / you EV+0x92C / player EV+0x9B4
+     matView EV+0xA04 (RVA 0x243F7C) / matProj EV+0xA0C (RVA 0x243F84)
+     liste basi = acknex_base + 0x265E6C (ENGINE_VARS DISINDA)
+     next = +0x04, sinif = ilk dword'un ust bayti (ent_next: 0x04/0x05 = entity)
+   KURAL: TAHMIN YOK - okunan deger oldugu gibi cheat.log'a yazilir;
+   takim/slot/health/skill yorumu log okunarak sonradan yapilir. */
+
+static bool sread(const void* p, void* out, size_t n)
+{
+    MEMORY_BASIC_INFORMATION mbi;
+    if (!p || !n) return false;
+    if (!VirtualQuery(p, &mbi, sizeof(mbi))) return false;
+    if (mbi.State != MEM_COMMIT) return false;
+    if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) return false;
+    uintptr_t b = (uintptr_t)mbi.BaseAddress;
+    if ((uintptr_t)p < b || (uintptr_t)p + n > b + mbi.RegionSize) return false;
+    memcpy(out, p, n);
+    return true;
+}
+
+static uint32_t rd32(const void* p)
+{
+    uint32_t v = 0;
+    sread(p, &v, 4);
+    return v;
+}
+
+static void hex32(const unsigned char* b, char* o, int n)
+{
+    static const char* d = "0123456789ABCDEF";
+    int j = 0;
+    for (int i = 0; i < n; i++) {
+        o[j++] = d[b[i] >> 4];
+        o[j++] = d[b[i] & 15];
+        o[j++] = (i % 8 == 7) ? '|' : ' ';
+    }
+    o[j] = 0;
+}
+
+static uint32_t g_ackHash = 0xFFFFFFFFu;
+
+static void acknex_scan(bool force)
+{
+    HMODULE hm = GetModuleHandleA("acknex.dll");
+    if (!hm) { if (force) Note("[-] acknex_scan: acknex.dll yok"); return; }
+    uint8_t* base = (uint8_t*)hm;
+
+    uint32_t camera = rd32(base + 0x243E90);
+    uint32_t me     = rd32(base + 0x243EA0);
+    uint32_t you    = rd32(base + 0x243EA4);
+    uint32_t player = rd32(base + 0x243F2C);
+    uint32_t head   = rd32(base + 0x265E6C);
+    uint32_t mn     = rd32(base + 0x265E70);
+    uint32_t mx     = rd32(base + 0x265E74);
+
+    /* degisim imzasi: liste hic degismemisse tekrar loglama (spam yok) */
+    uint32_t sig = 0, e = head;
+    for (int i = 0; i < 8 && e; i++) {
+        sig = sig * 31u + e + rd32((const void*)(uintptr_t)e);
+        uint32_t nx = rd32((const void*)(uintptr_t)(e + 4));
+        if (!nx || nx == e) break;
+        e = nx;
+    }
+    if (!force && sig == g_ackHash) {
+        /* liste degismemiS: sadece kamera acisi satiri guncellenir (10 sn'de bir) */
+        float cf[6];
+        if (camera && sread((const void*)(uintptr_t)(camera + 0x3DC), cf, sizeof(cf)))
+            Note("[acknex] cam+3DC: %8.3f %8.3f %8.3f | %8.3f %8.3f %8.3f",
+                 cf[0], cf[1], cf[2], cf[3], cf[4], cf[5]);
+        return;
+    }
+    g_ackHash = sig;
+
+    Note("[acknex] === ASAMA 2 tarama base=%p ===", (void*)base);
+    Note("[acknex] camera=%08X me=%08X you=%08X player=%08X", camera, me, you, player);
+    Note("[acknex] head=%08X arena=[%08X,%08X)", head, mn, mx);
+
+    /* view / proj matris pointer'lari (matrix = 4x4 float = 64 bayt) */
+    uint32_t matV = rd32(base + 0x243F7C);
+    uint32_t matP = rd32(base + 0x243F84);
+    float m[16];
+    if (matV && sread((const void*)(uintptr_t)matV, m, sizeof(m)))
+        Note("[acknex] matView %08X: %7.3f %7.3f %7.3f %7.3f %7.3f %7.3f %7.3f %7.3f",
+             matV, m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7]);
+    else
+        Note("[acknex] matView ptr=%08X okunamadi", matV);
+    if (matP && sread((const void*)(uintptr_t)matP, m, sizeof(m)))
+        Note("[acknex] matProj %08X: %7.3f %7.3f %7.3f %7.3f %7.3f %7.3f %7.3f %7.3f",
+             matP, m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7]);
+    else
+        Note("[acknex] matProj ptr=%08X okunamadi", matP);
+
+    /* camera objesi: pan/tilt adaylari hex'den okunacak (A8 -> RADYAN) */
+    unsigned char raw[64];
+    char hx[112];
+    if (camera && sread((const void*)(uintptr_t)camera, raw, sizeof(raw))) {
+        hex32(raw, hx, 32);      Note("[acknex] cam+0x00: %s", hx);
+        hex32(raw + 32, hx, 32); Note("[acknex] cam+0x20: %s", hx);
+        hex32(raw + 48, hx, 16); Note("[acknex] cam+0x30: %s", hx);
+        Note("[acknex] cam+0x88 = %08X", rd32((const void*)(uintptr_t)(camera + 0x88)));
+        float cf[6];
+        if (sread((const void*)(uintptr_t)(camera + 0x3DC), cf, sizeof(cf)))
+            Note("[acknex] cam+3DC aday x y z | pan tilt roll: %8.3f %8.3f %8.3f | %8.3f %8.3f %8.3f",
+                 cf[0], cf[1], cf[2], cf[3], cf[4], cf[5]);
+        else
+            Note("[acknex] cam+3DC okunamadi");
+    } else {
+        Note("[acknex] camera ptr=%08X okunamadi", camera);
+    }
+
+    /* entity listesi: en fazla 32 node */
+    int cnt = 0;
+    e = head;
+    for (int i = 0; i < 32 && e; i++) {
+        if (mn && (e < mn || e >= mx)) { Note("[-] E%d %08X arena disi - duruldu", i, e); break; }
+        uint32_t hdr = 0, nxt = 0;
+        if (!sread((const void*)(uintptr_t)e, &hdr, 4) ||
+            !sread((const void*)(uintptr_t)(e + 4), &nxt, 4)) {
+            Note("[-] E%d %08X okunamadi - duruldu", i, e);
+            break;
+        }
+        Note("E%d addr=%08X hdr=%08X cls=%u next=%08X +8=%08X +C=%08X",
+             i, e, hdr, (unsigned)(hdr >> 24), nxt,
+             rd32((const void*)(uintptr_t)(e + 8)),
+             rd32((const void*)(uintptr_t)(e + 12)));
+        if (sread((const void*)(uintptr_t)e, raw, 64)) {
+            hex32(raw, hx, 32);    Note("    +00: %s", hx);
+            hex32(raw + 32, hx, 32); Note("    +20: %s", hx);
+        }
+        /* aday obje blogu: x,y,z | pan,tilt,roll (Asama 2 - yorum log'dan yapilir) */
+        float f6[6];
+        if (sread((const void*)(uintptr_t)(e + 0x3DC), f6, sizeof(f6)))
+            Note("    +3DC: %8.3f %8.3f %8.3f | %8.3f %8.3f %8.3f",
+                 f6[0], f6[1], f6[2], f6[3], f6[4], f6[5]);
+        cnt++;
+        if (!nxt || nxt == e) break;
+        e = nxt;
+    }
+    Note("[acknex] tarama bitti: %d node", cnt);
+}
+
 static DWORD WINAPI worker(LPVOID)
 {
     /* Faz anahtari (kontrol testi): C:\zula\phase.txt
@@ -1194,9 +1339,17 @@ static DWORD WINAPI worker(LPVOID)
                    : "[!] il2_init atlandi, g_ready=1 (sadece menu)");
     }
 
-    while (!g_unload) {
-        if (!g_ready) { std::lock_guard<std::mutex> lk(g_pm); }
-        Sleep(100);
+    /* Asama 2: bir kez zorla tara, sonrasinda liste degisince tekrar tarar
+       (oyun ana menudeyken liste bos olur -> mac icinde kendiliginden loglanir). */
+    acknex_scan(true);
+
+    {
+        int t = 0;
+        while (!g_unload) {
+            if (!g_ready) { std::lock_guard<std::mutex> lk(g_pm); }
+            Sleep(100);
+            if (++t >= 100) { t = 0; acknex_scan(false); }   /* 10 sn'de bir */
+        }
     }
 
     cleanup();

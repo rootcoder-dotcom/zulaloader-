@@ -162,6 +162,18 @@ tamamlandi, --list ile dogrulandi). Motor: acknex.dll + acknexlog.dll
 Surec akisi bozulmaz: g_ready=1 + menu INSERT ile acilir, sadece
 oznitelikler kapali kalir.
 
+*** ACKNEX A8 COZUM YOLU (Asama 0+1 TAMAM, belge: docs/acknex_anchors.md) ***
+- Surum: acknex 8.4.6.1 "A8 Engine" (Gamestudio), x86/PE32 -> WOW64 ana yol.
+- Zula.exe acknex'ten yalniz `engine_open` import ediyor (Themida korumali).
+- ENGINE_VARS: acknex_base + 0x243578, boyut 0xAF4, .data icinde STATIK.
+- `camera` EV+0x918 (RVA 0x243E90), `me`(yerel oyuncu) EV+0x928,
+  `player` EV+0x9B4, `matView` EV+0xA04, `matProj` EV+0xA0C, `pd3ddev` EV+0xA9C.
+- Entity listesi (ENGINE_VARS disinda): bas `acknex_base + 0x265E6C`,
+  `next` = +0x04, ilk dword ust bayti = sinif (0x04/0x05 = entity).
+- 120 alanlik ad->offset haritasi: `C:\zula\engine_vars.txt` (dump_vars.ps1).
+- 462 export: ent_next, vec_for_ent, vec_to_screen, vec_to_angle, proc_local...
+- A8'de pan/tilt RADYAN; lite-C struct alignment 1 byte (/Zp1).
+
 Ana yol: C:\zula\offsets.ini
 - Ilk satir: ver=<GameAssembly.dll boyutu>_<ilk 8 bayt CRC>
 - dosyadaki ver degeri gecerli GameAssembly ile eslesiyorsa offset seti kullanilir

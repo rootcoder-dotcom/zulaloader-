@@ -62,6 +62,15 @@ static t_present9  g_origPresent9 = nullptr;
 static bool g_imInit = false;
 static std::mutex g_pm;
 
+/* Faz 9: yalnizca Direct3DCreate9 yakalama (log) - vtable CEVRILMEZ.
+   Yasarsa  -> suclu vtable isaretci cevirme.
+   Olurse   -> suclu hook'un kendisi (.text yamasi + erken init aninda cagri). */
+/* Mod ayarlari (ayristirma sonucu):
+   9  = log-only  -> 60 sn yasadi, vtable'a dokunulmadi  (kontrol)
+   10 = kopya vtable isaretci cevirme -> 2 kosuda da oldurdu (SUCLU)
+   11 = .text MinHook: slot adresinin kendisine hook, vtable'a DOKUNULMAZ */
+static int g_dx9mode = 11;   /* 9 = log-only, 10 = kopya vtable, 11 = .text hook */
+
 static void* g_dom = nullptr;
 static void* g_img = nullptr;
 
@@ -206,7 +215,15 @@ static std::string i2s(void* s)
 static bool il2_init()
 {
     g_ga = GetModuleHandleA("GameAssembly.dll");
-    if (!g_ga) { Note("[-] GameAssembly yok"); return false; }
+    if (!g_ga) {
+        /* bekleme dongusu 500 ms'de bir donuyor - log spam'i engelle:
+           ilk 4 deneme + her 20. deneme yazar. */
+        static int miss = 0;
+        miss++;
+        if (miss <= 4 || miss % 20 == 0)
+            Note("[-] GameAssembly yok (deneme %d/120)", miss);
+        return false;
+    }
 
     p_dg     = (t_dg)GetProcAddress(g_ga, "il2cpp_domain_get");
     p_asm   = (t_asm)GetProcAddress(g_ga, "il2cpp_domain_get_assemblies");
@@ -816,6 +833,28 @@ static void hook_device(IDirect3DDevice9* dev)
     void** vt = *(void***)dev;
     if (!vt || !vt[16] || !vt[17]) { Note("[-] dx9 device vtable okunamadi"); return; }
 
+    if (g_dx9mode == 11) {
+        /* Vtable isaretcisine DOKUNULMAZ (mod 10 bunu olduruyordu).
+           Reset(16)/Present(17) asil kodlari (.text) MinHook ile yamalanir. */
+        bool okR = false, okP = false;
+        MH_STATUS s1 = MH_CreateHook(vt[16], hk_Reset9, (LPVOID*)&g_origReset9);
+        if (s1 == MH_OK || s1 == MH_ERROR_ALREADY_CREATED)
+            { MH_STATUS e = MH_EnableHook(vt[16]); okR = (e == MH_OK || e == MH_ERROR_ENABLED); }
+        if (!okR) Note("[-] Reset .text hook kurulamadi tgt=%p rc=%d", vt[16], (int)s1);
+
+        MH_STATUS s2 = MH_CreateHook(vt[17], hk_Present9, (LPVOID*)&g_origPresent9);
+        if (s2 == MH_OK || s2 == MH_ERROR_ALREADY_CREATED)
+            { MH_STATUS e = MH_EnableHook(vt[17]); okP = (e == MH_OK || e == MH_ERROR_ENABLED); }
+        if (!okP) Note("[-] Present .text hook kurulamadi tgt=%p rc=%d", vt[17], (int)s2);
+
+        if (okR && okP) {
+            g_devHooked = true;
+            Note("[dx9] device .text hook: Reset=%p Present=%p (vtable cevrilmedi)",
+                 vt[16], vt[17]);
+        }
+        return;
+    }
+
     memcpy(g_vtDev, vt, sizeof(void*) * 64);     /* 64 slot, EndScene(42) dahil */
     g_origReset9   = (t_reset9)g_vtDev[16];
     g_origPresent9 = (t_present9)g_vtDev[17];
@@ -831,6 +870,7 @@ static HRESULT __stdcall hk_CreateDevice(IDirect3D9* d3d, UINT adapter, D3DDEVTY
                                          HWND focus, DWORD flags,
                                          D3DPRESENT_PARAMETERS* pp, IDirect3DDevice9** out)
 {
+    Note("[dx9] hk_CreateDevice GIRIS ifc=%p", (void*)d3d);   /* mod 10 ayristirmasi */
     HRESULT hr = g_origCreateDev(d3d, adapter, type, focus, flags, pp, out);
     if (SUCCEEDED(hr) && out && *out) {
         Note("[dx9] CreateDevice yakalandi dev=%p", (void*)*out);
@@ -839,11 +879,29 @@ static HRESULT __stdcall hk_CreateDevice(IDirect3D9* d3d, UINT adapter, D3DDEVTY
     return hr;
 }
 
+static void hook_text_slot(const char* tag, void* tgt, LPVOID detour, LPVOID* orig);
+
 static IDirect3D9* WINAPI hk_D3DCreate9(UINT sdk)
 {
     IDirect3D9* d3d = ((t_d3dcreate)g_createO)(sdk);
     if (d3d && !g_d3dIfc) {
         void** vt = *(void***)d3d;
+        if (g_dx9mode == 9) {
+            /* Faz 9: sadece yakalama kaniti - vtable'a dokunulmaz */
+            Note("[dx9] [faz9] Direct3DCreate9 yakalandi ifc=%p vt=%p slot16=%p (cevrilmedi)",
+                 (void*)d3d, (void*)vt, vt ? vt[16] : nullptr);
+            g_d3dIfc = d3d;
+            return d3d;
+        }
+        if (g_dx9mode == 11) {
+            /* Mod 11: vtable isaretcisine DOKUNULMAZ. Slot 16'nin isaret ettigi
+               asil CreateDevice kodu (.text) MinHook ile yamalanir - ayni
+               mekanizma Direct3DCreate9'da 60 sn guvenli kanitlanan. */
+            hook_text_slot("CreateDevice(16)", vt ? vt[16] : nullptr,
+                            (LPVOID)hk_CreateDevice, (LPVOID*)&g_origCreateDev);
+            g_d3dIfc = d3d;
+            return d3d;
+        }
         if (vt && vt[16]) {
             memcpy(g_vtD3D, vt, sizeof(void*) * 17);   /* IDirect3D9 = 17 metod */
             g_origCreateDev = (t_createdev)g_vtD3D[16];
@@ -855,6 +913,27 @@ static IDirect3D9* WINAPI hk_D3DCreate9(UINT sdk)
         }
     }
     return d3d;
+}
+
+/* Mod 11 yardimcisi: vtable slot'unun isaret ettigi asil kodu (.text) yamalar.
+   Vtable isaretcisine DOKUNMAZ (mod 10'un oldurucu hatasi).
+   Ayni hedefe ikinci kez denk gelirse ALREADY_CREATED kabul edilir. */
+static void hook_text_slot(const char* tag, void* tgt, LPVOID detour, LPVOID* orig)
+{
+    if (!tgt) { Note("[-] %s slot hedefi yok", tag); return; }
+    MH_STATUS rc = MH_CreateHook(tgt, detour, orig);
+    if (rc == MH_ERROR_ALREADY_CREATED) {
+        /* ayni hedefe ikinci halka da denk geldi; orig ilk seferde dolduruldu */
+    } else if (rc != MH_OK) {
+        Note("[-] %s .text hook olusturulamadi tgt=%p rc=%d", tag, tgt, (int)rc);
+        return;
+    }
+    rc = MH_EnableHook(tgt);
+    if (rc != MH_OK && rc != MH_ERROR_ENABLED) {   /* ikinci kez ENABLED doner */
+        Note("[-] %s .text hook aktiflestirilemedi tgt=%p rc=%d", tag, tgt, (int)rc);
+        return;
+    }
+    Note("[dx9] %s .text hook=%p (vtable cevrilmedi)", tag, tgt);
 }
 
 /* DX9Ex kullaniyorsa oyun Direct3DCreate9'u hic cagirmaz - ikinci halka.
@@ -876,7 +955,24 @@ static HRESULT WINAPI hk_D3DCreate9Ex(UINT sdk, IDirect3D9Ex** out)
 {
     HRESULT hr = ((t_d3dcreateex)g_createExO)(sdk, out);
     if (SUCCEEDED(hr) && out && *out && !g_d3dIfc) {
-        void** vt = *(void***)*out;
+        void** vt = *(void***)out ? *(void***)*out : nullptr;
+        if (g_dx9mode == 9) {
+            Note("[dx9] [faz9] Direct3DCreate9Ex yakalandi ifc=%p vt=%p slot20=%p (cevrilmedi)",
+                 (void*)*out, (void*)vt, vt ? vt[20] : nullptr);
+            g_d3dIfc = *out;
+            return hr;
+        }
+        if (g_dx9mode == 11) {
+            /* .text MinHook: CreateDeviceEx(20) + CreateDevice(16) asil kodlari
+               yamalanir (Ex arayuzu IDirect3D9'dan turer - motor hangisini
+               cagirirsa cagirsin yakalanir). */
+            hook_text_slot("CreateDevice(16)", vt ? vt[16] : nullptr,
+                            (LPVOID)hk_CreateDevice, (LPVOID*)&g_origCreateDev);
+            hook_text_slot("CreateDeviceEx(20)", vt ? vt[20] : nullptr,
+                            (LPVOID)hk_CreateDeviceEx, (LPVOID*)&g_origCreateDevEx);
+            g_d3dIfc = *out;
+            return hr;
+        }
         if (vt && vt[20]) {
             memcpy(g_vtD3DEx, vt, sizeof(void*) * 24);   /* IDirect3D9Ex = 22 metod */
             g_origCreateDevEx = (t_createdevex)g_vtD3DEx[20];

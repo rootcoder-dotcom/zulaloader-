@@ -78,6 +78,36 @@ DERLEME
    NOT: build.bat x64 sonrasi otomatik vcvars32 ile x86 (WOW64) derler;
    zula.exe 32-bit -> cheat32.dll zorunlu (machine 0x14C / PE32).
 
+DX9 HOOK TEKNIGI (kesinlesen, test edildi)
+-------------------------------------------
+Zincir: Direct3DCreate9/Ex (.text MinHook) -> CreateDevice(16) (.text MinHook)
+      -> device Reset(16)/Present(17) (.text MinHook) -> ImGui -> INSERT menu
+
+KURAL: COM nesnesinin vtable ISARETCISINI CEVIRMEK YASAK (mod 10).
+   *(void**)d3d = kopyaVtable   -> 2 kosuda da surec 1-2 sn icinde oldu
+   (ifc=00BA5AE0/00B09D20 yakalandi, 1 sn sonra 0x00000000, hk_CreateDevice
+   hic loglamadi). Muhtemel sebep: BE/oyun vtable adresini dogruluyor.
+   Dogru yontem: slot 16'nin ISARET ETTIGI adres (.text) MinHook ile yamalanir;
+   vtable tablosu ve isaretcisi DEGISMEZ. Gerekli mekanizma ayni: Direct3DCreate9
+   .text yamasi 60 sn guvenli kanitlanmisti.
+
+vtable indeksleri (d3d9.h'den sayildi, kesin):
+   IDirect3D9::CreateDevice=16, IDirect3D9Ex::CreateDeviceEx=20,
+   device Reset=16, Present=17, EndScene=42
+
+faz 9  = yalnizca yakalama + log (vtable'a dokunulmaz) -> 60 sn yasadi (kontrol)
+mod 10  = kopya vtable isaretci cevirme                -> OLDURDU (suclu)
+mod 11  = .text MinHook (aktif)                        -> tam zincir calisiyor
+
+SIGN.BAT YETKISI (kanitlandi)
+------------------------------
+sign.bat YONETICI yetkisi GEREKTIRIR:
+   elevated  -> /sm /s My ile sertifika bulunur, imzalama OK
+   normal    -> "No certificates were found" (machine store private key
+                erisimi high-integrity S-1-16-12288 ister)
+Yani run_redeploy.bat her zaman elevated calismalidir:
+   Start-Process cmd.exe -ArgumentList '/c',"...run_redeploy.bat" -Verb RunAs
+
 KULLANIM
 --------
 - INSERT: Menüyü aç/kapat
@@ -120,6 +150,18 @@ bcdedit /set testsigning on
 
 IL2CPP COZUMLEME (spec)
 -----------------------
+*** GERCEK DURUM (159 modul tam liste alindi, 30.11.2026) ***
+Oyun Unity/il2cpp KULLANMIYOR: GameAssembly.dll, UnityPlayer.dll, mono*.dll,
+il2cpp.dll, Assembly-CSharp.dll process'te HICBIRI YOK (159/159 liste
+tamamlandi, --list ile dogrulandi). Motor: acknex.dll + acknexlog.dll
++ ackphysX.dll (kendi motoru, DX9, MSVCR90 donemi).
+-> offsets.ini ver= anahtari hic eslesmeyecek; il2_init 120 denemesi
+   hep "GameAssembly yok"; yapisal yedek "exportlar eksik" (Unity'ye dayaniyor).
+-> ESP/oznitelikler icin hedef acknex motorunun bellek yapisi olmali
+   (spec disi, ayri is).
+Surec akisi bozulmaz: g_ready=1 + menu INSERT ile acilir, sadece
+oznitelikler kapali kalir.
+
 Ana yol: C:\zula\offsets.ini
 - Ilk satir: ver=<GameAssembly.dll boyutu>_<ilk 8 bayt CRC>
 - dosyadaki ver degeri gecerli GameAssembly ile eslesiyorsa offset seti kullanilir
@@ -186,11 +228,25 @@ BILINEN RISKLER
 - BattlEye nointegritychecks'i reddederse → attestation signing veya kdmapper'a geç.
 - ENJEKSIYON ZAMANLAMASI (test edildi, kritik):
     ~4 modul  (process init)  -> enjeksiyon SURECI OLDURUR (DllMain bile calismaz)
-    ~40 modul (d3d9 yok)      -> LoadLibrary(d3d11) sureci olduruyor
-    60..110 modul (d3d9 yok)  -> ENJEKSIYON PENCESI: hook d3d9 yuklenmeden
-                                 kurulur, Direct3DCreate9/Ex cagrisi yakalanir
-    119+ modul (d3d9 var)     -> guvenli ama cagri kacmis olur
+    ~40 modul (d3d9 yok)      -> ENJEKSIYON PENCESI (CANLI TEST: 40 modulde
+                                 enjeksiyon + tam DX9 zinciri guvenli, 60 sn+)
+                                 d3d9 tam 43. modulde yuklenir (liste kaniti)
+    43+ modul (d3d9 var)      -> hook kurulur ama Direct3DCreate9 cagrisi kacmis
+                                 olabilir (oyun 43-45 araliginda cagiriyor)
   test_inject bu pencereyi otomatik bekler ("pencere durumu" satiri).
+  loadLibrary ile DLL yukleme YASAK: 40 modulde LoadLibrary(d3d11) sureci
+  olduruyor -> DLL yalnizca kernel MANUEL_MAP ile girer.
+
+TANILAMA ARACLARI
+------------------
+- inject_watch.ps1   : launcher -> yeni pid -> pencere(40 modul) -> enjeksiyon
+                       -> 60 sn gozlem + crash olaylari
+- test_inject --list <pid>    : PEB32'deki TUM modul adlari (IOCTL 0x808)
+- test_inject --mod <ad> <pid>: tek modul sorgusu (why kodu + gezen adet)
+- test_inject --pid <pid>     : mevcut surece enjeksiyon (pencere bekler)
+- observe.ps1 / vtable_check.ps1 : launcher'siz gozlem / d3d9.h indeks sayimi
+- NOT: LIST_MODULES/MOD icin sürücü 0x808 ile yeniden build + redeploy
+  gerekir (run_redeploy.bat YONETICI ile; aksi halde sign "No certificates").
 - "zula kapanmaya karar verdi" (acknexlog) BE kick'i DEGIL; process ici
   crash/hatadir. WER 0x00000000 + faulting module unknown = disaridan
   TerminateProcess (dump uretilmez).

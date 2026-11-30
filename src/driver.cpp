@@ -247,6 +247,60 @@ static PVOID mod_base32(PEPROCESS proc, const WCHAR* name, ULONG* why)
     return NULL;
 }
 
+/* PEB32 listesindeki TUM modul adlarini topla (tanilama - il2cpp/unity izi).
+   wow/PEB32 belirleme mod_base32 ile ayni; yalniz ad esleme yerine hepsi
+   kopyalanir. donen: kopyalanan adet (0 = PEB32 belirlenemedi). */
+static ULONG mod_list32(PEPROCESS proc, WCHAR out[][64], ULONG maxOut, ULONG* why)
+{
+    PUCHAR wow = (PUCHAR)PsGetProcessWow64Process(PsGetCurrentProcess());
+    PUCHAR peb = NULL;
+    ULONG ldr32 = 0, head, e, guard = 0, n = 0;
+
+    if (why) *why = 1;
+    if (!wow) return 0;
+
+    /* (a) EWOW64PROCESS.Peb */
+    {
+        ULONGLONG a = 0;
+        ULONG l = 0;
+        if (uread(proc, (ULONGLONG)(ULONG_PTR)wow, &a, sizeof(a)) && plausible32(a) &&
+            uread(proc, a + 0x0C, &l, sizeof(l)) && plausible32(l)) {
+            peb = (PUCHAR)(ULONG_PTR)a;
+            ldr32 = l;
+        }
+    }
+    /* (b) wow'un kendisi PEB32 */
+    if (!peb) {
+        ULONG l = 0;
+        if (uread(proc, (ULONGLONG)(ULONG_PTR)wow + 0x0C, &l, sizeof(l)) && plausible32(l)) {
+            peb = wow;
+            ldr32 = l;
+        }
+    }
+    if (!peb) { if (why) *why = 3; return 0; }
+
+    head = ldr32 + 0x0C;
+    if (!uread(proc, head, &e, sizeof(e))) { if (why) *why = 4; return 0; }
+
+    while (e && e != head && guard++ < 512 && n < maxOut) {
+        MY_LDR_ENTRY32 ent;
+        if (!uread(proc, e, &ent, sizeof(ent))) break;
+        if (ent.BaseDllNameBuf && ent.BaseDllNameLen &&
+            ent.BaseDllNameLen < 128) {
+            WCHAR nm[64];
+            ULONG nb = ent.BaseDllNameLen & ~1u;
+            if (uread(proc, ent.BaseDllNameBuf, nm, nb)) {
+                nm[nb / 2] = 0;
+                for (ULONG i = 0; i < 64; i++) out[n][i] = nm[i];
+                n++;
+            }
+        }
+        if (!uread(proc, e, &e, sizeof(e))) break;   /* Flink */
+    }
+    if (why) *why = n ? 0 : 5;
+    return n;
+}
+
 static PVOID mod_base(PEPROCESS proc, const WCHAR* name, ULONG* why)
 {
     KAPC_STATE apc;
@@ -800,6 +854,30 @@ static NTSTATUS CC(PDEVICE_OBJECT dev, PIRP irp)
         /* Tampon HER ZAMAN geri doner: bulunamasa bile neden kodu (Pad)
            caller'a ulassin; caller Base==0 kontrolu yapar. */
         out = sizeof(ZULA_GET_MODULE);
+        ObDereferenceObject(proc);
+        break;
+    }
+
+    case IOCTL_ZULA_LIST_MODULES: {
+        ZULA_LIST_MODULES* lm;
+        if (inLen < sizeof(ZULA_LIST_MODULES) || outLen < sizeof(ZULA_LIST_MODULES)) { st = STATUS_BUFFER_TOO_SMALL; break; }
+        lm = (ZULA_LIST_MODULES*)buf;
+        RtlZeroMemory(lm->Names, sizeof(lm->Names));
+        lm->Count = 0;
+        st = PsLookupProcessByProcessId(ULongToHandle(lm->Pid), &proc);
+        if (!NT_SUCCESS(st)) break;
+        {
+            KAPC_STATE apc3;
+            ULONG why = 0, n;
+            KeStackAttachProcess(proc, &apc3);
+            if (PsGetProcessWow64Process(proc))
+                n = mod_list32(proc, lm->Names, ZULA_MAX_LIST_MODS, &why);
+            else n = 0;
+            KeUnstackDetachProcess(&apc3);
+            lm->Count = n;
+            lm->Pad = why;
+        }
+        out = sizeof(ZULA_LIST_MODULES);
         ObDereferenceObject(proc);
         break;
     }

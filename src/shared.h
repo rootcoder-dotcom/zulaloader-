@@ -9,8 +9,7 @@
 /* Cihaz adi NEDEN "zuladrv2": onceki (hatali) elle-map'lenmis kopya
    \Device\zuladrv adini tutuyor ve kdmapper ile map'lenen surec
    NtUnloadDriver ile indirilemiyor -> ad geri alinamiyor (reboot'a kadar).
-   Bu build IOCTL_ZULA_UNLOAD ekledigi icin sonraki tum iterasyonlar temiz;
-   ad bir kez tasinir, bir daha degismez. */
+   Bu build IOCTL_ZULA_UNLOAD ekledigi icin sonraki tum iterasyonlar temiz;   ad bir kez tasinir, bir daha degismez. */
 #define ZULA_DEVICE_NAME     L"\\Device\\zuladrv2"
 #define ZULA_SYMLINK_NAME    L"\\DosDevices\\zuladrv2"
 #define ZULA_WIN32_NAME      "\\\\.\\zuladrv2"
@@ -36,6 +35,11 @@
 /* gelistirme dongusu: cihaz adini birak ki kdmapper yeniden mapleyebilsin
    (elle map'lenmis surec NtUnloadDriver ile indirilemez) */
 #define IOCTL_ZULA_UNLOAD          CTL_CODE(FILE_DEVICE_UNKNOWN, 0x807, METHOD_BUFFERED, FILE_ANY_ACCESS)
+
+/* LIST_MODULES: PEB32'deki TUM modul adlarini dondur (tanilama).
+   TEST/DEBUG amaclidir - aday modul izlerini (il2cpp/unity) aramak icin. */
+#define IOCTL_ZULA_LIST_MODULES    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x808, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define ZULA_MAX_LIST_MODS 256
 
 #pragma pack(push, 8)
 
@@ -67,6 +71,15 @@ typedef struct _ZULA_GET_MODULE {
     ULONGLONG Base;
     ULONGLONG Size;
 } ZULA_GET_MODULE;
+
+/* LIST_MODULES: giris Pid+Pad, cikis Count + adlar */
+typedef struct _ZULA_LIST_MODULES {
+    ULONG     Pid;
+    ULONG     Pad;
+    ULONG     Count;                        /* out: kopyalanan adet */
+    ULONG     Resv;
+    WCHAR     Names[ZULA_MAX_LIST_MODS][64];
+} ZULA_LIST_MODULES;
 
 typedef struct _ZULA_ALLOC_MEMORY {
     ULONG     Pid;

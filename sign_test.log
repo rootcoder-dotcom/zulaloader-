@@ -1,0 +1,25 @@
+===== sign test Pzt 30.11.2026 22:27:45,06
+-- whoami /groups 
+Zorunlu Etiket\YÅksek Zorunlu DÅzey                       Label            S-1-16-12288                                                                
+-- certutil -user -store My (user store):
+-- certutil -store My (machine store):
+Issuer: CN=ZulaDev
+Subject: CN=ZulaDev
+-- signtool sign /a /sm /n ZulaDev /s My:
+The following certificate was selected:
+    Issued to: ZulaDev
+    Issued by: ZulaDev
+    Expires:   Mon Nov 24 23:42:51 2031
+    SHA1 hash: E9D0659FB29556570DFA6B07EC91C3389E532D75
+
+Done Adding Additional Store
+Successfully signed: C:\Users\Baran\Desktop\zula\build\zuladrv.sys
+
+Number of files successfully Signed: 1
+Number of warnings: 0
+Number of errors: 0
+SIGN_EXIT=0
+-- signtool sign /a /n ZulaDev (user store):
+SignTool Error: No certificates were found that met all the given criteria.
+SIGN2_EXIT=1
+===== bitti

@@ -269,6 +269,40 @@ int main(int argc, char** argv)
 
     SetConsoleOutputCP(CP_UTF8);
 
+    /* --list <pid>: PEB32'deki TUM modul adlari (il2cpp/unity izi aramak icin) */
+    if (argc > 2 && !_stricmp(argv[1], "--list")) {
+        DWORD p2 = (DWORD)atoi(argv[2]);
+        HANDLE d = open_dev();
+        if (d == INVALID_HANDLE_VALUE) { bad("cihaz yok"); return 1; }
+        ZULA_LIST_MODULES lm{}; lm.Pid = p2; lm.Pad = 0xDEAD0000u;
+        DWORD br = 0;
+        bool ok = io(d, IOCTL_ZULA_LIST_MODULES, &lm, sizeof(lm), &lm, sizeof(lm), &br);
+        CloseHandle(d);
+        if (!ok) { bad("LIST_MODULES IO"); return 1; }
+        printf("[+] modul sayisi=%lu (why=0x%08lX)\n", lm.Count, lm.Pad);
+        for (ULONG i = 0; i < lm.Count; i++)
+            printf("  %3lu  %ls\n", i, lm.Names[i]);
+        return 0;
+    }
+
+    /* --mod <ad> <pid>: serbest modul sorgusu (il2cpp/unity izi aramak icin) */
+    if (argc > 3 && !_stricmp(argv[1], "--mod")) {
+        const char* name = argv[2];
+        DWORD p2 = (DWORD)atoi(argv[3]);
+        HANDLE d = open_dev();
+        if (d == INVALID_HANDLE_VALUE) { bad("cihaz yok"); return 1; }
+        ZULA_GET_MODULE g{}; g.Pid = p2; g.Pad = 0xDEAD0000u;
+        swprintf(g.ModuleName, 63, L"%hs", name);
+        DWORD br = 0;
+        bool ok = io(d, IOCTL_ZULA_GET_MODULE, &g, sizeof(g), &g, sizeof(g), &br);
+        CloseHandle(d);
+        if (!ok) { bad("GET_MODULE IO"); return 1; }
+        if (g.Base) printf("[+] %-24s base=%llX size=%lX\n", name, g.Base, g.Size);
+        else       printf("[-] %-24s YOK (why=0x%08lX, %lu modul gezildi)\n",
+                           name, g.Pad, g.Pad >> 16);
+        return g.Base ? 0 : 1;
+    }
+
     /* --unload: cihaz adini birak (yeniden haritalama oncesi) */
     if (argc > 1 && !_stricmp(argv[1], "--unload")) {
         HANDLE d = open_dev();

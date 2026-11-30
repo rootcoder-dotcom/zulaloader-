@@ -2,6 +2,9 @@
 setlocal
 pushd "%~dp0"
 
+rem cl/link icin vcvars64 (WDK INCLUDE/LIB asagida uzerine yazilir)
+call "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" -vcvars_ver=14.44 >nul || exit /b 1
+
 echo [DRIVER] Surucu derleniyor...
 
 set WDK=C:\Program Files (x86)\Windows Kits\10

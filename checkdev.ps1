@@ -13,19 +13,24 @@ public static class DQ3 {
 if (-not ('DQ3' -as [type])) { Add-Type -TypeDefinition $dqSrc -ErrorAction SilentlyContinue }
 
 $sb = New-Object System.Text.StringBuilder 2048
-$r = [DQ3]::QueryDosDevice('zuladrv', $sb, 2048)
-if ($r -ne 0) {
-    Write-Output ("SYMLINK VAR -> " + (($sb.ToString() -split "`0")[0]))
-} else {
-    Write-Output ("SYMLINK YOK err=" + [Runtime.InteropServices.Marshal]::GetLastWin32Error())
+foreach ($dn in @('zuladrv', 'zuladrv2')) {
+    $sb.Clear() | Out-Null
+    $r = [DQ3]::QueryDosDevice($dn, $sb, 2048)
+    if ($r -ne 0) {
+        Write-Output ("SYMLINK VAR [" + $dn + "] -> " + (($sb.ToString() -split "`0")[0]))
+    } else {
+        Write-Output ("SYMLINK YOK [" + $dn + "] err=" + [Runtime.InteropServices.Marshal]::GetLastWin32Error())
+    }
 }
 
-try {
-    $fs = [IO.File]::Open('\\.\zuladrv', 'Open', 'Read', 'None')
-    $fs.Close()
-    Write-Output 'CIHAZ ACILDI'
-} catch {
-    Write-Output ("CIHAZ ACILAMADI: " + $_.Exception.InnerException.Message)
+foreach ($dn in @('zuladrv', 'zuladrv2')) {
+    try {
+        $fs = [IO.File]::Open(('\\.\' + $dn), 'Open', 'Read', 'None')
+        $fs.Close()
+        Write-Output ("CIHAZ ACILDI [" + $dn + "]")
+    } catch {
+        Write-Output ("CIHAZ ACILAMADI [" + $dn + "]: " + $_.Exception.InnerException.Message)
+    }
 }
 
 # \Device dizininde zuladrv var mi (nesne yoneticiyi tarafi)

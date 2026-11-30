@@ -1,0 +1,549 @@
+/* test_inject.cpp - WOW64 enjeksiyon zinciri kanit testi
+ *
+ * Adimlar:
+ *   1) zula.exe yoksa: MASAUSTU/Baslangic Menusu Zula.lnk -> launcher -> login
+ *      (asla dogrudan zula.exe baslatilmaz - loginsiz acilir, acilmaz)
+ *   2) cihaz ac + VERIFY_VERSION
+ *   3) GET_MODULE kernel32.dll   -> PEB32 yuruyusu dogrulamasi
+ *   4) READ_MEMORY base           -> machine 0x14C (x86) kontrolu
+ *   5) MANUAL_MAP cheat32.dll     -> base 4 GB altinda mi, entry 16 bayt
+ *   6) CREATE_THREAD entry        -> RtlCreateUserThread arguman testi
+ *   7) C:\zula\cheat.log beklenir -> [DllMain] mod=... reason=1
+ *
+ * Kullanim: test_inject.exe [--unload] [kisayol/launcher yolu]
+ * ASCII-only cikti.
+ */
+#include <Windows.h>
+#include <tlhelp32.h>
+#include <shlobj.h>
+#include <shobjidl.h>
+#include <objbase.h>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+#include "shared.h"
+
+#pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "uuid.lib")
+#pragma comment(lib, "shell32.lib")
+
+/* driver.cpp ile ayni: ZULA_READ_MEMORY.Data offseti (pack(8) -> 24) */
+#define RW_HDR FIELD_OFFSET(ZULA_READ_MEMORY, Data)
+
+static int g_fail = 0;
+
+static void ok(const char* s)  { printf("[+] %s\n", s); }
+static void bad(const char* s) { printf("[-] %s\n", s); g_fail++; }
+
+static void hexdump(const unsigned char* p, int n)
+{
+    for (int i = 0; i < n; i++) printf("%02X ", p[i]);
+    printf("\n");
+}
+
+/* GET_MODULE neden kodu (driver.cpp mod_base32) */
+static const char* why_str(unsigned w)
+{
+    static char buf[80];
+    switch (w) {
+    case 0:   return "32-bit yol: bulundu";
+    case 1:   return "PsGetProcessWow64Process NULL";
+    case 2:   return "wow adresi okunamadi";
+    case 3:   return "PEB32 belirlenemedi (Peb ve wow+0x0C ikisi de gecersiz)";
+    case 4:   return "modul listesi head okunamadi (LDR bozuk)";
+    case 5:   return "modul listesi BOS";
+    case 100: return "64-bit yol: bulundu";
+    case 101: return "64-bit yol: bulunamadi (PEB64'te yok)";
+    default:
+        if ((w & 0xFFFFu) == 6) { sprintf(buf, "listede %u modul gezildi, ad eslesmedi", w >> 16); return buf; }
+        sprintf(buf, "bilinmeyen kod 0x%X", w); return buf;
+    }
+}
+
+/* cihaz: normal ad, olmazsa GLOBALROOT yedegi */
+static HANDLE open_dev()
+{
+    HANDLE h = CreateFileA(ZULA_WIN32_NAME, GENERIC_READ | GENERIC_WRITE,
+                           0, NULL, OPEN_EXISTING, 0, NULL);
+    if (h != INVALID_HANDLE_VALUE) { printf("[+] cihaz: %s\n", ZULA_WIN32_NAME); return h; }
+    printf("[!] %s acilamadi (%lu), GLOBALROOT deneniyo\n", ZULA_WIN32_NAME, GetLastError());
+
+    h = CreateFileA(ZULA_GLOBAL_NAME, GENERIC_READ | GENERIC_WRITE,
+                    0, NULL, OPEN_EXISTING, 0, NULL);
+    if (h != INVALID_HANDLE_VALUE) { printf("[+] cihaz: %s\n", ZULA_GLOBAL_NAME); return h; }
+    printf("[-] GLOBALROOT de acilamadi (%lu)\n", GetLastError());
+    return INVALID_HANDLE_VALUE;
+}
+
+static DWORD find_pid(const char* exe)
+{
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return 0;
+    PROCESSENTRY32W pe{};
+    pe.dwSize = sizeof(pe);
+    DWORD pid = 0;
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            char name[MAX_PATH];
+            WideCharToMultiByte(CP_ACP, 0, pe.szExeFile, -1, name, MAX_PATH, NULL, NULL);
+            if (_stricmp(name, exe) == 0) { pid = pe.th32ProcessID; break; }
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return pid;
+}
+
+/* ---- launcher akisi (loader ile ayni) ----
+   ASLA dogrudan zula.exe BASLATMAZ: o loginsiz acilir ve acilmaz.
+   Kisayol (.lnk) -> zula_launcher -> login/patch -> zula.exe */
+static bool find_zula_lnk(WCHAR* out, DWORD cch)
+{
+    /* masaustu (yonlendirilmis de dahil) + Baslangic Menusu */
+    static const int csidls[] = { CSIDL_DESKTOPDIRECTORY, CSIDL_COMMON_DESKTOPDIRECTORY };
+    for (int i = 0; i < 2; i++) {
+        WCHAR p[MAX_PATH];
+        if (SUCCEEDED(SHGetFolderPathW(NULL, csidls[i], NULL, SHGFP_TYPE_CURRENT, p))) {
+            WCHAR ex[MAX_PATH];
+            _snwprintf_s(ex, MAX_PATH, _TRUNCATE, L"%s\\Zula.lnk", p);
+            if (GetFileAttributesW(ex) != INVALID_FILE_ATTRIBUTES) {
+                wcscpy_s(out, cch, ex);
+                return true;
+            }
+        }
+    }
+    static const WCHAR* roots[2] = {
+        L"%ProgramData%\\Microsoft\\Windows\\Start Menu\\Programs\\MadByte Games\\Zula.lnk",
+        L"%APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\MadByte Games\\Zula.lnk"
+    };
+    for (int i = 0; i < 2; i++) {
+        WCHAR ex[MAX_PATH];
+        if (!ExpandEnvironmentStringsW(roots[i], ex, MAX_PATH)) continue;
+        if (GetFileAttributesW(ex) != INVALID_FILE_ATTRIBUTES) {
+            wcscpy_s(out, cch, ex);
+            return true;
+        }
+    }
+    return false;
+}
+
+// Kisayol yoksa Uninstall kaydindaki InstallLocation (yedek yol)
+static bool find_install_dir(WCHAR* out, DWORD cch)
+{
+    static const WCHAR* keys[2] = {
+        L"SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\",
+        L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\"
+    };
+    for (int k = 0; k < 2; k++) {
+        HKEY h = NULL;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, keys[k], 0, KEY_READ, &h) != ERROR_SUCCESS) continue;
+        bool found = false;
+        for (DWORD idx = 0; !found; idx++) {
+            WCHAR sub[256]; DWORD slen = 256;
+            if (RegEnumKeyExW(h, idx, sub, &slen, NULL, NULL, NULL, NULL) != ERROR_SUCCESS) break;
+            HKEY s = NULL;
+            if (RegOpenKeyExW(h, sub, 0, KEY_READ, &s) != ERROR_SUCCESS) continue;
+            WCHAR disp[256]; DWORD type = 0, sz = sizeof(disp);
+            if (RegQueryValueExW(s, L"DisplayName", NULL, &type, (LPBYTE)disp, &sz) == ERROR_SUCCESS &&
+                (type == REG_SZ || type == REG_EXPAND_SZ) && wcsstr(disp, L"Zula")) {
+                WCHAR loc[MAX_PATH]; sz = sizeof(loc); type = 0;
+                if (RegQueryValueExW(s, L"InstallLocation", NULL, &type, (LPBYTE)loc, &sz) == ERROR_SUCCESS &&
+                    (type == REG_SZ || type == REG_EXPAND_SZ) && loc[0]) {
+                    wcscpy_s(out, cch, loc);
+                    found = true;
+                }
+            }
+            RegCloseKey(s);
+        }
+        RegCloseKey(h);
+        if (found) return true;
+    }
+    return false;
+}
+
+static bool find_exe_in(const WCHAR* dir, const WCHAR* pattern, WCHAR* out, DWORD cch)
+{
+    WCHAR path[MAX_PATH];
+    _snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%s\\%s", dir, pattern);
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(path, &fd);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+            _snwprintf_s(out, cch, _TRUNCATE, L"%s\\%s", dir, fd.cFileName);
+            FindClose(h);
+            return true;
+        }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return false;
+}
+
+// Kisayolu/launcher'i ac; zula.exe pid'ini bekle
+static bool launch_via_launcher(const WCHAR* overridePath, DWORD* outPid)
+{
+    WCHAR file[MAX_PATH] = L"";
+    WCHAR dir[MAX_PATH] = L"";
+
+    if (overridePath && overridePath[0]) {
+        wcscpy_s(file, MAX_PATH, overridePath);
+    } else if (find_zula_lnk(file, MAX_PATH)) {
+        // hicbir sey yapma: .lnk'yi ShellExecute acar, launcher kendi yolu bilir
+    } else {
+        WCHAR inst[MAX_PATH];
+        if (find_install_dir(inst, MAX_PATH) &&
+            (find_exe_in(inst, L"*launcher*.exe", file, MAX_PATH) ||
+             find_exe_in(inst, L"Zula*.exe", file, MAX_PATH))) {
+            wcscpy_s(dir, MAX_PATH, inst);
+        }
+    }
+    if (!file[0]) { printf("[-] Zula kisayolu/kurulumu bulunamadi\n"); return false; }
+
+    // hedefi coz ve logla (dogrulama)
+    {
+        WCHAR target[MAX_PATH] = L"";
+        CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+        IShellLinkW* sl = nullptr;
+        if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER,
+                                       IID_IShellLinkW, (void**)&sl))) {
+            IPersistFile* pf = nullptr;
+            if (SUCCEEDED(sl->QueryInterface(IID_IPersistFile, (void**)&pf))) {
+                if (SUCCEEDED(pf->Load(file, STGM_READ))) {
+                    sl->GetPath(target, MAX_PATH, NULL, SLGP_RAWPATH);
+                    sl->GetWorkingDirectory(dir, MAX_PATH);
+                }
+                pf->Release();
+            }
+            sl->Release();
+        }
+        CoUninitialize();
+        if (target[0]) {
+            char a[MAX_PATH];
+            WideCharToMultiByte(CP_ACP, 0, target, -1, a, MAX_PATH, NULL, NULL);
+            printf("[+] launcher hedefi: %s\n", a);
+        } else {
+            printf("[+] launcher hedefi cozulemedi (yine de acilacak)\n");
+        }
+    }
+
+    SHELLEXECUTEINFOW si{ sizeof(si) };
+    si.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI;
+    si.lpVerb = L"open";
+    si.lpFile = file;
+    si.lpDirectory = dir[0] ? dir : NULL;
+    si.nShow = SW_SHOWNORMAL;
+    if (!ShellExecuteExW(&si)) { printf("[-] launcher baslatilamadi: %lu\n", GetLastError()); return false; }
+    if (si.hProcess) CloseHandle(si.hProcess);
+    printf("[+] launcher acildi, zula.exe bekleniyor (5 dk)...\n");
+
+    for (int i = 0; i < 300; i++) {
+        DWORD p = find_pid(ZULA_TARGET);
+        if (p) { *outPid = p; return true; }
+        Sleep(1000);
+    }
+    printf("[-] zula.exe 5 dk icinde baslamadi\n");
+    return false;
+}
+
+static bool io(HANDLE dev, DWORD code, void* in, DWORD inLen, void* out, DWORD outLen, DWORD* retLen)
+{
+    DWORD br = 0;
+    BOOL r = DeviceIoControl(dev, code, in, inLen, out, outLen, &br, NULL);
+    if (retLen) *retLen = br;
+    if (!r) printf("    DeviceIoControl 0x%08lX basarisiz: %lu\n", code, GetLastError());
+    return r != FALSE;
+}
+
+int main(int argc, char** argv)
+{
+    /* argv[1] = istege bagli kisayol/launcher yolu (varsayilan: masaustu .lnk).
+       NOT: dogrudan zula.exe verme - loginsiz acilir, acilmaz. */
+    const char* launchPath = NULL;
+    const char* dllPath = ZULA_DLL_PATH32;
+    DWORD forcePid = 0;
+
+    if (argc > 2 && !_stricmp(argv[1], "--pid")) forcePid = (DWORD)atoi(argv[2]);
+    else if (argc > 1 && _stricmp(argv[1], "--unload")) launchPath = argv[1];
+    if (argc > 2 && !forcePid) dllPath = argv[2];
+
+    SetConsoleOutputCP(CP_UTF8);
+
+    /* --unload: cihaz adini birak (yeniden haritalama oncesi) */
+    if (argc > 1 && !_stricmp(argv[1], "--unload")) {
+        HANDLE d = open_dev();
+        if (d == INVALID_HANDLE_VALUE) return 1;
+        DWORD br = 0;
+        char b[16] = {};
+        bool r = io(d, IOCTL_ZULA_UNLOAD, b, sizeof(b), b, sizeof(b), &br);
+        DWORD e = GetLastError();
+        CloseHandle(d);
+        if (r) printf("[*] UNLOAD OK (symlink + cihaz birakildi)\n");
+        else   printf("[*] UNLOAD BASARISIZ: IoDeleteSymbolicLink Win32 hata=%lu\n", e);
+        return r ? 0 : 1;
+    }
+
+    printf("==== WOW64 enjeksiyon kanit testi ====\n");
+
+    /* --- 1) hedef surec: --pid verildiyse O kullanilir (erken enjeksiyon),
+           yoksa varsa kullan, yoksa LAUNCHER uzerinden ac --- */
+    DWORD pid = forcePid;
+    if (!pid) pid = find_pid(ZULA_TARGET);
+    if (!pid) {
+        WCHAR w[MAX_PATH] = L"";
+        if (launchPath) {
+            MultiByteToWideChar(CP_ACP, 0, launchPath, -1, w, MAX_PATH);
+        } else if (!find_zula_lnk(w, MAX_PATH)) {
+            printf("[*] masaustu/Baslangic Menusu Zula.lnk bulunamadi, kurulum kaydindan aranacak\n");
+        }
+        if (!launch_via_launcher(w[0] ? w : NULL, &pid)) {
+            bad("launcher akisi ile zula.exe baslamadi");
+            return 1;
+        }
+    }
+    printf("[+] %s pid=%lu\n", ZULA_TARGET, pid);
+    if (!pid) { bad("pid yok"); return 1; }
+
+    /* hedef WOW64 mu? */
+    {
+        BOOL wow = FALSE;
+        HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (p) { IsWow64Process(p, &wow); CloseHandle(p); }
+        printf("[+] IsWow64Process = %d (%s)\n", wow, wow ? "32-bit/WOW64 hedef" : "64-bit hedef");
+    }
+
+    /* --- 2) cihaz + surum --- */
+    HANDLE dev = open_dev();
+    if (dev == INVALID_HANDLE_VALUE) { bad("cihaz yok (driver haritali mi?)"); return 1; }
+
+    ZULA_VERIFY v{};
+    DWORD br = 0;
+    if (io(dev, IOCTL_ZULA_VERIFY_VERSION, &v, sizeof(v), &v, sizeof(v), &br) &&
+        v.Magic == ZULA_MAGIC) {
+        printf("[+] surum: 0x%08lX\n", v.Version);
+    } else {
+        bad("VERIFY_VERSION");
+        return 1;
+    }
+
+    /* --- 2b) ENJEKSIYON PENCESI (kritik zamanlama) ---
+       4 modul asamasinda enjeksiyon SURECI OLDURUYOR (kanitlandi).
+       d3d9.dll yuklendikten sonra da Direct3DCreate9 cagrisi kaciriliyor.
+       Bu yuzden enjeksiyon:  modul >= 60  VE  d3d9.dll HENUZ YOK  iken. */
+    {
+        int nmod = 0;
+        ULONGLONG d3d9 = 0;
+        for (int i = 0; i < 900; i++) {          /* en fazla 90 sn */
+            /* driver modul sayisini yalnizca modul YOKKEN Pad'e yazar;
+               d3d9 henuz yukken bu sorgu sayiyi da verir. */
+            ZULA_GET_MODULE g9{};
+            g9.Pid = pid;
+            g9.Pad = 0xDEAD0000u;
+            wcsncpy(g9.ModuleName, L"d3d9.dll", 63);
+            if (io(dev, IOCTL_ZULA_GET_MODULE, &g9, sizeof(g9), &g9, sizeof(g9), &br)) {
+                d3d9 = g9.Base;
+                if (!d3d9) nmod = (int)(g9.Pad >> 16);   /* YOK -> toplam modul */
+            }
+            if (nmod < 20 || d3d9) {
+                /* nmod henuz okunamadi (d3d9 zaten yuklu) -> alternatif sayac */
+                ZULA_GET_MODULE ga{};
+                ga.Pid = pid;
+                ga.Pad = 0xDEAD0000u;
+                wcsncpy(ga.ModuleName, L"acknex.dll", 63);
+                if (io(dev, IOCTL_ZULA_GET_MODULE, &ga, sizeof(ga), &ga, sizeof(ga), &br) && !ga.Base)
+                    nmod = (int)(ga.Pad >> 16);
+            }
+
+            if (d3d9)                     { printf("[!] d3d9 zaten yuklu (modul=%d) - cagri kacmis olabilir\n", nmod); break; }
+            if (nmod >= 40)               { printf("[+] pencere: modul=%d, d3d9 henuz YOK - enjeksiyon\n", nmod); break; }
+            if (i % 25 == 0) printf("[*] bekleme: modul=%d d3d9=henuz\n", nmod);
+            Sleep(100);
+        }
+        printf("[*] pencere durumu: modul=%d d3d9=%llX\n", nmod, d3d9);
+    }
+
+    /* --- 3) GET_MODULE (PEB32 yuruyusu) + grafik modulu anlik goruntusu --- */
+    struct { const wchar_t* n; } mods[] = {
+        { L"kernel32.dll" }, { L"ntdll.dll" }, { L"user32.dll" },
+        { L"Zula.exe" }, { L"KERNEL32.DLL" },
+        /* renderer tespiti: hangisi yuklu? */
+        { L"d3d9.dll" }, { L"d3d11.dll" }, { L"dxgi.dll" },
+        { L"d3d12.dll" }, { L"acknex.dll" }, { L"GameAssembly.dll" },
+    };
+    ULONGLONG k32 = 0;
+    printf("---- grafik modulu anlik goruntusu (PEB32) ----\n");
+    for (auto& m : mods) {
+        ZULA_GET_MODULE g{};
+        g.Pid = pid;
+        g.Pad = 0xDEAD0000u;                     /* sentinel: yazilmadiysa gorunur */
+        wcsncpy(g.ModuleName, m.n, 63);
+        if (!io(dev, IOCTL_ZULA_GET_MODULE, &g, sizeof(g), &g, sizeof(g), &br)) {
+            printf("    GET_MODULE %ls: IOCTL basarisiz (%lu)\n", m.n, GetLastError());
+            bad("IOCTL GET_MODULE");
+            continue;
+        }
+        bool gfx = (m.n[0] == L'd' || m.n[0] == L'D' || !_wcsicmp(m.n, L"dxgi.dll"));
+        if (g.Base) {
+            printf("[+] GET_MODULE %-16ls base=%llX size=%llX%s\n",
+                   m.n, g.Base, g.Size, gfx ? "   <== GRAFIK" : "");
+            if (g.Base <= 0xFFFFFFFFULL) ok("base 4 GB altinda (32-bit gecerli)");
+            else bad("base 4 GB ustu - PEB32 yuruyusu bozuk");
+            if (!_wcsicmp(m.n, L"kernel32.dll")) k32 = g.Base;
+        } else {
+            printf("    GET_MODULE %-16ls YOK  why=0x%08lX  %s%s\n",
+                   m.n, g.Pad, why_str(g.Pad), gfx ? "   (grafik: yok)" : "");
+        }
+    }
+    if (!k32) { bad("kernel32 yok - PEB32 yuruyusu calismiyor"); return 1; }
+
+    /* --- 4) machine kontrolu: hedefteki kernel32 x86 mi? --- */
+    {
+        std::vector<unsigned char> buf(RW_HDR + 512);
+        ZULA_READ_MEMORY* r = (ZULA_READ_MEMORY*)buf.data();
+        r->Pid = pid; r->Address = k32; r->Size = 512;
+        memset(r->Data, 0, 512);
+        if (io(dev, IOCTL_ZULA_READ_MEMORY, r, (DWORD)(RW_HDR + 512),
+               r, (DWORD)(RW_HDR + 512), &br) && br >= RW_HDR + 512) {
+            long lfanew = *(long*)(r->Data + 0x3C);
+            printf("[+] kernel32 ilk 16 bayt: "); hexdump(r->Data, 16);
+            if (lfanew > 0 && lfanew < 500) {
+                unsigned short m2 = *(unsigned short*)(r->Data + lfanew + 4);
+                printf("[+] e_lfanew=0x%lX machine=0x%04X\n", lfanew, m2);
+                if (m2 == 0x14C) ok("hedef modul x86 (PE32) - PEB32 yuruyusu dogru");
+                else if (m2 == 0x8664) bad("hedef modul x64 - yanlis liste okundu");
+                else printf("[?] machine=0x%04X beklenen 0x14C\n", m2);
+            } else {
+                printf("[?] e_lfanew okunamadi: %ld\n", lfanew);
+            }
+        } else {
+            bad("READ_MEMORY kernel32");
+        }
+    }
+
+    /* --- 5) manual map --- */
+    std::vector<BYTE> dll;
+    {
+        HANDLE f = CreateFileA(dllPath, GENERIC_READ, FILE_SHARE_READ, NULL,
+                               OPEN_EXISTING, 0, NULL);
+        if (f == INVALID_HANDLE_VALUE) { bad("dll okunamadi"); return 1; }
+        DWORD sz = GetFileSize(f, NULL);
+        dll.resize(sz);
+        DWORD rd = 0;
+        ReadFile(f, dll.data(), sz, &rd, NULL);
+        CloseHandle(f);
+        printf("[+] %s (%lu bayt)\n", dllPath, sz);
+    }
+
+    /* DLL verisi ONCE hedef process'e yazilir (loader ile ayni akis):
+       surucu DataVa'yi hedef baglamindan MmCopyVirtualMemory ile okur -
+       yerel tampon gosterilirse 299 (ERROR_PARTIAL_COPY) doner. */
+    /* DLL verisi ONCE hedef process'e yazilir (loader ile ayni akis):
+       surucu DataVa'yi hedef baglamindan MmCopyVirtualMemory ile okur.
+       BE user-mode VirtualAllocEx/WriteProcessMemory'yi reddeder
+       (ERROR_ACCESS_DENIED 5) -> ALLOC + WRITE IOCTL'lari ile KERNEL
+       uzerinden yazilir. */
+    ULONGLONG remote = 0;
+    {
+        ZULA_ALLOC_MEMORY a{};
+        a.Pid = pid; a.Size = dll.size(); a.Protection = PAGE_READWRITE;
+        if (!io(dev, IOCTL_ZULA_ALLOC_MEMORY, &a, sizeof(a), &a, sizeof(a), &br) || !a.Address) {
+            printf("[!] ALLOC (kernel) basarisiz: %lu\n", GetLastError());
+            bad("ALLOC_MEMORY"); return 1;
+        }
+        remote = a.Address;
+        printf("[+] kernel alloc: %p (%llu bayt)\n", (void*)(ULONG_PTR)remote,
+               (unsigned long long)dll.size());
+
+        /* WRITE tek seferde: METHOD_BUFFERED tamponu 1 MB ile sinirli -
+           parca parca yaz (256 KB) */
+        const size_t CHUNK = 256 * 1024;
+        std::vector<unsigned char> wbuf(RW_HDR + CHUNK);
+        ZULA_WRITE_MEMORY* w = (ZULA_WRITE_MEMORY*)wbuf.data();
+        for (size_t off = 0; off < dll.size(); off += CHUNK) {
+            size_t n = dll.size() - off;
+            if (n > CHUNK) n = CHUNK;
+            w->Pid = pid; w->Address = remote + off; w->Size = n;
+            memcpy(w->Data, dll.data() + off, n);
+            if (!io(dev, IOCTL_ZULA_WRITE_MEMORY, w, (DWORD)(RW_HDR + n),
+                    w, (DWORD)(RW_HDR + n), &br)) {
+                printf("[!] WRITE (kernel) offset=%llu: %lu\n",
+                       (unsigned long long)off, GetLastError());
+                bad("WRITE_MEMORY"); return 1;
+            }
+        }
+        printf("[+] dll hedefe yazildi: %p (%llu bayt, kernel)\n",
+               (void*)(ULONG_PTR)remote, (unsigned long long)dll.size());
+    }
+
+    ZULA_MANUAL_MAP m{};
+    m.Pid = pid;
+    m.DataVa = remote;
+    m.DataSize = dll.size();
+    if (!io(dev, IOCTL_ZULA_MANUAL_MAP_DLL, &m, sizeof(m), &m, sizeof(m), &br)) {
+        bad("MANUAL_MAP");
+        return 1;
+    }
+    printf("[+] map base=%llX entry=%llX size=%llX\n", m.Base, m.Entry, m.ImageSize);
+    if (m.Base == 0 || m.Base > 0xFFFFFFFFULL) bad("base 4 GB ustu/0");
+    else ok("base 4 GB altinda");
+    if (m.Entry == m.Base) bad("entry == base (entryRva okunamadi)");
+
+    /* --- entry 16 bayt oku --- */
+    {
+        std::vector<unsigned char> buf(RW_HDR + 16);
+        ZULA_READ_MEMORY* r = (ZULA_READ_MEMORY*)buf.data();
+        r->Pid = pid; r->Address = m.Entry; r->Size = 16;
+        if (io(dev, IOCTL_ZULA_READ_MEMORY, r, (DWORD)(RW_HDR + 16),
+               r, (DWORD)(RW_HDR + 16), &br) && br >= RW_HDR + 16) {
+            printf("[+] entry ilk 16 bayt: "); hexdump(r->Data, 16);
+            bool allz = true;
+            for (int i = 0; i < 16; i++) if (r->Data[i]) allz = false;
+            if (allz) bad("entry tamamen 0 - image kopyalanmadi");
+            else ok("entry kodu mevcut");
+        } else bad("READ_MEMORY entry");
+    }
+
+    /* --- 6) thread --- */
+    if (DeleteFileA("C:\\zula\\cheat.log")) printf("[*] eski cheat.log silindi\n");
+
+    ZULA_CREATE_THREAD t{};
+    t.Pid = pid;
+    t.Start = m.Entry;
+    t.Parameter = 0;          /* zula_entry parametreyi yok sayiyor (VirtualQuery) */
+    t.CreateSuspended = 0;
+    if (!io(dev, IOCTL_ZULA_CREATE_THREAD, &t, sizeof(t), NULL, 0, &br)) {
+        /* outLen 0 -> STATUS_BUFFER_TOO_SMALL donmus olabilir; tekrar out ile dene */
+        ZULA_CREATE_THREAD t2 = t;
+        DWORD br2 = 0;
+        if (!io(dev, IOCTL_ZULA_CREATE_THREAD, &t2, sizeof(t2), &t2, sizeof(t2), &br2))
+            { bad("CREATE_THREAD"); return 1; }
+    }
+    ok("thread olusturuldu (RtlCreateUserThread)");
+
+    /* --- 7) cheat.log --- */
+    printf("[*] cheat.log bekleniyor (20 sn)...\n");
+    bool found = false;
+    for (int i = 0; i < 40; i++) {
+        Sleep(500);
+        FILE* f = fopen("C:\\zula\\cheat.log", "rb");
+        if (f) {
+            char b[4096];
+            size_t n = fread(b, 1, sizeof(b) - 1, f);
+            b[n] = 0;
+            fclose(f);
+            if (n > 0) { printf("---- cheat.log ----\n%s\n-------------------\n", b); found = true; break; }
+        }
+    }
+    if (found) {
+        FILE* f = fopen("C:\\zula\\cheat.log", "rb");
+        char b[8192] = {};
+        if (f) { fread(b, 1, sizeof(b) - 1, f); fclose(f); }
+        if (strstr(b, "DllMain")) ok("DllMain cagrildi - zincir CALISIYOR");
+        else bad("cheat.log var ama DllMain kaydi yok");
+    } else {
+        bad("cheat.log olusturulmadi - entry/thread calismadi");
+    }
+
+    printf("==== %s (hata=%d) ====\n", g_fail ? "BASARISIZ" : "BASARILI", g_fail);
+    return g_fail;
+}

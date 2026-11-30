@@ -16,6 +16,10 @@ extern "C" NTSTATUS MmCopyVirtualMemory(PEPROCESS SourceProcess, PVOID SourceAdd
 
 extern "C" PPEB PsGetProcessPeb(PEPROCESS Process);
 
+/* WOW64 (32-bit) hedef tespiti: WOW64 olmayan surecte NULL doner.
+   WDK basliklari bildirmiyor; ntoskrnl export tablosunda mevcut. */
+extern "C" PVOID NTAPI PsGetProcessWow64Process(PEPROCESS Process);
+
 extern "C" NTSTATUS ZwProtectVirtualMemory(HANDLE ProcessHandle, PVOID* BaseAddress,
     PSIZE_T RegionSize, ULONG NewProtect, PULONG OldProtect);
 
@@ -47,6 +51,41 @@ typedef struct _MY_PEB_LDR {
     LIST_ENTRY InLoadOrderModuleList;
 } MY_PEB_LDR;
 
+/* ---- 32-bit (WOW64) PEB/LDR duzeni ----
+   PEB32.Ldr +0x0C; PEB_LDR_DATA32.InLoadOrderModuleList +0x0C;
+   LDR_DATA_TABLE_ENTRY32: DllBase +0x18, BaseDllName(UNICODE_STRING32) +0x2C */
+typedef struct _MY_LDR_ENTRY32 {
+    ULONG InLoadOrderLinks[2];              /* +0x00 Flink/Blink */
+    ULONG InMemoryOrderLinks[2];            /* +0x08 */
+    ULONG InInitializationOrderLinks[2];    /* +0x10 */
+    ULONG DllBase;                          /* +0x18 */
+    ULONG EntryPoint;                       /* +0x1C */
+    ULONG SizeOfImage;                      /* +0x20 */
+    USHORT FullDllNameLen;                  /* +0x24 */
+    USHORT FullDllNameMax;                  /* +0x26 */
+    ULONG FullDllNameBuf;                   /* +0x28 */
+    USHORT BaseDllNameLen;                  /* +0x2C (UNICODE_STRING32 uzunlugu, bayt) */
+    USHORT BaseDllNameMax;                  /* +0x2E */
+    ULONG BaseDllNameBuf;                   /* +0x30 */
+} MY_LDR_ENTRY32;
+
+typedef struct _MY_PEB32 {
+    UCHAR InheritedAddressSpace;            /* +0x00 */
+    UCHAR ReadImageFileExecOptions;         /* +0x01 */
+    UCHAR BeingDebugged;                    /* +0x02 */
+    UCHAR BitField;                         /* +0x03 */
+    ULONG Mutant;                           /* +0x04 */
+    ULONG ImageBaseAddress;                 /* +0x08 */
+    ULONG Ldr;                              /* +0x0C */
+} MY_PEB32;
+
+typedef struct _MY_PEB_LDR_DATA32 {
+    ULONG Length;                           /* +0x00 */
+    BOOLEAN Initialized;                    /* +0x04 */
+    ULONG SsHandle;                         /* +0x08 */
+    ULONG InLoadOrderModuleList[2];         /* +0x0C Flink/Blink (LIST_ENTRY32) */
+} MY_PEB_LDR_DATA32;
+
 typedef struct _DRV { PDEVICE_OBJECT Device; } DRV;
 
 static DRV* g_drv = NULL;
@@ -76,6 +115,19 @@ static BOOLEAN weq(const WCHAR* a, const WCHAR* b)
     return *a == *b;
 }
 
+/* UNICODE_STRING32 tamponlari null-terminated olmak zorunda degil:
+   uzunluk (bayt) ile sinirli karsilastirma */
+static BOOLEAN weqn(const WCHAR* a, ULONG bytes, const WCHAR* b)
+{
+    ULONG n = bytes / sizeof(WCHAR), i;
+    if (!a || !b) return FALSE;
+    for (i = 0; i < n; i++) {
+        if (!*b || wlwr(a[i]) != wlwr(*b)) return FALSE;
+        b++;
+    }
+    return *b == 0;
+}
+
 static NTSTATUS rw_copy(PEPROCESS proc, BOOLEAN write, PVOID local, PVOID remote, SIZE_T size)
 {
     SIZE_T done = 0;
@@ -85,16 +137,13 @@ static NTSTATUS rw_copy(PEPROCESS proc, BOOLEAN write, PVOID local, PVOID remote
     return MmCopyVirtualMemory(proc, remote, PsGetCurrentProcess(), local, size, KernelMode, &done);
 }
 
-static PVOID mod_base(PEPROCESS proc, const WCHAR* name)
+/* PEB64 modul listesi (64-bit hedef) - caller bagli durumda olmali */
+static PVOID mod_base64(const WCHAR* name)
 {
-    KAPC_STATE apc;
-    PVOID base = NULL;
-    KeStackAttachProcess(proc, &apc);
-
     /* __try YOK: kdmapper ile pool'a map edilmis image'in .pdata'si
        inverted function table'de kayitli degildir, exception dispatch
        edilemez -> bugcheck. Bunun yerine MmIsAddressValid ile acik kontrol. */
-    MY_PEB* peb = (MY_PEB*)PsGetProcessPeb(proc);
+    MY_PEB* peb = (MY_PEB*)PsGetProcessPeb(PsGetCurrentProcess());
     if (peb && MmIsAddressValid(peb)) {
         MY_PEB_LDR* ldr = (MY_PEB_LDR*)peb->Ldr;
         if (ldr && MmIsAddressValid(ldr)) {
@@ -105,12 +154,107 @@ static PVOID mod_base(PEPROCESS proc, const WCHAR* name)
                 if (!MmIsAddressValid(ent)) break;
                 if (ent->BaseDllName.Buffer && MmIsAddressValid(ent->BaseDllName.Buffer) &&
                     weq(ent->BaseDllName.Buffer, name)) {
-                    base = ent->DllBase;
-                    break;
+                    return ent->DllBase;
                 }
             }
         }
     }
+    return NULL;
+}
+
+/* Guvenli okuma: dogrudan isaretci cozme + MmIsAddressValid YOK.
+   MmIsAddressValid user adreslerinde guvenilir degil (sayfa disa cikmissa
+   FALSE doner) ve kdmapper image'inda __try exception dispatch edilemez ->
+   bozuk adres bugcheck verir. MmCopyVirtualMemory ntoskrnl'nin kendi
+   __try'i icinde calisir, bozuk adreste hata dondurur. */
+static BOOLEAN uread(PEPROCESS proc, ULONGLONG addr, PVOID dst, SIZE_T n)
+{
+    SIZE_T done = 0;
+    if (!addr || !n || addr > 0xFFFFFFFFULL) return FALSE;
+    if (!NT_SUCCESS(MmCopyVirtualMemory(proc, (PVOID)(ULONG_PTR)addr,
+                                        PsGetCurrentProcess(), dst, n,
+                                        KernelMode, &done)))
+        return FALSE;
+    return done == n;
+}
+
+/* 32-bit gosterici gibi gorunup gorunmedigi (WOW64 user adresi) */
+static BOOLEAN plausible32(ULONGLONG v)
+{
+    return v >= 0x10000ULL && v <= 0xFFFF0000ULL;
+}
+
+/* PEB32 modul listesi (WOW64 hedef) - caller bagli durumda olmali.
+   PEB32 iki yorumla denenir:
+     (a) wow = EWOW64PROCESS -> ilk 8 bayt Peb (PEB32 adresi)
+     (b) wow = PEB32'nin kendisi (bazi surumler)
+   why: 0=bulundu, 1=PsGetProcessWow64Process NULL, 2=wow okunamadi,
+        3=PEB32 belirlenemedi, 4=Liste head okunamadi,
+        5=liste bos, 6|(n<<16)=gezildi ama ad eslesmedi */
+static PVOID mod_base32(PEPROCESS proc, const WCHAR* name, ULONG* why)
+{
+    PUCHAR wow = (PUCHAR)PsGetProcessWow64Process(PsGetCurrentProcess());
+    PUCHAR peb = NULL;
+    ULONG ldr32 = 0, head, e, guard = 0, seen = 0;
+
+    if (why) *why = 1;
+    if (!wow) return NULL;
+
+    /* (a) EWOW64PROCESS.Peb */
+    {
+        ULONGLONG a = 0;
+        ULONG l = 0;
+        if (uread(proc, (ULONGLONG)(ULONG_PTR)wow, &a, sizeof(a)) && plausible32(a) &&
+            uread(proc, a + 0x0C, &l, sizeof(l)) && plausible32(l)) {
+            peb = (PUCHAR)(ULONG_PTR)a;
+            ldr32 = l;
+        }
+    }
+    /* (b) wow'un kendisi PEB32 */
+    if (!peb) {
+        ULONG l = 0;
+        if (uread(proc, (ULONGLONG)(ULONG_PTR)wow + 0x0C, &l, sizeof(l)) && plausible32(l)) {
+            peb = wow;
+            ldr32 = l;
+        }
+    }
+    if (!peb) { if (why) *why = 3; return NULL; }
+
+    /* InLoadOrderModuleList head (PEB_LDR_DATA32 +0x0C) -> ilk Flink */
+    head = ldr32 + 0x0C;
+    if (!uread(proc, head, &e, sizeof(e))) { if (why) *why = 4; return NULL; }
+
+    while (e && e != head && guard++ < 512) {
+        MY_LDR_ENTRY32 ent;
+        if (!uread(proc, e, &ent, sizeof(ent))) break;
+        seen++;
+        if (ent.DllBase && ent.BaseDllNameBuf && ent.BaseDllNameLen &&
+            ent.BaseDllNameLen < 128) {
+            WCHAR nm[64];
+            ULONG nb = ent.BaseDllNameLen & ~1u;
+            if (uread(proc, ent.BaseDllNameBuf, nm, nb)) {
+                nm[nb / 2] = 0;
+                if (weq(nm, name)) {
+                    if (why) *why = 0;
+                    return (PVOID)(ULONG_PTR)ent.DllBase;
+                }
+            }
+        }
+        if (!uread(proc, e, &e, sizeof(e))) break;   /* Flink */
+    }
+    /* 5 = liste bos, 6 = gezildi ama eslesmedi (adet ust 16 bitte) */
+    if (why) *why = seen ? (6u | ((seen & 0xFFFFu) << 16)) : 5u;
+    return NULL;
+}
+
+static PVOID mod_base(PEPROCESS proc, const WCHAR* name, ULONG* why)
+{
+    KAPC_STATE apc;
+    PVOID base;
+
+    KeStackAttachProcess(proc, &apc);
+    if (PsGetProcessWow64Process(proc)) base = mod_base32(proc, name, why);
+    else { base = mod_base64(name); if (why) *why = base ? 100u : 101u; }
     KeUnstackDetachProcess(&apc);
     return base;
 }
@@ -149,10 +293,10 @@ static PVOID name_mod(PEPROCESS proc, const char* name)
         }
     }
 
-    if (wprefix(w, L"api-ms-win-crt-"))  return mod_base(proc, L"ucrtbase.dll");
-    if (wprefix(w, L"api-ms-win-core-rtlsupport-")) return mod_base(proc, L"ntdll.dll");
-    if (wprefix(w, L"api-ms-win-core-")) return mod_base(proc, L"kernelbase.dll");
-    return mod_base(proc, w);
+    if (wprefix(w, L"api-ms-win-crt-"))  return mod_base(proc, L"ucrtbase.dll", NULL);
+    if (wprefix(w, L"api-ms-win-core-rtlsupport-")) return mod_base(proc, L"ntdll.dll", NULL);
+    if (wprefix(w, L"api-ms-win-core-")) return mod_base(proc, L"kernelbase.dll", NULL);
+    return mod_base(proc, w, NULL);
 }
 
 /* Export tablosundan fonksiyon bul; forwarder'lari recursive cozer */
@@ -167,9 +311,22 @@ static PVOID find_export(PEPROCESS proc, PVOID base, const char* name, ULONG ord
 
     if (!base || depth > 4) return NULL;
 
-    nt = RtlImageNtHeader(base);
-    if (!nt) return NULL;
-    ed = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    /* RtlImageNtHeader PE32 gorselde de 64-bite tip dondurur; DataDirectory
+       offseti PE32'de +96, PE32+'ta +112 -> magic ile dallan, 32-bit dalda
+       her zaman PIMAGE_NT_HEADERS32 uzerinden oku. */
+    {
+        PUCHAR p = (PUCHAR)base;
+        PIMAGE_DOS_HEADER dos;
+        if (!MmIsAddressValid(p)) return NULL;
+        dos = (PIMAGE_DOS_HEADER)p;
+        if (dos->e_magic != IMAGE_DOS_SIGNATURE) return NULL;
+        nt = (PIMAGE_NT_HEADERS)(p + dos->e_lfanew);
+        if (!MmIsAddressValid(nt) || nt->Signature != IMAGE_NT_SIGNATURE) return NULL;
+    }
+    if (nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC)
+        ed = &((PIMAGE_NT_HEADERS32)nt)->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    else
+        ed = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
     if (!ed->Size) return NULL;
 
     exp = (PIMAGE_EXPORT_DIRECTORY)((PUCHAR)base + ed->VirtualAddress);
@@ -227,15 +384,95 @@ static NTSTATUS do_alloc(PEPROCESS proc, ULONGLONG size, ULONG prot, PULONGLONG 
     sz = (SIZE_T)size;
 
     KeStackAttachProcess(proc, &apc);
-    st = ZwAllocateVirtualMemory(ZwCurrentProcess(), &base, 0, &sz, MEM_COMMIT | MEM_RESERVE, prot);
+
+    if (PsGetProcessWow64Process(proc)) {
+        /* WOW64 hedef: 32-bit isaretçiler 4 GB'i astirmamali (IAT/reloc
+           truncate olur). Ilk bos bolgeyi dusuk adreslerde dene; DLL'in
+           ImageBase'i (0x10000000) ilk tercih -> delta 0, reloc gerekmez. */
+        static const ULONG hints[] = { 0x10000000, 0x08000000, 0x20000000,
+                                       0x30000000, 0x40000000, 0x60000000 };
+        ULONG h;
+        st = STATUS_NO_MEMORY;
+        for (h = 0; h < sizeof(hints) / sizeof(hints[0]) && !base; h++) {
+            PVOID a = (PVOID)(ULONG_PTR)hints[h];
+            SIZE_T s = sz;
+            if (NT_SUCCESS(ZwAllocateVirtualMemory(ZwCurrentProcess(), &a, 0, &s,
+                                                    MEM_COMMIT | MEM_RESERVE, prot))) {
+                base = a;
+                st = STATUS_SUCCESS;
+            }
+        }
+        if (!base) {
+            /* son sans: isaretci vermeden dene; 4 GB ustu cikarsa serbest birak */
+            PVOID a = NULL;
+            SIZE_T s = sz;
+            st = ZwAllocateVirtualMemory(ZwCurrentProcess(), &a, 0, &s,
+                                         MEM_COMMIT | MEM_RESERVE, prot);
+            if (NT_SUCCESS(st)) {
+                if ((ULONGLONG)(ULONG_PTR)a <= 0xFFFFFFFFULL - (ULONGLONG)sz) {
+                    base = a;
+                } else {
+                    SIZE_T z = 0;
+                    PVOID zp = a;
+                    ZwFreeVirtualMemory(ZwCurrentProcess(), &zp, &z, MEM_RELEASE);
+                    st = STATUS_NO_MEMORY;
+                }
+            }
+        }
+    } else {
+        st = ZwAllocateVirtualMemory(ZwCurrentProcess(), &base, 0, &sz, MEM_COMMIT | MEM_RESERVE, prot);
+    }
+
     KeUnstackDetachProcess(&apc);
 
-    if (NT_SUCCESS(st)) *out = (ULONGLONG)base;
+    if (NT_SUCCESS(st)) *out = (ULONGLONG)(ULONG_PTR)base;
     return st;
+}
+
+/* LIST_ENTRY32 cikar (Flink->Blink = Blink, Blink->Flink = Flink) */
+static void unlink32_node(ULONG node)
+{
+    ULONG fl = *(ULONG*)(ULONG_PTR)node;
+    ULONG bl = *(ULONG*)(ULONG_PTR)(node + 4);
+    if (!fl || !bl) return;
+    if (!MmIsAddressValid((PVOID)(ULONG_PTR)fl) ||
+        !MmIsAddressValid((PVOID)(ULONG_PTR)bl)) return;
+    *(ULONG*)(ULONG_PTR)(fl + 4) = bl;
+    *(ULONG*)(ULONG_PTR)bl = fl;
+}
+
+/* PEB32 listesinden cikar (WOW64 hedef) - caller bagli durumda olmali */
+static void unlink32(PVOID image)
+{
+    PUCHAR wow = (PUCHAR)PsGetProcessWow64Process(PsGetCurrentProcess());
+    PUCHAR peb, ldr;
+    ULONG head, e, img, guard = 0;
+
+    if (!wow || !MmIsAddressValid(wow)) return;
+    peb = *(PUCHAR*)wow;
+    if (!peb || !MmIsAddressValid(peb)) return;
+    ldr = (PUCHAR)(ULONG_PTR)*(ULONG*)(peb + 0x0C);   /* PEB32.Ldr 4 bayt */
+    if (!ldr || !MmIsAddressValid(ldr)) return;
+
+    img = (ULONG)(ULONG_PTR)image;
+    head = (ULONG)(ULONG_PTR)(ldr + 0x0C);
+    e = *(ULONG*)(ldr + 0x0C);
+    while (e && e != head && guard++ < 512 && MmIsAddressValid((PVOID)(ULONG_PTR)e)) {
+        MY_LDR_ENTRY32* ent = (MY_LDR_ENTRY32*)(ULONG_PTR)e;
+        if (ent->DllBase == img) {
+            unlink32_node(e + 0x00);   /* InLoadOrder */
+            unlink32_node(e + 0x08);   /* InMemoryOrder */
+            unlink32_node(e + 0x10);   /* InInitializationOrder */
+            return;
+        }
+        e = *(ULONG*)(ULONG_PTR)e;
+    }
 }
 
 static void unlink(PVOID image)
 {
+    if (PsGetProcessWow64Process(PsGetCurrentProcess())) { unlink32(image); return; }
+
     MY_PEB* peb = (MY_PEB*)PsGetProcessPeb(PsGetCurrentProcess());
     if (!peb || !peb->Ldr) return;
     MY_PEB_LDR* ldr = (MY_PEB_LDR*)peb->Ldr;
@@ -259,8 +496,12 @@ static NTSTATUS map_dll(ZULA_MANUAL_MAP* m)
     NTSTATUS st;
     KAPC_STATE apc;
     PIMAGE_NT_HEADERS nt;
+    PIMAGE_NT_HEADERS32 nt32;
     PIMAGE_SECTION_HEADER sec;
     ULONG i, nsec;
+    BOOLEAN pe32 = FALSE;
+    ULONG hdrSize = 0, entryRva = 0;
+    ULONGLONG imageBase = 0;
 
     st = PsLookupProcessByProcessId(ULongToHandle(m->Pid), &proc);
     if (!NT_SUCCESS(st)) return st;
@@ -288,10 +529,34 @@ static NTSTATUS map_dll(ZULA_MANUAL_MAP* m)
 
     nt = RtlImageNtHeader(kbuf);
     if (!nt) { st = STATUS_INVALID_IMAGE_FORMAT; goto out; }
-    if (nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) { st = STATUS_INVALID_IMAGE_FORMAT; goto out; }
 
-    size = nt->OptionalHeader.SizeOfImage;
-    if (size < nt->OptionalHeader.SizeOfHeaders || size > 0x10000000) { st = STATUS_INVALID_IMAGE_FORMAT; goto out; }
+    /* mimari eslesmesi: WOW64 hedef <-> PE32, digeri <-> PE32+ */
+    {
+        USHORT magic = nt->OptionalHeader.Magic;
+        if (magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC) pe32 = TRUE;
+        else if (magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC) pe32 = FALSE;
+        else { st = STATUS_INVALID_IMAGE_FORMAT; goto out; }
+    }
+    if (pe32 != (PsGetProcessWow64Process(proc) != NULL)) {
+        st = STATUS_INVALID_IMAGE_FORMAT;   /* x86 DLL x64 surece, tersi olmaz */
+        goto out;
+    }
+
+    /* SizeOfImage/SizeOfHeaders/AddressOfEntryPoint offsetleri ayni olsa da
+       32-bit dalda her yerde PIMAGE_NT_HEADERS32 uzerinden okunur */
+    nt32 = (PIMAGE_NT_HEADERS32)nt;
+    if (pe32) {
+        size      = nt32->OptionalHeader.SizeOfImage;
+        hdrSize   = nt32->OptionalHeader.SizeOfHeaders;
+        imageBase = nt32->OptionalHeader.ImageBase;
+        entryRva  = nt32->OptionalHeader.AddressOfEntryPoint;
+    } else {
+        size      = nt->OptionalHeader.SizeOfImage;
+        hdrSize   = nt->OptionalHeader.SizeOfHeaders;
+        imageBase = nt->OptionalHeader.ImageBase;
+        entryRva  = nt->OptionalHeader.AddressOfEntryPoint;
+    }
+    if (size < hdrSize || size > 0x10000000) { st = STATUS_INVALID_IMAGE_FORMAT; goto out; }
 
     st = do_alloc(proc, size, PAGE_EXECUTE_READWRITE, (PULONGLONG)&base);
     if (!NT_SUCCESS(st)) goto out;
@@ -302,8 +567,8 @@ static NTSTATUS map_dll(ZULA_MANUAL_MAP* m)
        nt kbuf uzerinde. */
     KeStackAttachProcess(proc, &apc);
     {
-        RtlCopyMemory(base, kbuf, nt->OptionalHeader.SizeOfHeaders);
-        sec = IMAGE_FIRST_SECTION(nt);
+        RtlCopyMemory(base, kbuf, hdrSize);
+        sec = IMAGE_FIRST_SECTION(nt);   /* SizeOfOptionalHeader kullanir, guvenli */
         nsec = nt->FileHeader.NumberOfSections;
         for (i = 0; i < nsec; i++) {
             if (!sec[i].SizeOfRawData) continue;
@@ -313,10 +578,12 @@ static NTSTATUS map_dll(ZULA_MANUAL_MAP* m)
                           min(sec[i].SizeOfRawData, sec[i].Misc.VirtualSize));
         }
 
-        /* relocations */
+        /* relocations: PE32+ -> IMAGE_REL_BASED_DIR64, PE32 -> HIGHLOW(3) */
         {
-            PIMAGE_DATA_DIRECTORY rd = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
-            ULONGLONG delta = (ULONGLONG)base - nt->OptionalHeader.ImageBase;
+            PIMAGE_DATA_DIRECTORY rd = pe32
+                ? &nt32->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC]
+                : &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
+            ULONGLONG delta = (ULONGLONG)(ULONG_PTR)base - imageBase;
             if (rd->Size && delta) {
                 PIMAGE_BASE_RELOCATION rel = (PIMAGE_BASE_RELOCATION)((PUCHAR)base + rd->VirtualAddress);
                 ULONG guard = 0;
@@ -324,9 +591,14 @@ static NTSTATUS map_dll(ZULA_MANUAL_MAP* m)
                     ULONG cnt = (rel->SizeOfBlock - sizeof(IMAGE_BASE_RELOCATION)) / sizeof(USHORT);
                     PUSHORT ent = (PUSHORT)(rel + 1);
                     for (i = 0; i < cnt; i++) {
-                        if ((ent[i] >> 12) == IMAGE_REL_BASED_DIR64) {
+                        USHORT t = (USHORT)(ent[i] >> 12);
+                        if (t == IMAGE_REL_BASED_ABSOLUTE) continue;      /* dolgu kaydi */
+                        if (t == IMAGE_REL_BASED_DIR64 && !pe32) {
                             PULONGLONG f = (PULONGLONG)((PUCHAR)base + rel->VirtualAddress + (ent[i] & 0xFFF));
                             *f += delta;
+                        } else if (t == IMAGE_REL_BASED_HIGHLOW && pe32) {
+                            PULONG f = (PULONG)((PUCHAR)base + rel->VirtualAddress + (ent[i] & 0xFFF));
+                            *f += (ULONG)delta;
                         }
                     }
                     rel = (PIMAGE_BASE_RELOCATION)((PUCHAR)rel + rel->SizeOfBlock);
@@ -334,37 +606,59 @@ static NTSTATUS map_dll(ZULA_MANUAL_MAP* m)
             }
         }
 
-        /* imports (forwarder + api-set cozumlemeli) */
+        /* imports (forwarder + api-set cozumlemeli; PE32'de thunk 4 bayt,
+           ordinal bayti 0x80000000) */
         {
-            PIMAGE_DATA_DIRECTORY id = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+            PIMAGE_DATA_DIRECTORY id = pe32
+                ? &nt32->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT]
+                : &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
             if (id->Size) {
                 PIMAGE_IMPORT_DESCRIPTOR d = (PIMAGE_IMPORT_DESCRIPTOR)((PUCHAR)base + id->VirtualAddress);
                 for (; d->Name; d++) {
                     PVOID mod;
-                    PIMAGE_THUNK_DATA oft, ft;
 
                     mod = name_mod(proc, (const char*)((PUCHAR)base + d->Name));
                     if (!mod) continue;
 
-                    oft = (PIMAGE_THUNK_DATA)((PUCHAR)base + (d->OriginalFirstThunk ? d->OriginalFirstThunk : d->FirstThunk));
-                    ft = (PIMAGE_THUNK_DATA)((PUCHAR)base + d->FirstThunk);
+                    if (pe32) {
+                        PIMAGE_THUNK_DATA32 oft = (PIMAGE_THUNK_DATA32)((PUCHAR)base +
+                            (d->OriginalFirstThunk ? d->OriginalFirstThunk : d->FirstThunk));
+                        PIMAGE_THUNK_DATA32 ft = (PIMAGE_THUNK_DATA32)((PUCHAR)base + d->FirstThunk);
 
-                    for (; oft->u1.AddressOfData; oft++, ft++) {
-                        PVOID fn;
-                        if (IMAGE_SNAP_BY_ORDINAL(oft->u1.Ordinal)) {
-                            fn = find_export(proc, mod, NULL, (ULONG)IMAGE_ORDINAL(oft->u1.Ordinal), 0);
-                        } else {
-                            PIMAGE_IMPORT_BY_NAME ibn = (PIMAGE_IMPORT_BY_NAME)((PUCHAR)base + oft->u1.AddressOfData);
-                            fn = find_export(proc, mod, (const char*)ibn->Name, 0, 0);
+                        for (; oft->u1.AddressOfData; oft++, ft++) {
+                            PVOID fn;
+                            if (IMAGE_SNAP_BY_ORDINAL32(oft->u1.Ordinal)) {
+                                fn = find_export(proc, mod, NULL, (ULONG)IMAGE_ORDINAL32(oft->u1.Ordinal), 0);
+                            } else {
+                                PIMAGE_IMPORT_BY_NAME ibn = (PIMAGE_IMPORT_BY_NAME)((PUCHAR)base + oft->u1.AddressOfData);
+                                fn = find_export(proc, mod, (const char*)ibn->Name, 0, 0);
+                            }
+                            if (fn) ft->u1.Function = (ULONG)(ULONG_PTR)fn;
                         }
-                        if (fn) ft->u1.Function = (ULONG_PTR)fn;
+                    } else {
+                        PIMAGE_THUNK_DATA oft = (PIMAGE_THUNK_DATA)((PUCHAR)base +
+                            (d->OriginalFirstThunk ? d->OriginalFirstThunk : d->FirstThunk));
+                        PIMAGE_THUNK_DATA ft = (PIMAGE_THUNK_DATA)((PUCHAR)base + d->FirstThunk);
+
+                        for (; oft->u1.AddressOfData; oft++, ft++) {
+                            PVOID fn;
+                            if (IMAGE_SNAP_BY_ORDINAL(oft->u1.Ordinal)) {
+                                fn = find_export(proc, mod, NULL, (ULONG)IMAGE_ORDINAL(oft->u1.Ordinal), 0);
+                            } else {
+                                PIMAGE_IMPORT_BY_NAME ibn = (PIMAGE_IMPORT_BY_NAME)((PUCHAR)base + oft->u1.AddressOfData);
+                                fn = find_export(proc, mod, (const char*)ibn->Name, 0, 0);
+                            }
+                            if (fn) ft->u1.Function = (ULONG_PTR)fn;
+                        }
                     }
                 }
             }
         }
 
-        /* TLS callbacks */
-        {
+        /* TLS: WOW64 (x86) hedefte callback'ler 32-bit koddur; kernel'den
+           yanlis arguman/stack ile cagirmak yerine init DllMain'e birakilir
+           (cheat.dll'de __declspec(thread) yok -> TLS dizini bos beklenir). */
+        if (!pe32) {
             PIMAGE_DATA_DIRECTORY td = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS];
             if (td->Size) {
                 PIMAGE_TLS_DIRECTORY tls = (PIMAGE_TLS_DIRECTORY)((PUCHAR)base + td->VirtualAddress);
@@ -405,13 +699,13 @@ static NTSTATUS map_dll(ZULA_MANUAL_MAP* m)
     /* PEB unlink + header silme */
     KeStackAttachProcess(proc, &apc);
     unlink(base);
-    RtlZeroMemory(base, nt->OptionalHeader.SizeOfHeaders);
+    RtlZeroMemory(base, hdrSize);
     KeUnstackDetachProcess(&apc);
 
     KeInvalidateAllCaches();
 
-    m->Base = (ULONGLONG)base;
-    m->Entry = (ULONGLONG)base + nt->OptionalHeader.AddressOfEntryPoint;
+    m->Base = (ULONGLONG)(ULONG_PTR)base;
+    m->Entry = (ULONGLONG)(ULONG_PTR)base + entryRva;
     m->ImageSize = size;
 
 out:
@@ -486,12 +780,27 @@ static NTSTATUS CC(PDEVICE_OBJECT dev, PIRP irp)
         g->ModuleName[63] = 0;
         st = PsLookupProcessByProcessId(ULongToHandle(g->Pid), &proc);
         if (!NT_SUCCESS(st)) break;
-        g->Base = (ULONGLONG)mod_base(proc, g->ModuleName);
-        ObDereferenceObject(proc);
-        if (!g->Base) { st = STATUS_NOT_FOUND; break; }
-        nt = RtlImageNtHeader((PVOID)g->Base);
-        g->Size = nt ? nt->OptionalHeader.SizeOfImage : 0;
+        g->Base = (ULONGLONG)mod_base(proc, g->ModuleName, &g->Pad);
+        if (g->Base) {
+            /* NT header'i HEDEF baglaminda oku: 32-bit modul adresi (orn.
+               0x76xxxxxx) loader baglaminda eslesmemistir - baglamsiz okuma
+               kdmapper'da (__try yok) bugcheck verir. SizeOfImage offseti
+               PE32/PE32+ aynidir (+56). */
+            KAPC_STATE apc2;
+            KeStackAttachProcess(proc, &apc2);
+            nt = RtlImageNtHeader((PVOID)g->Base);
+            g->Size = nt ? nt->OptionalHeader.SizeOfImage : 0;
+            KeUnstackDetachProcess(&apc2);
+        } else {
+            g->Size = 0;
+            /* STATUS_SUCCESS bilincli: hata durumunda I/O manager tamponu
+               geri kopyalamayabilir; neden kodu (Pad) caller'a ulasmasin.
+               Caller Base==0 gorunce "bulunamadi" diye yorumlar. */
+        }
+        /* Tampon HER ZAMAN geri doner: bulunamasa bile neden kodu (Pad)
+           caller'a ulassin; caller Base==0 kontrolu yapar. */
         out = sizeof(ZULA_GET_MODULE);
+        ObDereferenceObject(proc);
         break;
     }
 
@@ -535,6 +844,21 @@ static NTSTATUS CC(PDEVICE_OBJECT dev, PIRP irp)
         m = (ZULA_MANUAL_MAP*)buf;
         st = map_dll(m);
         if (NT_SUCCESS(st)) out = sizeof(ZULA_MANUAL_MAP);
+        break;
+    }
+
+    case IOCTL_ZULA_UNLOAD: {
+        /* cihaz adini ve symlink'i birak; handle'lar kapatinca govde de gider.
+           Eski image havuzda kalir (kernel'e zarari yok) - yalnizca gelistirme
+           amaclidir, boylece kdmapper yeniden mapleyebilir.
+           Donus: IoDeleteSymbolicLink'in NTSTATUS'u (caller loglar). */
+        UNICODE_STRING lnk;
+        RtlInitUnicodeString(&lnk, ZULA_SYMLINK_NAME);
+        st = IoDeleteSymbolicLink(&lnk);
+        if (g_drv && g_drv->Device) {
+            IoDeleteDevice(g_drv->Device);
+            g_drv->Device = NULL;
+        }
         break;
     }
 
@@ -624,14 +948,34 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING reg)
     RtlInitUnicodeString(&link, ZULA_SYMLINK_NAME);
 
     st = IoCreateDevice(drv, 0, &dev, FILE_DEVICE_UNKNOWN, FILE_DEVICE_SECURE_OPEN, FALSE, &g_drv->Device);
+    if (st == STATUS_OBJECT_NAME_COLLISION) {
+        /* Bir onceki instance'in cihaz nesnesi kalmis (handle acikken
+           IoDeleteDevice adi hemen serbest birakmaz). Bul, sil, tekrar dene. */
+        PFILE_OBJECT fo = NULL;
+        PDEVICE_OBJECT oldDev = NULL;
+        if (NT_SUCCESS(IoGetDeviceObjectPointer(&dev, FILE_READ_ATTRIBUTES, &fo, &oldDev))) {
+            IoDeleteDevice(oldDev);
+            if (fo) ObDereferenceObject(fo);
+            st = IoCreateDevice(drv, 0, &dev, FILE_DEVICE_UNKNOWN, FILE_DEVICE_SECURE_OPEN,
+                                FALSE, &g_drv->Device);
+        }
+        if (!NT_SUCCESS(st)) { ExFreePoolWithTag(g_drv, TAG); g_drv = NULL;
+                               return STATUS_OBJECT_NAME_COLLISION; }  /* 0xC0000035 */
+    }
     if (!NT_SUCCESS(st)) { ExFreePoolWithTag(g_drv, TAG); g_drv = NULL; return st; }
 
     st = IoCreateSymbolicLink(&link, &dev);
+    if (st == STATUS_OBJECT_NAME_COLLISION) {
+        /* Onceki instance'in symlink'i kalmis olabilir (unload sirasinda
+           silinemeyen orphan link). Sil ve tekrar dene. */
+        IoDeleteSymbolicLink(&link);
+        st = IoCreateSymbolicLink(&link, &dev);
+    }
     if (!NT_SUCCESS(st)) {
         IoDeleteDevice(g_drv->Device);
         ExFreePoolWithTag(g_drv, TAG);
         g_drv = NULL;
-        return st;
+        return STATUS_OBJECT_NAME_EXISTS;      /* 0xC000003A -> symlink tarafinda kaldi */
     }
 
     for (i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; i++) drv->MajorFunction[i] = CC;

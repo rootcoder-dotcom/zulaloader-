@@ -1,6 +1,5 @@
 #include <Windows.h>
-#include <d3d11.h>
-#include <dxgi.h>
+#include <d3d9.h>
 #include <vector>
 #include <string>
 #include <map>
@@ -11,13 +10,16 @@
 #include <cmath>
 #include <mutex>
 #include <cstdio>
+#include <algorithm>
+#include <cstdlib>
 #include "imgui.h"
 #include "imgui_impl_win32.h"
-#include "imgui_impl_dx11.h"
+#include "imgui_impl_dx9.h"
 #include "MinHook.h"
 
-#pragma comment(lib, "d3d11.lib")
-#pragma comment(lib, "dxgi.lib")
+/* Oyun renderer'i acknex.dll -> Direct3DCreate9 (DX9).
+   d3d11/dxgi hic import edilmiyor; DX11 yolu tamamen silindi. */
+#pragma comment(lib, "d3d9.lib")
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
 
@@ -26,13 +28,37 @@ static bool g_open = false, g_ready = false, g_unload = false, g_keyWait = false
 static std::string g_log;
 static HWND g_wnd = nullptr;
 static WNDPROC g_origProc = nullptr;
-static ID3D11Device* g_dev = nullptr;
-static ID3D11DeviceContext* g_ctx = nullptr;
-static ID3D11RenderTargetView* g_rtv = nullptr;
-static void* g_presentT = nullptr, *g_presentO = nullptr;
-static void* g_resizeT = nullptr, *g_resizeO = nullptr;
-using t_present = HRESULT (__stdcall*)(IDXGISwapChain*, UINT, UINT);
-using t_resize  = HRESULT (__stdcall*)(IDXGISwapChain*, UINT, UINT, UINT, UINT);
+
+/* --- DX9 zinciri ---
+   Direct3DCreate9 (MinHook, .text'e tek yama) -> IDirect3D9 yakalanir
+   -> kopya vtable + CreateDevice(16) isaretcisi cevrilir
+   -> oyunun device'i yakalanir
+   -> device kopya vtable + Present(17)/Reset(16) cevrilir (cihaz .text'ine dokunulmaz) */
+static IDirect3D9*       g_d3dIfc = nullptr;
+static IDirect3DDevice9* g_dev9 = nullptr;
+static void* g_createT = nullptr;                 /* Direct3DCreate9 (MinHook hedefi) */
+static void* g_createO = nullptr;
+static void* g_createExT = nullptr;               /* Direct3DCreate9Ex (DX9Ex kullaniyorsa) */
+static void* g_createExO = nullptr;
+static void* g_vtD3D[32] = { 0 };                 /* IDirect3D9 kopya vtable */
+static void* g_vtD3DEx[24] = { 0 };               /* IDirect3D9Ex kopya vtable */
+static void* g_vtDev[64] = { 0 };                 /* IDirect3DDevice9 kopya vtable */
+static bool  g_devHooked = false;
+
+using t_d3dcreate = IDirect3D9* (WINAPI*)(UINT);
+using t_d3dcreateex = HRESULT (WINAPI*)(UINT, IDirect3D9Ex**);
+using t_createdev = HRESULT (__stdcall*)(IDirect3D9*, UINT, D3DDEVTYPE, HWND, DWORD,
+                                         D3DPRESENT_PARAMETERS*, IDirect3DDevice9**);
+using t_createdevex = HRESULT (__stdcall*)(IDirect3D9Ex*, UINT, D3DDEVTYPE, HWND, DWORD,
+                                           D3DPRESENT_PARAMETERS*, D3DDISPLAYMODEEX*,
+                                           IDirect3DDevice9Ex**);
+using t_reset9  = HRESULT (__stdcall*)(IDirect3DDevice9*, D3DPRESENT_PARAMETERS*);
+using t_present9 = HRESULT (__stdcall*)(IDirect3DDevice9*, const RECT*, const RECT*,
+                                        HWND, const RGNDATA*);
+static t_createdev g_origCreateDev = nullptr;
+static t_createdevex g_origCreateDevEx = nullptr;
+static t_reset9    g_origReset9 = nullptr;
+static t_present9  g_origPresent9 = nullptr;
 static bool g_imInit = false;
 static std::mutex g_pm;
 
@@ -59,6 +85,12 @@ using t_static = void* (*)(void*);
 using t_class = void* (*)(void*, void*);
 using t_str = void* (*)(void*);
 using t_nstr = void* (*)(void*);
+using t_imgName = const char* (*)(void*);
+using t_parent = void* (*)(void*);
+using t_fldIter = void* (*)(void*, void**);
+using t_fName = const char* (*)(void*);
+using t_fOff = size_t (*)(void*);
+using t_fStat = void (*)(void*, void*);
 
 static t_dg p_dg = nullptr;
 static t_asm p_asm = nullptr;
@@ -82,10 +114,22 @@ static t_static p_static = nullptr;
 static t_class p_class = nullptr;
 static t_str p_str = nullptr;
 static t_nstr p_nstr = nullptr;
+static t_imgName p_imgName = nullptr;
+static t_parent p_parent = nullptr;
+static t_fldIter p_fields = nullptr;
+static t_fName p_fName = nullptr;
+static t_fOff p_fOff = nullptr;
+static t_fStat p_fStat = nullptr;
 
-struct Off { uintptr_t off = 0; int kind = 0; };
+/* 1 sinif / 5 alan / 1 liste (spec) */
+struct Offs {
+    uintptr_t speed = 0, recoil = 0, ammo = 0, team = 0, health = 0, list = 0;
+    void* cls = nullptr;        /* cozulen tek aday */
+    void* listField = nullptr;  /* liste alaninin field objesi (static okuma) */
+    bool fromIni = false;
+};
 
-static Off g_off;
+static Offs g_off;
 static std::vector<void*> g_images;
 static std::map<std::string, void*> g_classes;
 static std::vector<void*> g_players;
@@ -182,6 +226,16 @@ static bool il2_init()
     p_class = (t_class)GetProcAddress(g_ga, "il2cpp_object_get_class");
     p_str   = (t_str)GetProcAddress(g_ga, "il2cpp_string_new");
     p_nstr  = (t_nstr)GetProcAddress(g_ga, "il2cpp_object_new");
+
+    /* resolve() icin: alan listesi + statik/instance deger + image adi */
+    p_imgName = (t_imgName)GetProcAddress(g_ga, "il2cpp_image_get_name");
+    p_parent  = (t_parent)GetProcAddress(g_ga, "il2cpp_class_get_parent");
+    p_fields  = (t_fldIter)GetProcAddress(g_ga, "il2cpp_class_get_fields");
+    p_fName   = (t_fName)GetProcAddress(g_ga, "il2cpp_field_get_name");
+    p_fOff    = (t_fOff)GetProcAddress(g_ga, "il2cpp_field_get_offset");
+    p_fStat   = (t_fStat)GetProcAddress(g_ga, "il2cpp_field_static_get_value");
+    if (!p_fields || !p_fName || !p_fOff)
+        Note("[-] alan exportlari eksik (class_get_fields/field_get_name/field_get_offset)");
 
     if (!p_dg || !p_asm || !p_aimg || !p_clsCnt || !p_clsAt || !p_clsImg || !p_tname || !p_nspace) {
         Note("[-] il2cpp exportlari eksik");
@@ -318,37 +372,304 @@ static void cfg_load()
     }
 }
 
-static void resolve()
+/* ===================== resolve() =====================
+   Spec: "sigin ama gercek" - 1 sinif, 5 alan, 1 liste.
+   Ana yol : C:\zula\offsets.ini
+             ilk satir: ver=<GameAssembly.dll boyutu>_<ilk 8 bayt CRC32>
+             sonrasi : key=value (speed/recoil/ammo/team/health/list, hex)
+   Yedek  : Assembly-CSharp icinde yapisa tarama - MonoBehaviour
+             soyundan gelen en yuksek skorlu TEK aday; ilk 3 aday loglanir.
+   Yasaklar(spec): imza ile il2cpp fonksiyonu aramak YOK,
+             alan basina runtime_invoke YOK, surum icin sabit offset YOK,
+             tick icerisinden cagri YOK (sadece menu butonu + enjeksiyon 1 kez). */
+
+static const char* OFFS_INI = "C:\\zula\\offsets.ini";
+
+/* ilk 8 bayt CRC32 (tablosuz, kucuk) */
+static unsigned crc32_8(const unsigned char* p, unsigned n)
 {
-    /* alan offset'leri il2cpp uzerinden henuz cozulmedi; buton ile yeniden denenir */
-    g_off = Off{};
-    g_local = nullptr;
-    Note("[*] resolve: alan listesi bos (stub)");
+    unsigned c = 0xFFFFFFFFu;
+    for (unsigned i = 0; i < n; i++) {
+        c ^= p[i];
+        for (int k = 0; k < 8; k++)
+            c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1u)));
+    }
+    return ~c;
 }
 
+/* surum anahtari: "<GameAssembly.dll boyutu>_<ilk 8 bayt CRC>" */
+static bool ga_version(char* out, unsigned cap)
+{
+    WCHAR path[MAX_PATH] = {};
+    if (!g_ga || !GetModuleFileNameW(g_ga, path, MAX_PATH)) return false;
+    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER sz = {};
+    GetFileSizeEx(h, &sz);
+    unsigned char b[8] = {};
+    DWORD rd = 0;
+    BOOL ok = ReadFile(h, b, 8, &rd, NULL);
+    CloseHandle(h);
+    if (!ok || rd != 8) return false;
+    sprintf_s(out, cap, "%llu_%08X", (unsigned long long)sz.QuadPart, crc32_8(b, 8));
+    return true;
+}
+
+static std::string lc(const char* s)
+{
+    std::string r = s ? s : "";
+    for (auto& c : r) if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+    return r;
+}
+
+/* kullanici adrese guvenli okuma (kendi surecimiz) */
+static bool vok(const void* p, size_t n)
+{
+    if (!p) return false;
+    MEMORY_BASIC_INFORMATION m = {};
+    if (!VirtualQuery(p, &m, sizeof(m))) return false;
+    if (m.State != MEM_COMMIT) return false;
+    if (m.Protect & (PAGE_NOACCESS | PAGE_GUARD)) return false;
+    return (uintptr_t)p + n <= (uintptr_t)m.BaseAddress + m.RegionSize;
+}
+
+/* 6 slot: 5 alan + 1 liste */
+static const char* const SLOT_TOK[6][3] = {
+    { "speed",     "movespeed",  "runspeed" },   /* hiz */
+    { "recoil",    "kick",       "spread"   },   /* geri tasma */
+    { "ammo",      "bullet",     "magazine" },   /* mermi */
+    { "team",      "teamid",     "teamno"   },   /* takim */
+    { "health",    "hp",         "healthp"  },   /* can */
+    { "players",   "playerlist", "list"     },   /* liste */
+};
+
+/* sinif alanlarini tara: kac slot doluyor? out[] = slot basina offset */
+static int score_cls(void* cls, uintptr_t* out)
+{
+    for (int i = 0; i < 6; i++) out[i] = 0;
+    if (!cls || !p_fields || !p_fName || !p_fOff) return 0;
+
+    int got = 0;
+    void* it = nullptr;
+    while (void* f = p_fields(cls, &it)) {
+        const char* nm = p_fName(f);
+        if (!nm) continue;
+        std::string n = lc(nm);
+        for (int s = 0; s < 6; s++) {
+            if (out[s]) continue;
+            for (int t = 0; t < 3; t++) {
+                const char* tk = SLOT_TOK[s][t];
+                if (!tk) continue;
+                /* kisa token sadece birebir (hp "shop" ile eslesmesin) */
+                bool hit = (strlen(tk) <= 3) ? (n == tk)
+                                             : (n.find(tk) != std::string::npos);
+                if (hit) { out[s] = (uintptr_t)p_fOff(f); got++; break; }
+            }
+        }
+    }
+    return got;
+}
+
+/* MonoBehaviour soyunden geliyorsa +2 */
+static int mb_bonus(void* cls)
+{
+    if (!p_parent || !p_tname) return 0;
+    for (int i = 0; i < 6 && cls; i++) {
+        const char* n = p_tname(cls);
+        if (n && !strcmp(n, "MonoBehaviour")) return 2;
+        cls = p_parent(cls);
+    }
+    return 0;
+}
+
+/* yapisa yedek: Assembly-CSharp -> en yuksek skorlu TEK aday */
+static bool resolve_structural()
+{
+    if (!p_clsCnt || !p_clsAt || !p_imgName || !p_fields) {
+        Note("[-] yapisa tarama icin exportlar eksik");
+        return false;
+    }
+
+    std::vector<void*> imgs;
+    for (void* img : g_images) {
+        const char* n = p_imgName(img);
+        if (n && lc(n).find("assembly-csharp") != std::string::npos)
+            imgs.push_back(img);
+    }
+    if (imgs.empty()) { Note("[-] Assembly-CSharp image yok"); return false; }
+
+    struct Cand { void* cls; int score; std::string name; };
+    std::vector<Cand> top;
+
+    for (void* img : imgs) {
+        size_t n = p_clsCnt(img);
+        for (size_t i = 0; i < n; i++) {
+            void* cls = p_clsAt(img, i);
+            if (!cls) continue;
+            uintptr_t off[6];
+            int sc = score_cls(cls, off);
+            if (sc < 3) continue;                 /* yarim aday alinmaz */
+            sc += mb_bonus(cls);
+            Cand c;
+            c.cls = cls;
+            c.score = sc;
+            c.name = (p_tname && p_tname(cls)) ? p_tname(cls) : "?";
+            top.push_back(c);
+        }
+    }
+    if (top.empty()) { Note("[-] aday sinif bulunamadi (skor<3)"); return false; }
+
+    std::partial_sort(top.begin(), top.begin() + (top.size() < 3 ? top.size() : 3),
+                      top.end(), [](const Cand& a, const Cand& b) {
+                          return a.score > b.score;
+                      });
+    size_t ntop = top.size() < 3 ? top.size() : 3;
+    for (size_t i = 0; i < ntop; i++)
+        Note("[*] aday #%u: %s skor=%d", (unsigned)(i + 1), top[i].name.c_str(), top[i].score);
+
+    /* TEK aday: en yuksek skorlu */
+    uintptr_t off[6];
+    int sc = score_cls(top[0].cls, off);
+    if (sc < 3) { Note("[-] en iyi aday da zayif"); return false; }
+
+    g_off.speed  = off[0];
+    g_off.recoil = off[1];
+    g_off.ammo   = off[2];
+    g_off.team   = off[3];
+    g_off.health = off[4];
+    g_off.list   = off[5];
+    g_off.cls    = top[0].cls;
+
+    /* liste field objesi (static okuma icin) - ilk bulunan liste alani */
+    if (g_off.list && p_fields && p_fName) {
+        void* it = nullptr;
+        while (void* f = p_fields(top[0].cls, &it)) {
+            const char* nm = p_fName(f);
+            if (!nm) continue;
+            std::string n = lc(nm);
+            if (n.find("players") != std::string::npos ||
+                n.find("playerlist") != std::string::npos || n == "list") {
+                g_off.listField = f;
+                break;
+            }
+        }
+    }
+
+    Note("[+] tek aday: %s (speed=%p recoil=%p ammo=%p team=%p health=%p list=%p)",
+         top[0].name.c_str(), (void*)g_off.speed, (void*)g_off.recoil,
+         (void*)g_off.ammo, (void*)g_off.team, (void*)g_off.health, (void*)g_off.list);
+    return true;
+}
+
+static void resolve()
+{
+    g_off = Offs{};
+    g_local = nullptr;
+
+    /* --- ana yol: offsets.ini (surum anahtari eslesmeli) --- */
+    char ver[64] = {};
+    bool iniOk = false;
+    if (ga_version(ver, sizeof(ver))) {
+        std::ifstream f(OFFS_INI);
+        if (f) {
+            std::string line;
+            if (std::getline(f, line)) {
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                if (line.rfind("ver=", 0) == 0 && line.substr(4) == ver) {
+                    struct { const char* k; uintptr_t* d; } mp[] = {
+                        {"speed", &g_off.speed},   {"recoil", &g_off.recoil},
+                        {"ammo",  &g_off.ammo},    {"team",   &g_off.team},
+                        {"health",&g_off.health},  {"list",   &g_off.list},
+                    };
+                    int filled = 0;
+                    while (std::getline(f, line)) {
+                        if (!line.empty() && line.back() == '\r') line.pop_back();
+                        if (line.empty() || line[0] == '#') continue;
+                        size_t eq = line.find('=');
+                        if (eq == std::string::npos) continue;
+                        std::string k = line.substr(0, eq);
+                        for (auto& m : mp)
+                            if (k == m.k) {
+                                *m.d = (uintptr_t)strtoull(line.c_str() + eq + 1, nullptr, 0);
+                                filled++;
+                            }
+                    }
+                    iniOk = filled > 0;
+                }
+            }
+        }
+    }
+
+    if (iniOk) {
+        g_off.fromIni = true;
+        Note("[+] offsets.ini eslesti (ver=%s)", ver);
+        return;
+    }
+
+    /* --- yedek: yapisa cozum --- */
+    Note("[-] offset seti eski, yapisal cozum");
+    if (resolve_structural())
+        Note("[+] yapisa cozum tamam (1 sinif/5 alan/1 liste)");
+    else
+        Note("[-] yapisa cozum de basarisiz (menu acilir, oznitelikler kapali)");
+}
+
+/* oyuncu listesi (1 liste): statik deger ya da g_local+off -> dizi.
+   Il2CppArray 32-bit: obj(8) + bounds(4) + max_length(+0x0C) + veri(+0x10).
+   List<T> ise: obj(8) + _items(+0x08) -> tekrar dizi gibi okunur. */
 static void gather()
 {
-    /* oyuncu listesi il2cpp uzerinden henuz toplanmiyor */
+    static bool logged = false;
     g_players.clear();
+    if (!g_ready || !g_off.list) return;
+
+    void* arr = nullptr;
+    if (g_off.listField && p_fStat) {
+        p_fStat(g_off.listField, &arr);              /* statik liste */
+    } else if (g_local) {
+        void* slot = (char*)g_local + g_off.list;    /* instance alan */
+        if (vok(slot, sizeof(void*))) arr = *(void**)slot;
+    }
+    if (!vok(arr, 0x10)) return;
+
+    unsigned len = *(unsigned*)((char*)arr + 0x0C);
+    const void* data = (char*)arr + 0x10;
+    if (!len || len > 512 || !vok(data, (size_t)len * sizeof(void*))) {
+        /* List<T> yorumu: _items (+0x08) -> dizi */
+        void* items = *(void**)((char*)arr + 0x08);
+        if (!vok(items, 0x10)) return;
+        len = *(unsigned*)((char*)items + 0x0C);
+        data = (char*)items + 0x10;
+        if (!len || len > 512 || !vok(data, (size_t)len * sizeof(void*))) return;
+    }
+
+    void** els = (void**)data;
+    for (unsigned i = 0; i < len; i++)
+        if (vok(els[i], sizeof(void*))) g_players.push_back(els[i]);
+
+    if (!logged) {
+        logged = true;
+        Note("[+] liste: %u ogelik, %llu gecerli", len, (unsigned long long)g_players.size());
+    }
 }
 
 static void speed()
 {
-    if (!g_off.off || !g_local) return;
+    if (!g_off.speed || !g_local) return;
     float v = cfg.speed ? cfg.speedVal : 1.f;
-    *(float*)((char*)g_local + g_off.off) = v;
+    *(float*)((char*)g_local + g_off.speed) = v;
 }
 
 static void no_recoil()
 {
-    if (!g_off.off || !g_local) return;
-    *(float*)((char*)g_local + g_off.off) = 0.f;
+    if (!g_off.recoil || !g_local) return;
+    *(float*)((char*)g_local + g_off.recoil) = 0.f;
 }
 
 static void ammo_fix()
 {
-    if (!g_off.off || !g_local) return;
-    *(int*)((char*)g_local + g_off.off) = 999;
+    if (!g_off.ammo || !g_local) return;
+    *(int*)((char*)g_local + g_off.ammo) = 999;
 }
 
 static void aim()
@@ -437,140 +758,344 @@ static LRESULT __stdcall hk_proc(HWND h, UINT msg, WPARAM w, LPARAM l)
     return CallWindowProcW(g_origProc, h, msg, w, l);
 }
 
-static HRESULT __stdcall hk_resize(IDXGISwapChain* sc, UINT w, UINT h, UINT fmt, UINT flags)
+/* --- DX9 hook zinciri (kopya vtable) ---
+   Cihazin .text'ine dokunulmaz: yalnizca nesnenin ilk isaretcisi kendi
+   kopyamiza cevrilir. Indeksler d3d9.h'den sayildi:
+   IDirect3D9::CreateDevice = 16, device: Reset = 16, Present = 17,
+   EndScene = 42. */
+
+static HRESULT __stdcall hk_Reset9(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS* pp)
 {
-    if (g_rtv) { g_rtv->Release(); g_rtv = nullptr; }
-    if (g_ctx) g_ctx->OMSetRenderTargets(0, nullptr, nullptr);
-    return ((t_resize)g_resizeO)(sc, w, h, fmt, flags);
+    if (g_imInit) ImGui_ImplDX9_InvalidateDeviceObjects();
+    HRESULT hr = g_origReset9(dev, pp);
+    if (SUCCEEDED(hr) && g_imInit) ImGui_ImplDX9_CreateDeviceObjects();
+    return hr;
 }
 
-static HRESULT __stdcall hk_present(IDXGISwapChain* sc, UINT sync, UINT flags)
+static HRESULT __stdcall hk_Present9(IDirect3DDevice9* dev, const RECT* src, const RECT* dst,
+                                     HWND wnd, const RGNDATA* dirty)
 {
     if (!g_imInit) {
-        if (SUCCEEDED(sc->GetDevice(__uuidof(ID3D11Device), (void**)&g_dev))) {
-            g_dev->GetImmediateContext(&g_ctx);
+        g_dev9 = dev;
 
-            DXGI_SWAP_CHAIN_DESC d{};
-            sc->GetDesc(&d);
-            g_wnd = d.OutputWindow;
+        /* pencere: GetCreationParameters -> hFocusWindow */
+        D3DDEVICE_CREATION_PARAMETERS cp{};
+        if (SUCCEEDED(dev->GetCreationParameters(&cp)) && cp.hFocusWindow) g_wnd = cp.hFocusWindow;
+        if (!g_wnd) g_wnd = wnd;
 
+        if (g_wnd)
             g_origProc = (WNDPROC)SetWindowLongPtrA(g_wnd, GWLP_WNDPROC, (LONG_PTR)hk_proc);
 
-            IMGUI_CHECKVERSION();
-            ImGui::CreateContext();
-            ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
-            ImGui::StyleColorsDark();
-            ImGui_ImplWin32_Init(g_wnd);
-            ImGui_ImplDX11_Init(g_dev, g_ctx);
-
-            g_imInit = true;
-        }
-    }
-
-    if (!g_imInit) return ((t_present)g_presentO)(sc, sync, flags);
-
-    if (!g_rtv) {
-        ID3D11Texture2D* bb = nullptr;
-        if (SUCCEEDED(sc->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&bb)) && bb) {
-            g_dev->CreateRenderTargetView(bb, nullptr, &g_rtv);
-            bb->Release();
-        }
+        IMGUI_CHECKVERSION();
+        ImGui::CreateContext();
+        ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
+        ImGui::StyleColorsDark();
+        ImGui_ImplWin32_Init(g_wnd);
+        ImGui_ImplDX9_Init(dev);
+        g_imInit = true;
+        Note("[dx9] ImGui hazir - oyunun Present'i yakalandi");
     }
 
     if (g_open) tick();
 
-    ImGui_ImplDX11_NewFrame();
+    ImGui_ImplDX9_NewFrame();
     ImGui_ImplWin32_NewFrame();
     ImGui::NewFrame();
     if (g_ready) esp();
     menu();
     ImGui::Render();
+    ImGui_ImplDX9_RenderDrawData(ImGui::GetDrawData());
 
-    if (g_rtv) {
-        g_ctx->OMSetRenderTargets(1, &g_rtv, nullptr);
-        ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
-    }
-
-    return ((t_present)g_presentO)(sc, sync, flags);
+    return g_origPresent9(dev, src, dst, wnd, dirty);
 }
 
-static bool init_dx11()
+static void hook_device(IDirect3DDevice9* dev)
 {
-    WNDCLASSEXA wc{ sizeof(wc) };
-    wc.lpfnWndProc = DefWindowProcA;
-    wc.hInstance = GetModuleHandleA(nullptr);
-    wc.lpszClassName = "zula_dummy";
-    RegisterClassExA(&wc);
+    if (g_devHooked || !dev) return;
 
-    HWND w = CreateWindowExA(0, wc.lpszClassName, "zula", WS_OVERLAPPEDWINDOW,
-                             0, 0, 100, 100, nullptr, nullptr, wc.hInstance, nullptr);
-    if (!w) { Note("[-] dummy pencere"); return false; }
+    void** vt = *(void***)dev;
+    if (!vt || !vt[16] || !vt[17]) { Note("[-] dx9 device vtable okunamadi"); return; }
 
-    DXGI_SWAP_CHAIN_DESC sd{};
-    sd.BufferCount = 1;
-    sd.BufferDesc.Width = 100;
-    sd.BufferDesc.Height = 100;
-    sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    sd.BufferDesc.RefreshRate.Numerator = 60;
-    sd.BufferDesc.RefreshRate.Denominator = 1;
-    sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    sd.OutputWindow = w;
-    sd.SampleDesc.Count = 1;
-    sd.Windowed = TRUE;
-    sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+    memcpy(g_vtDev, vt, sizeof(void*) * 64);     /* 64 slot, EndScene(42) dahil */
+    g_origReset9   = (t_reset9)g_vtDev[16];
+    g_origPresent9 = (t_present9)g_vtDev[17];
+    g_vtDev[16] = (void*)hk_Reset9;
+    g_vtDev[17] = (void*)hk_Present9;
 
-    ID3D11Device* dev = nullptr;
-    ID3D11DeviceContext* ctx = nullptr;
-    IDXGISwapChain* sc = nullptr;
+    *(void**)dev = g_vtDev;                       /* isaretci cevrildi, .text'e dokunulmadi */
+    g_devHooked = true;
+    Note("[dx9] device vtable cevrildi (Reset=16 Present=17)");
+}
 
-    if (FAILED(D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0,
-            nullptr, 0, D3D11_SDK_VERSION, &sd, &sc, &dev, nullptr, &ctx))) {
-        Note("[-] D3D11 cihazi olusmadi");
-        return false;
+static HRESULT __stdcall hk_CreateDevice(IDirect3D9* d3d, UINT adapter, D3DDEVTYPE type,
+                                         HWND focus, DWORD flags,
+                                         D3DPRESENT_PARAMETERS* pp, IDirect3DDevice9** out)
+{
+    HRESULT hr = g_origCreateDev(d3d, adapter, type, focus, flags, pp, out);
+    if (SUCCEEDED(hr) && out && *out) {
+        Note("[dx9] CreateDevice yakalandi dev=%p", (void*)*out);
+        hook_device(*out);
+    }
+    return hr;
+}
+
+static IDirect3D9* WINAPI hk_D3DCreate9(UINT sdk)
+{
+    IDirect3D9* d3d = ((t_d3dcreate)g_createO)(sdk);
+    if (d3d && !g_d3dIfc) {
+        void** vt = *(void***)d3d;
+        if (vt && vt[16]) {
+            memcpy(g_vtD3D, vt, sizeof(void*) * 17);   /* IDirect3D9 = 17 metod */
+            g_origCreateDev = (t_createdev)g_vtD3D[16];
+            g_vtD3D[16] = (void*)hk_CreateDevice;
+            *(void**)d3d = g_vtD3D;
+            g_d3dIfc = d3d;
+            Note("[dx9] Direct3DCreate9 yakalandi ifc=%p -> CreateDevice(16) cevrildi",
+                 (void*)d3d);
+        }
+    }
+    return d3d;
+}
+
+/* DX9Ex kullaniyorsa oyun Direct3DCreate9'u hic cagirmaz - ikinci halka.
+   IDirect3D9Ex::CreateDeviceEx = 20 (d3d9.h'den sayildi). */
+static HRESULT __stdcall hk_CreateDeviceEx(IDirect3D9Ex* d3d, UINT adapter, D3DDEVTYPE type,
+                                           HWND focus, DWORD flags,
+                                           D3DPRESENT_PARAMETERS* pp, D3DDISPLAYMODEEX* fs,
+                                           IDirect3DDevice9Ex** out)
+{
+    HRESULT hr = g_origCreateDevEx(d3d, adapter, type, focus, flags, pp, fs, out);
+    if (SUCCEEDED(hr) && out && *out) {
+        Note("[dx9] CreateDeviceEx yakalandi dev=%p", (void*)*out);
+        hook_device(*out);
+    }
+    return hr;
+}
+
+static HRESULT WINAPI hk_D3DCreate9Ex(UINT sdk, IDirect3D9Ex** out)
+{
+    HRESULT hr = ((t_d3dcreateex)g_createExO)(sdk, out);
+    if (SUCCEEDED(hr) && out && *out && !g_d3dIfc) {
+        void** vt = *(void***)*out;
+        if (vt && vt[20]) {
+            memcpy(g_vtD3DEx, vt, sizeof(void*) * 24);   /* IDirect3D9Ex = 22 metod */
+            g_origCreateDevEx = (t_createdevex)g_vtD3DEx[20];
+            g_vtD3DEx[20] = (void*)hk_CreateDeviceEx;
+            *(void**)*out = g_vtD3DEx;
+            g_d3dIfc = *out;
+            Note("[dx9] Direct3DCreate9Ex yakalandi ifc=%p -> CreateDeviceEx(20) cevrildi",
+                 (void*)*out);
+        }
+    }
+    return hr;
+}
+
+static bool init_dx9()
+{
+    static bool tried = false;
+    if (tried) return false;
+    tried = true;
+
+    Note("[dx9] 1/3 d3d9.dll");
+    HMODULE d3d9 = LoadLibraryA("d3d9.dll");
+    if (!d3d9) { Note("[-] d3d9.dll yuklenemedi hata=%lu", GetLastError()); return false; }
+
+    g_createT = (void*)GetProcAddress(d3d9, "Direct3DCreate9");
+    if (!g_createT) { Note("[-] Direct3DCreate9 export yok"); return false; }
+    Note("[dx9] 2/3 Direct3DCreate9=%p hook olusturuluyor", g_createT);
+
+    /* .text'e tek yama: bu export'un kopya-vtable ile kacirilmasi mumkun degil
+       (global islev). Faz 5'te MinHook yamasi guvenli kanitlandi. */
+    if (MH_CreateHook(g_createT, hk_D3DCreate9, &g_createO) != MH_OK) {
+        Note("[-] Direct3DCreate9 hook olusturulamadi"); return false;
+    }
+    if (MH_EnableHook(g_createT) != MH_OK) {
+        Note("[-] Direct3DCreate9 hook aktiflestirilemedi"); return false;
     }
 
-    void** vt = *(void***)sc;
-    g_presentT = vt[8];
-    g_resizeT = vt[13];
+    /* DX9Ex: oyun Direct3DCreate9'u hic cagiriyor olabilir - ikinci halka. */
+    g_createExT = (void*)GetProcAddress(d3d9, "Direct3DCreate9Ex");
+    if (g_createExT) {
+        if (MH_CreateHook(g_createExT, hk_D3DCreate9Ex, &g_createExO) == MH_OK &&
+            MH_EnableHook(g_createExT) == MH_OK) {
+            Note("[dx9] 4/4 Direct3DCreate9Ex=%p da hooklandi", g_createExT);
+        } else {
+            Note("[!] Direct3DCreate9Ex hook kurulamadi (devam edilir)");
+            g_createExT = nullptr;
+        }
+    } else {
+        Note("[dx9] Direct3DCreate9Ex export YOK");
+    }
 
-    if (MH_CreateHook(g_presentT, hk_present, &g_presentO) != MH_OK) { Note("[-] present hook"); return false; }
-    if (MH_CreateHook(g_resizeT, hk_resize, &g_resizeO) != MH_OK) { Note("[-] resize hook"); return false; }
-    MH_EnableHook(g_presentT);
-    MH_EnableHook(g_resizeT);
-
-    ctx->Release();
-    dev->Release();
-    sc->Release();
-    Note("[+] hooklar kuruldu");
+    Note("[dx9] hook aktif - oyunun Direct3DCreate9/Ex cagrisi bekleniyor");
     return true;
 }
 
 static void cleanup()
 {
-    if (g_wnd && g_origProc) SetWindowLongPtrA(g_wnd, GWLP_WNDPROC, (LONG_PTR)g_origProc);
-    if (g_presentT) MH_DisableHook(g_presentT);
-    if (g_resizeT) MH_DisableHook(g_resizeT);
+    if (g_wnd && g_origProc) { SetWindowLongPtrA(g_wnd, GWLP_WNDPROC, (LONG_PTR)g_origProc); g_origProc = nullptr; }
+    if (g_createT) MH_DisableHook(g_createT);
+    if (g_createExT) MH_DisableHook(g_createExT);
 
     if (g_imInit) {
-        ImGui_ImplDX11_Shutdown();
+        ImGui_ImplDX9_Shutdown();
         ImGui_ImplWin32_Shutdown();
         ImGui::DestroyContext();
         g_imInit = false;
     }
-    if (g_rtv) { g_rtv->Release(); g_rtv = nullptr; }
-    if (g_ctx) { g_ctx->Release(); g_ctx = nullptr; }
-    if (g_dev) { g_dev->Release(); g_dev = nullptr; }
+    g_dev9 = nullptr;
+    g_devHooked = false;
 
     MH_Uninitialize();
 }
 
 static DWORD WINAPI worker(LPVOID)
 {
+    /* Faz anahtari (kontrol testi): C:\zula\phase.txt
+       0 = DllMain'de thread YOK (DllMain kontrol eder)
+       1 = bos thread: hicbir kod calismaz, sadece uyur
+       2 = + MH_Initialize tek basina
+       3 = + init_dx9 (Direct3DCreate9 hook + kopya vtable)
+       4 = KADEME 1: sadece LoadLibraryA("d3d11.dll") + log
+       5 = KADEME 3 on testi: DX9 hook kur + yakalama bekle
+       7 = erken asama + zararsiz modul (LoadLibrary version.dll)
+       Okunamazsa 3. */
+    int phase = 3;
+    {
+        std::ifstream pf("C:\\zula\\phase.txt");
+        int v = 0;
+        if (pf >> v && v >= 0 && v <= 7) phase = v;
+    }
+
+    /* Faz 1: hicbir sey yapma. STL/CRT/dosya EKSIK - suclu thread'in
+       kendisi mi yoksa ilk islemleri mi, diye ayristirir. Log da ham
+       WriteFile (STL yok). */
+    if (phase == 1) {
+        {
+            HANDLE h = CreateFileA("C:\\zula\\cheat.log", FILE_APPEND_DATA,
+                                   FILE_SHARE_WRITE | FILE_SHARE_READ, NULL,
+                                   OPEN_ALWAYS, 0, NULL);
+            if (h != INVALID_HANDLE_VALUE) {
+                DWORD w = 0;
+                const char* m = "[faz1] worker thread calisiyor, simdi uyuyacak\r\n";
+                WriteFile(h, m, (DWORD)strlen(m), &w, NULL);
+                CloseHandle(h);
+            }
+        }
+        for (;;) Sleep(1000);
+    }
+
+    Note("[*] worker: basladi (faz=%d)", phase);
+
+    /* --- KADEME 1 (faz 4): yeni modul sokma testi.
+       d3d9.dll zaten yuklu (oyun DX9) - LoadLibrary sadece refcount artirir,
+       BE'nin tepkisini olcmez. Anlamli olan d3d11.dll: ilk kez modul girer. */
+    if (phase == 4) {
+        Note("[k1] LoadLibraryA(d3d11.dll) cagiriliyor");
+        HMODULE h = LoadLibraryA("d3d11.dll");
+        if (h) Note("[k1] d3d11.dll YUKLENDI base=%p", (void*)h);
+        else   Note("[k1] d3d11.dll yuklenemedi hata=%lu", GetLastError());
+        Note("[k1] kademe 1 tamam, 60 sn yasiyor mu");
+        while (!g_unload) Sleep(500);
+        cleanup();
+        return 0;
+    }
+
+    /* --- KADEME 1b (faz 6): AYRISTIRMA.
+       Zararsiz, muhtemelen yuklu olmayan yeni bir modul.
+       Yasarsa  -> suclu d3d11'e BEZER bir sey (d3d11'e ozel tepki).
+       Olurse   -> suclu PROCESS'E HER YENI MODUL GIRISI (d3d11 ozel degil). */
+    if (phase == 6) {
+        Note("[k1b] onceki modul sayisi biliniyor, LoadLibraryA(version.dll)");
+        HMODULE h = LoadLibraryA("version.dll");
+        if (h) Note("[k1b] version.dll YUKLENDI base=%p", (void*)h);
+        else   Note("[k1b] version.dll yuklenemedi hata=%lu", GetLastError());
+        Note("[k1b] kademe 1b tamam, 60 sn yasiyor mu");
+        while (!g_unload) Sleep(500);
+        cleanup();
+        return 0;
+    }
+
+    /* --- KADEME 1c (faz 7): ERKEN ASAMA + zararsiz modul.
+       faz 6 olgun asamada (160 modul) yasadi. Bu test ERKEN asamada
+       (d3d9/d3d11 henuz yokken) LoadLibrary olcer:
+       Yasarsa  -> erken enjeksiyon + yeni modul guvenli, DX9 hook erken
+                   asamada kurulabilir (d3d9 daha yokken yakalanir).
+       Olurse   -> erken asama + LoadLibrary yasak; DX9 hook gec asamada
+                   Direct3DCreate9 cagrisini kacirir, alternatif gerekir. */
+    if (phase == 7) {
+        Note("[k1c] ERKEN asama testi: LoadLibraryA(version.dll)");
+        HMODULE h = LoadLibraryA("version.dll");
+        if (h) Note("[k1c] version.dll YUKLENDI base=%p", (void*)h);
+        else   Note("[k1c] version.dll yuklenemedi hata=%lu", GetLastError());
+        Note("[k1c] kademe 1c tamam, 60 sn yasiyor mu");
+        while (!g_unload) Sleep(500);
+        cleanup();
+        return 0;
+    }
+
     cfg_load();
-    while (!g_unload) {
-        if (MH_Initialize() != MH_OK) { Sleep(200); continue; }
-        if (init_dx11()) break;
-        Sleep(200);
+
+    if (phase >= 2) {
+        MH_STATUS s = MH_Initialize();
+        /* Ilk sonraki cagri MH_ERROR_ALREADY_INITIALIZED dondurur;
+           != MH_OK ile sonsuz dongu olusuyordu. */
+        if (s != MH_OK && s != MH_ERROR_ALREADY_INITIALIZED) {
+            Note("[-] worker: MH_Initialize hatasi=%d, 200 ms sonra tekrar", (int)s);
+            while (!g_unload) {
+                Sleep(200);
+                s = MH_Initialize();
+                if (s == MH_OK || s == MH_ERROR_ALREADY_INITIALIZED) break;
+            }
+        }
+        Note("[*] worker: MinHook OK (durum=%d)", (int)s);
+    }
+
+    if (phase == 5) {
+        /* KADEME 3 on testi: DX9 hook yalnizca kurulur, oyunun
+           Direct3DCreate9/CreateDevice cagrisi beklenir (yakalama testi). */
+        Note("[dx9] faz=5: hook kuruluyor, yakalama beklenecek");
+        if (init_dx9()) Note("[dx9] hook kuruldu - oyun cagrisi bekleniyor (60 sn)");
+        else             Note("[dx9] hook KURULAMADI");
+        while (!g_unload) Sleep(500);
+        cleanup();
+        return 0;
+    }
+
+    if (phase >= 3) {
+        if (init_dx9()) {
+            Note("[+] worker: init_dx9 bitti (hook aktif)");
+        } else {
+            Note("[!] worker: init_dx9 basarisiz (faz=%d)", phase);
+        }
+    }
+
+    if (phase < 3) {
+        /* Kontrol fazlari: sadece yasiyor mu diye bekle */
+        while (!g_unload) Sleep(500);
+        cleanup();
+        return 0;
+    }
+
+    Note("[*] worker: DX9 hook hazir, il2 bekleme basladi");
+
+    /* Enjeksiyon SONRASI BIR KEZ: il2_init -> resolve -> g_ready.
+       resolve() tick'ten CAGRILMAZ (spec): sadece burada bir kez +
+       menudeki "Yeniden coz" butonu.
+       GameAssembly login/patch sonrasi gelir -> 60 sn bekle. */
+    {
+        bool il2ok = false;
+        for (int i = 0; i < 120 && !g_unload; i++) {
+            if (il2_init()) { il2ok = true; break; }
+            Sleep(500);
+        }
+        if (!il2ok) Note("[-] GameAssembly 60 sn icinde gelmedi (il2_init atlandi)");
+
+        std::lock_guard<std::mutex> lk(g_pm);
+        resolve();                       /* stub: offset seti (g_off) */
+        g_ready = true;                  /* menu + tick akisi acilir */
+        Note(il2ok ? "[+] il2_init OK, resolve bitti, g_ready=1"
+                   : "[!] il2_init atlandi, g_ready=1 (sadece menu)");
     }
 
     while (!g_unload) {
@@ -606,6 +1131,14 @@ extern "C" BOOL WINAPI _DllMainCRTStartup(HMODULE, DWORD, LPVOID);
 
 extern "C" BOOL WINAPI zula_entry(void* base)
 {
+    /* Manuel map'te parametre gecersiz gelebilir: WOW64 thread baslangicinda
+       [esp+4] yanlis deger (donus adresinin ust yarisi) tasima riski var.
+       Modul tabani koddan kendiliginden bulunur - VirtualQuery'nin
+       AllocationBase'i image'in tam baslangicidir. */
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery((const void*)&zula_entry, &mbi, sizeof(mbi)) && mbi.AllocationBase)
+        base = mbi.AllocationBase;
+
     dmain_note((HMODULE)base, 0xDEADu);   // teşhis: entry calisti
     return _DllMainCRTStartup((HMODULE)base, DLL_PROCESS_ATTACH, NULL);
 }
@@ -627,6 +1160,20 @@ BOOL APIENTRY DllMain(HMODULE mod, DWORD reason, LPVOID)
     }
 
     if (InterlockedCompareExchange(&g_started, 1, 0) == 0) {
+        /* Faz 0 (kontrol testi): sadece DllMain, thread YOK.
+           Faz 0 yasar ama 1 olurse -> suclu worker thread'i.
+           Faz 0 da olurse -> suclu DLL'in kendisi (map/CRT/global ctor). */
+        int phase = 3;
+        {
+            std::ifstream pf("C:\\zula\\phase.txt");
+            int v = 0;
+            if (pf >> v && v >= 0 && v <= 7) phase = v;
+        }
+        if (phase == 0) {
+            dmain_note(mod, 0xF00Du);   /* faz=0: thread olusturulmedi */
+            return TRUE;
+        }
+        dmain_note(mod, 0xF00Eu);       /* faz>=1: thread olusturulacak */
         DisableThreadLibraryCalls(mod);
         CreateThread(nullptr, 0, worker, nullptr, 0, nullptr);
     }

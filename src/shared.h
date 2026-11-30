@@ -6,15 +6,22 @@
 #include <Windows.h>
 #endif
 
-#define ZULA_DEVICE_NAME     L"\\Device\\zuladrv"
-#define ZULA_SYMLINK_NAME    L"\\DosDevices\\zuladrv"
-#define ZULA_WIN32_NAME      "\\\\.\\zuladrv"
+/* Cihaz adi NEDEN "zuladrv2": onceki (hatali) elle-map'lenmis kopya
+   \Device\zuladrv adini tutuyor ve kdmapper ile map'lenen surec
+   NtUnloadDriver ile indirilemiyor -> ad geri alinamiyor (reboot'a kadar).
+   Bu build IOCTL_ZULA_UNLOAD ekledigi icin sonraki tum iterasyonlar temiz;
+   ad bir kez tasinir, bir daha degismez. */
+#define ZULA_DEVICE_NAME     L"\\Device\\zuladrv2"
+#define ZULA_SYMLINK_NAME    L"\\DosDevices\\zuladrv2"
+#define ZULA_WIN32_NAME      "\\\\.\\zuladrv2"
 /* kdmapper manuel map'te symlink yalnizca elevation baglaminda gorunuyor;
    cihaz nesnesine GLOBALROOT uzerinden her baglamdan ulasilabilir */
-#define ZULA_GLOBAL_NAME     "\\\\.\\GLOBALROOT\\Device\\zuladrv"
-#define ZULA_SERVICE_NAME    L"zuladrv"
+#define ZULA_GLOBAL_NAME     "\\\\.\\GLOBALROOT\\Device\\zuladrv2"
+#define ZULA_SERVICE_NAME    L"zuladrv2"
 #define ZULA_TARGET          "Zula.exe"
-#define ZULA_DLL_PATH        "C:\\zula\\cheat.dll"
+/* hedef mimariye gore loader dogru olanı secer (zula.exe x86/WOW64) */
+#define ZULA_DLL_PATH32      "C:\\zula\\cheat32.dll"
+#define ZULA_DLL_PATH64      "C:\\zula\\cheat64.dll"
 #define ZULA_DRIVER_VERSION  0x00020000u
 #define ZULA_MAGIC           0x5A554C41u
 
@@ -26,6 +33,9 @@
 #define IOCTL_ZULA_ALLOC_MEMORY    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x804, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_ZULA_CREATE_THREAD   CTL_CODE(FILE_DEVICE_UNKNOWN, 0x805, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_ZULA_MANUAL_MAP_DLL  CTL_CODE(FILE_DEVICE_UNKNOWN, 0x806, METHOD_BUFFERED, FILE_ANY_ACCESS)
+/* gelistirme dongusu: cihaz adini birak ki kdmapper yeniden mapleyebilsin
+   (elle map'lenmis surec NtUnloadDriver ile indirilemez) */
+#define IOCTL_ZULA_UNLOAD          CTL_CODE(FILE_DEVICE_UNKNOWN, 0x807, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
 #pragma pack(push, 8)
 

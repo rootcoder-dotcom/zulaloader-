@@ -17,19 +17,29 @@ ORTAM GEREKSINIMLERI
 
 IMZALAMA STRATEJISI
 -------------------
-1. Test-signing kapat:
+1. Test-signing kapat (tek seferlik, UAC gerekir; otomatik reboot YOK):
    bcdedit /set testsigning off
    bcdedit /set nointegritychecks on
    bcdedit /set integrityservices disable
-   shutdown /r /t 0
+   (yeniden baslatmayi elle yapin)
 
-2. Self-signed sertifika oluştur (sign.bat):
-   makecert -r -pe -ss PrivateCertStore -n "CN=ZulaDev" certs\zula.cer
-   certutil -addstore -f Root certs\zula.cer
-   certutil -addstore -f TrustedPublisher certs\zula.cer
+2. Sertifika akisi (sign.bat, imzalama sirasi bozulmaz):
+   a) certs\zula.cer sertifikasi uretilir (makecert veya hazir cer)
+   b) certutil ile LocalMachine\Root ve TrustedPublisher store'a eklenir
+   c) signtool sha256 + DigiCert RFC3161 timestamp ile imzalar
+      signtool sign /v /s My /n "<sertifika>" /fd sha256
+           /tr http://timestamp.digicert.com /td sha256 build\zuladrv.sys
 
-3. Sürücüyü imzala:
-   signtool sign /v /s PrivateCertStore /n ZulaDev /fd sha256 /tr http://timestamp.digicert.com /td sha256 build\zuladrv.sys
+3. run_redeploy.bat (tek komutta yeniden dagitim):
+   sc stop BEDaisy  ->  sign.bat  ->  kdmapper  ->  checkdev.ps1
+   NOT: reboot SONRASI driver duser, BEDaisy geri gelir -> her boot'ta
+   yeniden calistirilmalidir. Sira ONCELIKLIDIR: BEDaisy durmadan
+   kdmapper NtLoadDriver'i 0xc00000022 ile reddeder.
+
+CIHAZ ADI
+---------
+zuladrv2 (eski "zuladrv" adi reboot'a kadar kilitli kalabilir).
+Erisim: \\.\zuladrv2 acilamazsa \\.\GLOBALROOT\Device\zuladrv2 denenir.
 
 KURULUM
 -------
@@ -63,7 +73,10 @@ DERLEME
 
    Veya manuel:
    cl /std:c++17 /EHsc /O2 /MT /DNDEBUG /I src src\loader.cpp /Fo:build\ /Fe:build\loader.exe /link /SUBSYSTEM:CONSOLE advapi32.lib
-   cl /std:c++17 /EHsc /O2 /MT /LD /DNDEBUG /I deps\imgui /I deps\minhook\include /I src src\cheat.cpp deps\imgui\*.cpp deps\minhook\src\*.c d3d11.lib dxgi.lib /OUT:build\cheat.dll
+   cl /std:c++17 /EHsc /O2 /MT /LD /DNDEBUG /I deps\imgui /I deps\imgui\backends /I deps\minhook\include /I src src\cheat.cpp deps\imgui\*.cpp deps\imgui\backends\imgui_impl_win32.cpp deps\imgui\backends\imgui_impl_dx9.cpp deps\minhook\src\*.c d3d9.lib /OUT:build\cheat32.dll
+
+   NOT: build.bat x64 sonrasi otomatik vcvars32 ile x86 (WOW64) derler;
+   zula.exe 32-bit -> cheat32.dll zorunlu (machine 0x14C / PE32).
 
 KULLANIM
 --------
@@ -105,46 +118,87 @@ sc stop zuladrv
 sc delete zuladrv
 bcdedit /set testsigning on
 
-IL2CPP COZUMLEME
-----------------
-Sürücü ilk yüklendiğinde GameAssembly.dll'in il2cpp fonksiyonlarını bulur.
-Otomatik olarak:
-- Player/PlayerManager sınıflarını arar
-- Field offset'lerini çözer
-- List/Dictionary yapısını tanımlar
-- AllPlayers players listesini bulur
+IL2CPP COZUMLEME (spec)
+-----------------------
+Ana yol: C:\zula\offsets.ini
+- Ilk satir: ver=<GameAssembly.dll boyutu>_<ilk 8 bayt CRC>
+- dosyadaki ver degeri gecerli GameAssembly ile eslesiyorsa offset seti kullanilir
 
-Log dosyası: C:\zula\cheat.log
-Başarısız çözümler: [-] ile işaretlenir
+Eslesmezse YAPISAL COZUM (yedek):
+- Assembly-CSharp gorselini tara, MonoBehaviour bonus puani
+- SLOT_TOK[6][3] ile slot esleme
+- en yuksek skorlu TEK aday secilir, en iyi 3 aday log'a yazilir
+- Note("[-] offset seti eski, yapisal cozum") dusurulur
+
+Kurallar (spec):
+- resolve() tick'ten CAGRILMAZ: sadece enjeksiyon sonrasi bir kez + menudeki
+  "Yeniden coz" butonu
+- imza taramasi ile il2cpp fonksiyonu ARANMAZ
+- alan basina runtime_invoke YOK
+- surum anahtari sabit offset DEGIL
+
+Il2_init bekleme: GameAssembly login/patch sonrasi gelir -> enjeksiyondan
+sonra 60 sn bekleme. 60 sn icinde gelmezse il2_init atlanir, menu calisir.
+
+Log dosyası: C:\zula\cheat.log   (Note() her asamaya yazar)
+Faz anahtari: C:\zula\phase.txt   (0..7 kontrol testi)
 
 KOD KURALLARI
 -------------
 - Türkçe yorum/konsol (ç/ğ/ı/ö/ş/ü yerine c/g/i/o/s/u)
 - ASCII (no unicode characters)
-- x64 only
+- Hedef x86 (zula.exe WOW64) - x64 sadece yedek olarak derlenir
 - MinHook + ImGui (kaynaktan derlenecek)
+- Renderer: DX9 (acknex.dll -> Direct3DCreate9/Ex). d3d9/d3d11/dxgi
+  statik import edilmez; d3d11 yolu tamamen silindi.
+- PowerShell inline `$` yutulur -> her zaman .ps1/.bat dosyasi kullan
+- UAC gereken isler .bat wrapper + Start-Process -Verb RunAs; yuklenen
+  cikti dosyaya (deploy_log.txt) yazilir; otomatik reboot YOK
 
 GÜVENLIK
 --------
-- Sürücü: \Device\zuladrv + \DosDevices\zuladrv
-- IOCTL'ler: VERIFY_VERSION, READ_MEMORY, WRITE_MEMORY, GET_MODULE, ALLOC_MEMORY, CREATE_THREAD, MANUAL_MAP_DLL
-- Manual map: Kernel pool'a kopyalama + Attach process + Reloc + Import düzeltme + TLS + .pdata
-- Anti-cheat bypass: BattlEye korumalı süreçlere kernel enjeksiyonu
+- Sürücü: \Device\zuladrv2 + \DosDevices\zuladrv2 (eski "zuladrv" reboot'a kadar kilitli)
+- IOCTL'ler: VERIFY_VERSION, READ_MEMORY, WRITE_MEMORY, GET_MODULE, ALLOC_MEMORY,
+  WRITE_MEMORY, CREATE_THREAD, MANUAL_MAP_DLL, UNLOAD
+- Manuel map: kernel pool'da ALLOC + WRITE (256 KB parcali) + PEB32 yuruyusu
+  + Reloc + Import + RtlCreateUserThread
+- WOW64: hedef 32-bit -> CIFT PEB yorumu (PEB32 + PEB64), plausible32, why kodlari
+- BE duvari: user-mode OpenProcess/VirtualAllocEx/WriteProcessMemory
+  ERROR_ACCESS_DENIED (5) verir -> DLL ONCE kernel uzerinden yazilir
+- .pdata / RtlAddFunctionTable YOK (bilincli): o mekanizma x64'ye ozgudur;
+  hedef x86 (machine 0x14C) oldugu icin SEH fs:[0] frame-tabanli calisir
+  ve manuel map'te zaten calisiyor
 
 SORUN COZUMU
 ------------
 - Sürücü yüklenmiyor: Test signing kontrolü (bcdedit /enum {current})
 - DLL enjekte edilmiyor: Zula.exe korumalı ise kernel zorunlu
-- Menü görünmüyor: DX11 destekli ekran kartı kontrolü
-- Resolver hatalı: Il2CppDumper ile alan adlarını doldur
-- nointegritychecks reddedilirse: Att. signing veya kdmapper
+- CIHAZ ACILAMADI (2): \\.\zuladrv2 yerine \\.\GLOBALROOT\Device\zuladrv2
+- NtLoadDriver 0xc00000022: BEDaisy hala calisir -> sc stop BEDaisy (Oncelikli)
+- Menü görünmüyor: renderer DX9; hook yakalanamadiysa enjeksiyon zamanlamasina
+  bak (test_inject "pencere durumu" satiri)
+- Resolver hatalı: offset seti eski -> Note("[-] offset seti eski, yapisal cozum")
+- nointegritychecks reddedilirse: kdmapper (mevcut akis: run_redeploy.bat)
 
 BILINEN RISKLER
 ---------------
 - Zula.exe process adı farklıysa shared.h'deki ZULA_TARGET'ı düzelt.
 - BattlEye nointegritychecks'i reddederse → attestation signing veya kdmapper'a geç.
-- Manual map'te statik TLS kullanılıyorsa thread-local değişkenler bozuk olur.
-- RtlAddFunctionTable olmadan DLL içinde exception process düşürür.
+- ENJEKSIYON ZAMANLAMASI (test edildi, kritik):
+    ~4 modul  (process init)  -> enjeksiyon SURECI OLDURUR (DllMain bile calismaz)
+    ~40 modul (d3d9 yok)      -> LoadLibrary(d3d11) sureci olduruyor
+    60..110 modul (d3d9 yok)  -> ENJEKSIYON PENCESI: hook d3d9 yuklenmeden
+                                 kurulur, Direct3DCreate9/Ex cagrisi yakalanir
+    119+ modul (d3d9 var)     -> guvenli ama cagri kacmis olur
+  test_inject bu pencereyi otomatik bekler ("pencere durumu" satiri).
+- "zula kapanmaya karar verdi" (acknexlog) BE kick'i DEGIL; process ici
+  crash/hatadir. WER 0x00000000 + faulting module unknown = disaridan
+  TerminateProcess (dump uretilmez).
+- Manual map'te statik TLS kullanılıyorsa thread-local değişkenler bozuk olur
+  (IMAGE_DIRECTORY_ENTRY_TLS loader tarafindan islencegi icin).
+- zula.exe / zula_BE disaridan kapatilamaz (Erisim engellendi);
+  taskkill / Stop-Process etkisiz - yeniden launcher ile acilmalidir.
+- Reboot SONRASI her seferinde redeploy gerekir (driver duser + BEDaisy geri gelir).
 
 Lisans
 ------

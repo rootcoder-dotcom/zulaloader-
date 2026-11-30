@@ -437,13 +437,30 @@ static bool launch_launcher()
     return true;
 }
 
+/* hedef WOW64 (32-bit) ise cheat32, 64-bit ise cheat64 gonder */
+static const char* dll_path_for(DWORD pid)
+{
+    BOOL wow = FALSE;
+    HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (p) {
+        IsWow64Process(p, &wow);
+        CloseHandle(p);
+    } else {
+        log("[!] mimari okunamadi (%lu), x86 varsayildi", GetLastError());
+        wow = TRUE;                      /* zula.exe x86 (WOW64) */
+    }
+    return wow ? ZULA_DLL_PATH32 : ZULA_DLL_PATH64;
+}
+
 static bool inject(DWORD pid)
 {
     std::vector<BYTE> dll;
     ULONGLONG remote = 0;
     DWORD ret = 0;
 
-    if (!load_file(ZULA_DLL_PATH, dll)) { log("[-] %s okunamadi", ZULA_DLL_PATH); return false; }
+    const char* dllPath = dll_path_for(pid);
+    log("[+] DLL: %s", dllPath);
+    if (!load_file(dllPath, dll)) { log("[-] %s okunamadi", dllPath); return false; }
 
     ZULA_ALLOC_MEMORY alloc{};
     alloc.Pid = pid;

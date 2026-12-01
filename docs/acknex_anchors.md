@@ -98,8 +98,60 @@ ent_next(e):
   `[10271B90]` uzerinden). **Bu offset'ler runtime'da dogrulanacak (Asama 2).**
 - `vec_to_screen` (export 0xA840) -> `1007F430`: motorun kendi W2S'i; kamera
   matrislerini (`1007D880/1007D7A0/1007E7D0`) kendi kuruyor.
-- **Birim: A8'de pan/tilt RADYAN** (A6/A7'de derece). `vec_to_angle` (0xAA90) /
-  `vec_for_angle` (0xAD40) export'lari ayni birimde calisir.
+
+### 4b) VIEW objesi - sinif 0x16, boyut 0xF8 (Asama 2, statik kanit)
+
+- Factory `10039730`: `push 0F8h / push 16000000h / push 16h` -> **sinif 0x16,
+  boyut 0xF8**. `camera` EV objesi bu turden; `camera+0x3DC` YABANCI bellek
+  (sahte veri) -> dump 0xF8'e kisitlandi.
+- **VIEW alanlari (hepsi int, /1024 = birim):**
+  - `+0x28/+0x2C/+0x30` = **x, y, z** (dunya birimi; kanit `1007D880`
+    `fild [ecx+28..3C]` -> `*101B2DE8 = 1/1024` -> `10271DA8..DBC`).
+  - `+0x34/+0x38/+0x3C` = **pan, tilt, roll** (kanit ayni; birim DERECE).
+  - `+0x48` = **FOV** (int, /1024 = derece, ~94; `1007B3E0` -> `*101BBFB0 = PI/360`
+    = yari-acI).
+  - `+0x40/+0x44` = 0 -> +0.5 (ekran merkezi ofseti), `+0x4C` = 1024 -> 1.0.
+  - `+0x14/+0x20` = viewport rect (sar 10), `+0x1C` = flag
+    (yaratilista `or 0C000h`, test `0x410`).
+- **Birim KARARI: A8'de pan/tilt DERECE** (onceki "radyan" kaydi YANLISTI):
+  `1006E1A0` (Euler->matris) `*101B3A60 = 0.0174532923847437 = PI/180` + sin/cos.
+  Yani uretici derece aliyor, radyana ceviriyor. Aimbot `atan2/asin` sonucunu
+  **derece** olarak yazacak.
+
+### 4c) Evrensel obje listesi + aktif view (Asama 2, statik kanit)
+
+- **head = `acknex_base + 0x260000`, next = `+0x04`** (entity listesinden ayri).
+- **`[obj+0x1C] & 0x4000` = "aktif view"** (kanit `100670E6/100670F6`:
+  `test dword [esi+1Ch],4000h`).
+- Aktif view'in `+0x28/+0x34` degerleri global `10271DA8/10271DB4` ile
+  `10068080` icinde senkron (kamera -> matris uretimi bu yoldan).
+- `camera` EV **aktif render kamerasi DEGIL**: ana menude `camera`/`light_view`
+  = `03120DB0` ve `+0x28..+0x3C` hepsi sifir, `render_view = 0`. Gercek kamera
+  turetilmis bloktan geldi: `DAC..DC0: 1204.012 95.618 -53.772 | 1.352 0.031
+  1279.500` + `D94..DA8: 1.000 1.778 93.994 | 0.500 0.500 270.440`
+  (aspect 1.778 = 16:9, FOV 93.994), `viewport 0 0 2560 1440`.
+
+### 4d) KESIN ANCHOR: aktif view pointer globali (canli log kaniti, 01.12.2026)
+
+`C:\zula\cheat.log` (pid 25592, base `64300000`, ana menu):
+
+```
+[acknex] aktif cam global [10271E6C] = 3B1781B1
+[acknex] deri DAC..DC0: -471.502 44.327 88.896 | -3.170 0.000 718.500
+[acknex] AKTIF VIEW 3B1781B1 hdr=16800003 fl=24404041
+    /1024: 1464.849 -471.502 44.327 | 88.896 -3.170 0.000  FOV=60.000
+[acknex] obje listesi: 12 node, 1 aktif view
+```
+
+- **`aktif view* = *(acknex_base + 0x271E6C)`**  (RVA 0x271E6C, `.data`)
+- Ayni deger `deri DAC..DC0` bloğunda = `+28/+2C/+30 | +34/+38/+3C`
+  (`x y z | pan tilt roll`) -> **deri bloğu bu objeden geliyor** (senkron).
+- Dogrulama: `hdr` ust bayti **0x16** (VIEW sinifi) + `fl & 0x4000` set.
+- Menude FOV 60.000 / onceki oturumda 93.994 -> FOV ayari duruma gore degisiyor,
+  sabit degil.
+- **Aimbot yazilacak obje = `*(base+0x271E6C)`, alan `+0x34` (pan) / `+0x38` (tilt),
+  int /1024 = DERECE.** Menu'de kamera sabit; maçta fare ile `cam_dump`
+  "cam degisim +034/+038" satiri kanit olacak.
 
 ### 5) Diger yararli export'lar
 
@@ -110,7 +162,7 @@ ent_next(e):
 ## Teknik kurallar (kod yazarken)
 
 - lite-C struct **alignment = 1 byte** -> header ile derleceksek `/Zp1`.
-- `var` = 4 byte (int/float ayni), A8 pan/tilt **radyan**.
+- `var` = 4 byte (int/float ayni); VIEW objesinde pan/tilt/roll/FOV **int, /1024 = DERECE**.
 - tum adresler `acknex_base + RVA` (ASLR); `acknex_base` zaten `mod_base32("acknex.dll")`.
 - `me` (EV+0x928) kendi oyuncunun ptr'i; kamera pozisyonuna 30 birimden yakin entity
   kendini elemer (Asama 2 kurali).
@@ -123,4 +175,8 @@ ent_next(e):
 - `C:\zula\acknex_exports.txt` - 462 export + RVA
 - `C:\zula\zula_imports.txt` - Zula.exe importlari (tek: engine_open)
 - `C:\zula\engine_vars.txt` - 120 alanlik ad -> EV+ offset haritasi
+- `C:\zula\camera_offsets.txt` - kamera uzerinden fld/fstp offset listesi (14 satir)
 - `dump_vars.ps1` - haritayi ureten script (repo icinde)
+- `dump_cam.ps1` - kamera offset'lerini ureten script (repo icinde)
+- `C:\zula\cheat.log` - Asama 2 canli kanit (entity addr/type/flags/health/skill,
+  AKTIF VIEW satirlari, kamera degisim log'u)

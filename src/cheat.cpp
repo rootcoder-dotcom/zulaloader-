@@ -21,6 +21,7 @@
 /* Oyun renderer'i acknex.dll -> Direct3DCreate9 (DX9).
    d3d11/dxgi hic import edilmiyor; DX11 yolu tamamen silindi. */
 #pragma comment(lib, "d3d9.lib")
+#pragma comment(lib, "version.lib")   /* acknex_ver: FileVersion okumak icin */
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
 
@@ -1088,8 +1089,112 @@ static void hex32(const unsigned char* b, char* o, int n)
     o[j] = 0;
 }
 
+/* --- A8 SABIT NOKTA (fixed-point) ---
+   KANIT (log): 61440 = 60.000 FOV, 91029 = 88.896 pan, -3246 = -3.170 tilt,
+   1500005 = 1464.849 -> hepsi 1024'un kati. Statik kanit: 1007D880
+   `fild [ecx+28..3C] * (1/1024)`. Yani var tipi int32, 1.0 = 1024.
+   OKUMA : a8f(ham)      = ham / 1024.0f          (float'a cevir - sadece gosterim)
+   YAZMA : a8i_pan/tilt  = (int)(derece * 1024)   (ASLA float bit deseni yazma)
+   BIRIM: DERECE (radyan degil) - 1006E1A0 Euler->matris * PI/180. */
+#define A8_FIX 1024.0f
+static float   a8f(int32_t h) { return (float)h / A8_FIX; }
+
+/* pan 0..360 derece (wrap), tilt +-90 derece (clamp) */
+static int32_t a8i_pan(float d)
+{
+    d = fmodf(d, 360.0f);
+    if (d < 0.0f) d += 360.0f;
+    return (int32_t)(d * A8_FIX + 0.5f);
+}
+static int32_t a8i_tilt(float d)
+{
+    if (d >  90.0f) d =  90.0f;
+    if (d < -90.0f) d = -90.0f;
+    return (int32_t)(d * A8_FIX + 0.5f);
+}
+
+/* p'den itibaren AYNI bellek bolgesinde kac bayt okunabilir.
+   0xF8 dump'i nesne boyutuna kisitlamak icin (komsu heap bloguna tasmasin). */
+static size_t region_left(const void* p)
+{
+    MEMORY_BASIC_INFORMATION mbi;
+    if (!p || !VirtualQuery(p, &mbi, sizeof(mbi))) return 0;
+    if (mbi.State != MEM_COMMIT) return 0;
+    if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) return 0;
+    uintptr_t b = (uintptr_t)mbi.BaseAddress;
+    return b + mbi.RegionSize - (uintptr_t)p;
+}
+
+/* RVA stabilite denetimi: acknex_ver=<FileVersion>_<SizeOfImage>
+   C:\zula\offsets.ini'ye yazilir; sonraki calistirmada UYUSMAZSA
+   yuksek sesle patlar (tum offset'ler bu build'e ait, baska build'de yanlis). */
+static bool acknex_ver_check(uint8_t* base)
+{
+    char ver[128] = "?";
+
+    /* FileVersion: diskteki acknex.dll (C:\zula\Game) */
+    {
+        DWORD sz = GetFileVersionInfoSizeA("C:\\zula\\Game\\acknex.dll", NULL);
+        if (sz) {
+            std::vector<char> buf(sz);
+            if (GetFileVersionInfoA("C:\\zula\\Game\\acknex.dll", 0, sz, buf.data())) {
+                VS_FIXEDFILEINFO* fi = nullptr; UINT ln = 0;
+                if (VerQueryValueA(buf.data(), "\\", (void**)&fi, &ln) && fi) {
+                    wsprintfA(ver, "%u.%u.%u.%u",
+                              (unsigned)(fi->dwFileVersionMS >> 16),
+                              (unsigned)(fi->dwFileVersionMS & 0xFFFF),
+                              (unsigned)(fi->dwFileVersionLS >> 16),
+                              (unsigned)(fi->dwFileVersionLS & 0xFFFF));
+                }
+            }
+        }
+    }
+
+    /* SizeOfImage: bellekteki PE basligindan (ASLR'den bagimsiz) */
+    DWORD szimg = 0;
+    {
+        IMAGE_DOS_HEADER* dh = (IMAGE_DOS_HEADER*)base;
+        if (dh->e_magic == IMAGE_DOS_SIGNATURE) {
+            IMAGE_NT_HEADERS32* nt = (IMAGE_NT_HEADERS32*)(base + dh->e_lfanew);
+            if (nt->Signature == IMAGE_NT_SIGNATURE)
+                szimg = nt->OptionalHeader.SizeOfImage;
+        }
+    }
+
+    char key[160];
+    wsprintfA(key, "%s_%08X", ver, szimg);
+
+    /* oku: varsa ve uyusmuyorsa PATLA */
+    bool mismatch = false, have = false;
+    {
+        std::ifstream f("C:\\zula\\offsets.ini");
+        std::string line;
+        while (std::getline(f, line)) {
+            if (line.rfind("acknex_ver=", 0) == 0) {
+                have = true;
+                if (line.substr(11) != key) mismatch = true;
+                break;
+            }
+        }
+    }
+    if (mismatch) {
+        Note("[!!!] ACKNEX SURUM UYUSMADI - offset'ler GECERSIZ");
+        Note("[!!!] beklenen fark, yeni anahtar: %s", key);
+        return false;                 /* tarama durdurulur */
+    }
+    if (!have) {
+        std::ofstream f("C:\\zula\\offsets.ini", std::ios::app);
+        if (f) f << "acknex_ver=" << key << "\n";
+        Note("[+] acknex_ver kaydedildi: %s", key);
+    } else {
+        Note("[+] acknex_ver uyustu: %s", key);
+    }
+    return true;
+}
+
 static uint32_t g_ackHash = 0xFFFFFFFFu;
 static DWORD    g_fullLast = 0;      /* full liste dump'i en az 30 sn'de bir */
+static bool     g_ackVerOk = false;  /* surum denetimi bir kez yapilir */
 
 /* kamera blogu 0x00..0x1FF onceki goruntusu: degisen dword'leri yaz.
    Amac: fare hareket ederken hangi offset DEGISEYI bulmak (pan/tilt kaniti).
@@ -1102,36 +1207,43 @@ static DWORD         g_camLast = 0;
 static void cam_dump(uint32_t camera, bool full)
 {
     unsigned char cam[0x200];
-    if (!camera || !sread((const void*)(uintptr_t)camera, cam, sizeof(cam))) {
-        if (full) Note("[acknex] cam %08X okunamadi", camera);
+    /* 0xF8 nesne boyutu; bolge siniri kisitlayici -> komsu heap bloguna
+       okumayacagiz (yanlis offset kaynagi onlenir). */
+    size_t avail = region_left((const void*)(uintptr_t)camera);
+    size_t nread = (avail < 0xF8) ? avail : 0xF8;
+    if (!camera || nread < 0x50 ||
+        !sread((const void*)(uintptr_t)camera, cam, nread)) {
+        if (full) Note("[acknex] cam %08X okunamadi (avail=%u)", camera, (unsigned)avail);
         return;
     }
+    if (avail < 0xF8 && full)
+        Note("[!] cam %08X bolge siniri %u < 0xF8 - dump kisitlandi",
+             camera, (unsigned)avail);
 
     if (!g_camInit || full) {
-        Note("[acknex] cam blogu %08X (tam dump, obje boyutu 0xF8):", camera);
-        for (int r = 0; r < 0xF8; r += 16) {
+        Note("[acknex] cam blogu %08X (dump %u bayt):", camera, (unsigned)nread);
+        for (size_t r = 0; r < nread; r += 16) {
             char hx[112];
-            int n = (0xF8 - r >= 16) ? 16 : (0xF8 - r);
+            int n = (int)((nread - r >= 16) ? 16 : (nread - r));
             hex32(cam + r, hx, n);
-            Note("  +%03X: %s", r, hx);
+            Note("  +%03X: %s", (unsigned)r, hx);
         }
     } else {
         if (g_camLogged >= 40) return;              /* 40 olaydan sonra dur */
         DWORD now = GetTickCount();
         if (now - g_camLast < 2000) return;         /* 2 sn'de bir; prev guncellenmez -> degisim birikir */
         int nd = 0, tot = 0;
-        for (int i = 0; i < 0xF8 / 4; i++) {
+        int ndw = (int)(nread / 4);
+        for (int i = 0; i < ndw; i++) {
             uint32_t nv, ov;
             memcpy(&nv, cam + i * 4, 4);
             memcpy(&ov, g_camPrev + i * 4, 4);
             if (nv == ov) continue;
             tot++;
             if (nd < 16) {
-                float nf, of;
-                memcpy(&nf, &nv, 4);
-                memcpy(&of, &ov, 4);
+                /* fixed-point: ham int + /1024 (float bit deseni anlamsiz) */
                 Note("  cam degisim +%03X: %08X->%08X  (%.4f -> %.4f)",
-                     i * 4, ov, nv, of, nf);
+                     i * 4, ov, nv, a8f((int32_t)ov), a8f((int32_t)nv));
                 nd++;
             }
         }
@@ -1150,6 +1262,12 @@ static void acknex_scan(bool force)
     if (!hm) { if (force) Note("[-] acknex_scan: acknex.dll yok"); return; }
     uint8_t* base = (uint8_t*)hm;
 
+    /* RVA stabilite: bir kez denetle, uyusmazsa tarama DURUR (patlar). */
+    if (!g_ackVerOk) {
+        if (!acknex_ver_check(base)) return;
+        g_ackVerOk = true;
+    }
+
     uint32_t camera = rd32(base + 0x243E90);
     uint32_t me     = rd32(base + 0x243EA0);
     uint32_t you    = rd32(base + 0x243EA4);
@@ -1157,6 +1275,17 @@ static void acknex_scan(bool force)
     uint32_t head   = rd32(base + 0x265E6C);
     uint32_t mn     = rd32(base + 0x265E70);
     uint32_t mx     = rd32(base + 0x265E74);
+
+    /* AKTIF VIEW ANCHOR (kanit: [10271E6C] == AKTIF VIEW objesi):
+       global = base + 0x271E6C, .data bolumunde.
+       Tek kademe pointer: *(base+0x271E6C) dogrudan obje adresidir. */
+    uint32_t avw   = rd32(base + 0x271E6C);
+    uint32_t avwH  = avw ? rd32((const void*)(uintptr_t)avw) : 0;
+    uint32_t avwFl = avw ? rd32((const void*)(uintptr_t)(avw + 0x1C)) : 0;
+
+    /* deri blogu (D94..DC0) - obje listesi karsilastirmasinda da kullanilir */
+    float deri[12] = {0};
+    bool  deriOk = false;
 
     /* degisim imzasi: liste hic degismemisse tekrar loglama (spam yok) */
     uint32_t sig = 0, e = head;
@@ -1230,40 +1359,143 @@ static void acknex_scan(bool force)
             }
         }
 
-        /* motorun o anki aktif gorunum durumu (1007D880 ciktisi + aktif cam) */
-        Note("[acknex] aktif cam global [10271E6C] = %08X", rd32(base + 0x271E6C));
-        float df[6];
-        if (sread((const void*)(uintptr_t)(base + 0x271D94), df, sizeof(df)))
-            Note("[acknex] deri D94..DA8: %.3f %.3f %.3f | %.3f %.3f %.3f",
-                 df[0], df[1], df[2], df[3], df[4], df[5]);
-        if (sread((const void*)(uintptr_t)(base + 0x271DAC), df, sizeof(df)))
-            Note("[acknex] deri DAC..DC0: %.3f %.3f %.3f | %.3f %.3f %.3f",
-                 df[0], df[1], df[2], df[3], df[4], df[5]);
-        int32_t vp[4];
-        if (sread((const void*)(uintptr_t)(base + 0x271D18), vp, sizeof(vp)))
-            Note("[acknex] viewport D18..D24: %d %d %d %d", vp[0], vp[1], vp[2], vp[3]);
+    /* DERI BLOK YAPISI (byte-kayali kanit, 21:38 oturumu):
+       D94..DC0 = 12 float: [?, aspect, FOV, 0.5, 0.5, x, y, z, pan, tilt, roll, ?]
+       ornek: deri = 1.000 1.778 60.000 | 0.500 0.500 1464.849
+                   + -471.502 44.327 88.896 | -3.170 0.000 718.500
+       VIEW 3B1781B1 = 1464.849 -471.502 44.327 | 88.896 -3.170 0.000  FOV=60
+       -> deri[5..10] = x,y,z,pan,tilt,roll ve deri[2] = FOV. BIREBIR. */
+    deriOk = sread((const void*)(uintptr_t)(base + 0x271D94), deri, sizeof(deri));
+    if (deriOk)
+        Note("[acknex] deri D94..DC0: %.3f %.3f %.3f | %.3f %.3f %.3f",
+             deri[0], deri[1], deri[2], deri[3], deri[4], deri[5]);
+    if (deriOk)
+        Note("                : %.3f %.3f %.3f | %.3f %.3f %.3f",
+             deri[6], deri[7], deri[8], deri[9], deri[10], deri[11]);
+    int32_t vp[4];
+    if (sread((const void*)(uintptr_t)(base + 0x271D18), vp, sizeof(vp)))
+        Note("[acknex] viewport D18..D24: %d %d %d %d", vp[0], vp[1], vp[2], vp[3]);
+
+    /* DERI KAYNAGI (disasm 10067057 + 100670AF):
+       iki aday var - hangisi deri ile birebir ise YAZMA HEDEFI odur:
+       (a) statik global [102660FC..104]  (x,y,z)
+       (b) 0x38'lik dizi girisi, [giris]==1 = secili (x,y,z,pan,tilt,roll)
+       SADECE OKU. */
+    {
+        float src3[3] = {0,0,0};
+        if (sread((const void*)(uintptr_t)(base + 0x2660FC), src3, sizeof(src3)) && deriOk) {
+            float w = 0;
+            for (int k = 0; k < 3; k++) {
+                float df = fabsf(src3[k] - deri[5 + k]);
+                if (df > w) w = df;
+            }
+            Note("[acknex] kaynak 2660FC: %.3f %.3f %.3f | deri xyz fark max=%.4f -> %s",
+                 src3[0], src3[1], src3[2], w, (w < 0.001f) ? "ESLESIYOR" : "eslesmiyor");
+        }
+        uint32_t blk = rd32(base + 0x264748);
+        if (blk) {
+            uint32_t cnt = rd32((const void*)(uintptr_t)blk);
+            uint32_t arr = rd32((const void*)(uintptr_t)(blk + 4));
+            Note("[acknex] dizi 264748: blk=%08X count=%u arr=%08X", blk, cnt, arr);
+            if (arr && cnt && cnt < 64) {
+                for (uint32_t ei = 0; ei < cnt; ei++) {
+                    uint32_t ep = arr + ei * 0x38u;
+                    if (rd32((const void*)(uintptr_t)ep) != 1) continue;
+                    float v[6] = {0};
+                    if (sread((const void*)(uintptr_t)(ep + 4), v, sizeof(v)) && deriOk) {
+                        float r[6] = { deri[5], deri[6], deri[7],
+                                       deri[8], deri[9], deri[10] };
+                        float w = 0;
+                        for (int k = 0; k < 6; k++) {
+                            float df = fabsf(v[k] - r[k]);
+                            if (df > w) w = df;
+                        }
+                        Note("    dizi[%u] %08X sel=1: %.3f %.3f %.3f | %.3f %.3f %.3f  fark=%.4f -> %s",
+                             ei, ep, v[0], v[1], v[2], v[3], v[4], v[5], w,
+                             (w < 0.001f) ? "DERI ILE ESLESIYOR" : "eslesmiyor");
+                    }
+                }
+            }
+        }
     }
+
+    /* GLOBAL FLIP TESTI: ayni adesi 5 kez, 20 ms arayla oku.
+       Tarama icinde iki farkli deger cikti (3AF4760D -> 3AF381B1):
+       global karede bir degisiyor mu, yoksa okuma sirasi mi? */
+    {
+        uint32_t g[5];
+        for (int i = 0; i < 5; i++) {
+            g[i] = rd32(base + 0x271E6C);
+            if (i < 4) Sleep(20);
+        }
+        Note("[acknex] global poll: %08X %08X %08X %08X %08X",
+             g[0], g[1], g[2], g[3], g[4]);
+        bool flip = false;
+        for (int i = 1; i < 5; i++) if (g[i] != g[0]) flip = true;
+        if (flip) Note("[!!!] GLOBAL FLIP - 0x271E6C karede degisiyor");
+        avw = g[2];                     /* ortadaki degeri anchor say */
+        avwH  = avw ? rd32((const void*)(uintptr_t)avw) : 0;
+        avwFl = avw ? rd32((const void*)(uintptr_t)(avw + 0x1C)) : 0;
+    }
+    }   /* VIEW/deri/viewport blogu kapandi */
 
     /* EVRENSEL OBJE LISTESI (100670E6 kaniti): head = base + 0x260000, next = +0x04,
        [+0x1C] & 0x4000 = "aktif view" (100670F6: test dword [esi+1Ch],4000h).
-       Aktif view objesi +28..+3C = x,y,z | pan,tilt,roll (int, /1024 = DERECE),
-       +48 = FOV (int, /1024 = derece; 1007B3E0 -> *PI/360 = yari-acI). */
+       Aktif view objesi +28..+3C = x,y,z | pan,tilt,roll (int fixed-point, /1024 = DERECE),
+       +48 = FOV (int, /1024 = derece; 1007B3E0 -> *PI/360 = yari-acI).
+
+       UC DOGRULAMA (birincil kanit log'dan):
+       (1) anchor globali ile liste uyuşuyor mu?
+       (2) sinif 0x16 baska nesne var mi? 0x4000 tasiyanlar hangileri?
+       (3) YAZMA HEDEFI: +0x04 == aktif_view olan node (owner). SADECE OKU. */
     {
         uint32_t o = rd32(base + 0x260000);
-        int nobj = 0, nview = 0;
+        int nobj = 0, nview = 0, ncls16 = 0, nflag4000 = 0;
+        uint32_t owner = 0, ownerCls = 0;
+        uint32_t cls16Seen[16]; int n16 = 0;
         for (int i = 0; i < 600 && o; i++) {
             uint32_t hdr = rd32((const void*)(uintptr_t)o);
             uint32_t fl  = rd32((const void*)(uintptr_t)(o + 0x1C));
-            if (fl & 0x4000) {
+            uint32_t cls = hdr >> 24;
+
+            if (cls == 0x16) {
+                ncls16++;
+                if (n16 < 16) cls16Seen[n16++] = o;
+            }
+            if (fl & 0x4000) nflag4000++;
+
+            /* (3) owner: next pointer'i aktif view'i gosteren node */
+            if (avw && rd32((const void*)(uintptr_t)(o + 4)) == avw) {
+                owner = o; ownerCls = cls;
+            }
+
+            /* (1)+(2) anchor ile ayni obje mi / 0x16 nesneleri */
+            if (o == avw || (fl & 0x4000)) {
                 int32_t iv[10];
                 if (sread((const void*)(uintptr_t)(o + 0x28), iv, sizeof(iv))) {
-                    Note("[acknex] AKTIF VIEW %08X hdr=%08X fl=%08X", o, hdr, fl);
-                    Note("    int: %d %d %d | %d %d %d  FOV48=%d  +4C=%d",
+                    Note("[acknex] VIEW %08X hdr=%08X cls=%X fl=%08X%s",
+                         o, hdr, cls, fl, (o == avw) ? "  <= ANCHOR" : "");
+                    Note("    ham: %d %d %d | %d %d %d  FOV48=%d  +4C=%d",
                          iv[0], iv[1], iv[2], iv[3], iv[4], iv[5], iv[8], iv[9]);
                     Note("    /1024: %.3f %.3f %.3f | %.3f %.3f %.3f  FOV=%.3f",
-                         iv[0] / 1024.0, iv[1] / 1024.0, iv[2] / 1024.0,
-                         iv[3] / 1024.0, iv[4] / 1024.0, iv[5] / 1024.0,
-                         iv[8] / 1024.0);
+                         a8f(iv[0]), a8f(iv[1]), a8f(iv[2]),
+                         a8f(iv[3]), a8f(iv[4]), a8f(iv[5]), a8f(iv[8]));
+
+                    /* DERI ESLESMESI: deri[5..10] = x,y,z,pan,tilt,roll, deri[2]=FOV.
+                       Hangi view birebir uyuyor? (otomatik kanit, tahmin yok) */
+                    if (deriOk) {
+                        float d[7] = { a8f(iv[0]), a8f(iv[1]), a8f(iv[2]),
+                                       a8f(iv[3]), a8f(iv[4]), a8f(iv[5]), a8f(iv[8]) };
+                        float r[7] = { deri[5], deri[6], deri[7],
+                                       deri[8], deri[9], deri[10], deri[2] };
+                        float worst = 0;
+                        for (int k = 0; k < 7; k++) {
+                            float df = fabsf(d[k] - r[k]);
+                            if (df > worst) worst = df;
+                        }
+                        Note("    deri fark max=%.4f -> %s", worst,
+                             (worst < 0.5f) ? "DERI ILE ESLESIYOR" : "eslesmiyor");
+                    }
                     nview++;
                 }
             }
@@ -1272,13 +1504,131 @@ static void acknex_scan(bool force)
             if (!nx || nx == o) break;
             o = nx;
         }
-        Note("[acknex] obje listesi: %d node, %d aktif view", nobj, nview);
+
+        /* (1) ANCHOR DOGRULAMA: global tek kademe mi, listeyle ayni mi */
+        Note("[acknex] ANCHOR base+271E6C=%08X  hdr=%08X fl=%08X", avw, avwH, avwFl);
+        if (!avw)
+            Note("[!!!] ANCHOR BOS - aktif view yok, yazma IMKANSIZ");
+        else if ((avwH >> 24) != 0x16)
+            Note("[!!!] ANCHOR SINIF BEKLENIYOR 16, GELDI %X", avwH >> 24);
+        else if (!(avwFl & 0x4000))
+            Note("[!!!] ANCHOR 0x4000 TASMiyor - sinyal zayif");
+        else
+            Note("[+] ANCHOR TEYIT: cls=16 fl&4000 OK");
+
+        /* (2) 0x16 sinif survey'i - hepsi +28..+4C ile (deri karsilastirmasi) */
+        Note("[acknex] survey: %d node, %d cls16, %d flag4000, aktif view sayisi=%d",
+             nobj, ncls16, nflag4000, nview);
+        for (int i = 0; i < n16; i++) {
+            uint32_t p = cls16Seen[i];
+            int32_t iv[10] = {0};
+            sread((const void*)(uintptr_t)(p + 0x28), iv, sizeof(iv));
+            uint32_t pf = rd32((const void*)(uintptr_t)(p + 0x1C));
+            /* wsprintfA %f DESTEKLEMEZ -> snprintf */
+            char l[200];
+            snprintf(l, sizeof(l),
+                     "    0x16[%d] %08X fl=%08X%s pos %.1f %.1f %.1f ang %.1f %.1f FOV %.1f",
+                     i, p, pf, (p == avw) ? " ANCHOR" : (pf & 0x4000) ? " F4000" : "      ",
+                     a8f(iv[0]), a8f(iv[1]), a8f(iv[2]),
+                     a8f(iv[3]), a8f(iv[4]), a8f(iv[8]));
+            Note("%s", l);
+            if (deriOk) {
+                float d[7] = { a8f(iv[0]), a8f(iv[1]), a8f(iv[2]),
+                               a8f(iv[3]), a8f(iv[4]), a8f(iv[5]), a8f(iv[8]) };
+                float r[7] = { deri[5], deri[6], deri[7],
+                               deri[8], deri[9], deri[10], deri[2] };
+                float worst = 0;
+                for (int k = 0; k < 7; k++) {
+                    float df = fabsf(d[k] - r[k]);
+                    if (df > worst) worst = df;
+                }
+                if (worst < 0.5f)
+                    Note("      => DERI ILE ESLESIYOR (fark %.4f)", worst);
+            }
+        }
+
+        /* (3) YAZMA HEDEFI - sadece oku, YAZMA YOK (Asama 4 oncesi) */
+        if (owner) {
+            int32_t iv[6] = {0,0,0,0,0,0};
+            sread((const void*)(uintptr_t)(owner + 0x28), iv, sizeof(iv));
+            Note("[acknex] OWNER(candidate) %08X cls=%X next==anchor", owner, ownerCls);
+            Note("    +28 ham: %d %d %d | %d %d %d", iv[0], iv[1], iv[2], iv[3], iv[4], iv[5]);
+            Note("    +28 /1024: %.3f %.3f %.3f | %.3f %.3f %.3f",
+                 a8f(iv[0]), a8f(iv[1]), a8f(iv[2]), a8f(iv[3]), a8f(iv[4]), a8f(iv[5]));
+            if (owner != camera)
+                Note("    NOT: owner != camera EV (%08X)", camera);
+            else
+                Note("    owner == camera EV (%08X)", camera);
+        } else {
+            Note("[acknex] OWNER bulunamadi (hicbir node next==anchor degil)");
+        }
+
+        /* (4) ZINCIR YURUYUSU: camera +0x04 -> ... ve anchor +0x04 -> ...
+           Kullanici teorisi: camera+0x04 aktif view'i takip eder.
+           KANITLA: her halkanin hdr/cls/fl/+28 degerlerini yaz,
+           anchor'a ulasilip ulasilamadigini isaretle. SADECE OKU. */
+        {
+            uint32_t c = camera;
+            for (int h = 0; h < 4 && c; h++) {
+                uint32_t nh = rd32((const void*)(uintptr_t)c);
+                uint32_t nf = rd32((const void*)(uintptr_t)(c + 0x1C));
+                int32_t  iv[6] = {0,0,0,0,0,0};
+                sread((const void*)(uintptr_t)(c + 0x28), iv, sizeof(iv));
+                char l[200];
+                snprintf(l, sizeof(l),
+                         "[acknex] zincir cam[%d] %08X cls=%02X fl=%08X%s%s pos %.1f %.1f %.1f ang %.1f %.1f",
+                         h, c, nh >> 24, nf,
+                         (c == avw) ? " <=ANCHOR" : "",
+                         (c == camera) ? " <=CAMERA" : "",
+                         a8f(iv[0]), a8f(iv[1]), a8f(iv[2]),
+                         a8f(iv[3]), a8f(iv[4]));
+                Note("%s", l);
+                uint32_t nx = rd32((const void*)(uintptr_t)(c + 4));
+                if (!nx || nx == c) { Note("[acknex] zincir cam[%d] sonlandi (+04=own/0)", h); break; }
+                if (nx == avw) { Note("[acknex] zincir cam->anchor: EVET (halka %d)", h + 1); break; }
+                c = nx;
+            }
+            if (avw) {
+                uint32_t a = avw;
+                for (int h = 0; h < 3 && a; h++) {
+                    uint32_t nh = rd32((const void*)(uintptr_t)a);
+                    uint32_t nf = rd32((const void*)(uintptr_t)(a + 0x1C));
+                    int32_t  iv[6] = {0,0,0,0,0,0};
+                    sread((const void*)(uintptr_t)(a + 0x28), iv, sizeof(iv));
+                    char l[200];
+                    snprintf(l, sizeof(l),
+                             "[acknex] zincir anc[%d] %08X cls=%02X fl=%08X pos %.1f %.1f %.1f ang %.1f %.1f",
+                             h, a, nh >> 24, nf,
+                             a8f(iv[0]), a8f(iv[1]), a8f(iv[2]),
+                             a8f(iv[3]), a8f(iv[4]));
+                    Note("%s", l);
+                    uint32_t nx = rd32((const void*)(uintptr_t)(a + 4));
+                    if (!nx || nx == a) { Note("[acknex] zincir anc[%d] sonlandi (+04=own/0)", h); break; }
+                    a = nx;
+                }
+            }
+        }
     }
 
     /* entity listesi: en fazla 32 node */
     unsigned char raw[64];
     char hx[112];
     int cnt = 0;
+
+    /* kamera pozisyonu (aktif view +28, fixed-point) -> mesafe hesabi */
+    float camx = 0, camy = 0, camz = 0;
+    bool camOk = false;
+    if (avw) {
+        int32_t iv[3];
+        if (sread((const void*)(uintptr_t)(avw + 0x28), iv, sizeof(iv))) {
+            camx = a8f(iv[0]); camy = a8f(iv[1]); camz = a8f(iv[2]);
+            camOk = true;
+        }
+    }
+    Note("[acknex] kamera pos (anchor +28 /1024): %s%.3f %.3f %.3f",
+         camOk ? "" : "OKUNAMADI ", camx, camy, camz);
+    Note("[acknex] player global = %08X  me=%08X  you=%08X", player, me, you);
+
     e = head;
     for (int i = 0; i < 32 && e; i++) {
         if (mn && (e < mn || e >= mx)) { Note("[-] E%d %08X arena disi - duruldu", i, e); break; }
@@ -1288,19 +1638,61 @@ static void acknex_scan(bool force)
             Note("[-] E%d %08X okunamadi - duruldu", i, e);
             break;
         }
-        Note("E%d addr=%08X hdr=%08X cls=%u next=%08X +8=%08X +C=%08X",
-             i, e, hdr, (unsigned)(hdr >> 24), nxt,
-             rd32((const void*)(uintptr_t)(e + 8)),
-             rd32((const void*)(uintptr_t)(e + 12)));
-        if (sread((const void*)(uintptr_t)e, raw, 64)) {
-            hex32(raw, hx, 32);    Note("    +00: %s", hx);
-            hex32(raw + 32, hx, 32); Note("    +20: %s", hx);
+        uint32_t flags = rd32((const void*)(uintptr_t)(e + 0x1C));
+
+        /* (a) ptr + sinif bayti + flags */
+        Note("E%d addr=%08X cls=%02X hdr=%08X fl=%08X next=%08X",
+             i, e, (unsigned)(hdr >> 24), hdr, flags, nxt);
+
+        /* (b) +28 alani (VIEW tipi fixed-point) - ham ve /1024 */
+        int32_t iv[6] = {0,0,0,0,0,0};
+        bool posOk = sread((const void*)(uintptr_t)(e + 0x28), iv, sizeof(iv));
+        if (posOk) {
+            Note("    +28 ham: %d %d %d | %d %d %d", iv[0], iv[1], iv[2], iv[3], iv[4], iv[5]);
+            Note("    +28 /1024: %.3f %.3f %.3f | %.3f %.3f %.3f",
+                 a8f(iv[0]), a8f(iv[1]), a8f(iv[2]), a8f(iv[3]), a8f(iv[4]), a8f(iv[5]));
         }
-        /* aday obje blogu: x,y,z | pan,tilt,roll (Asama 2 - yorum log'dan yapilir) */
-        float f6[6];
-        if (sread((const void*)(uintptr_t)(e + 0x3DC), f6, sizeof(f6)))
-            Note("    +3DC: %8.3f %8.3f %8.3f | %8.3f %8.3f %8.3f",
-                 f6[0], f6[1], f6[2], f6[3], f6[4], f6[5]);
+
+        /* (c) kameraya uzaklik: +3DC blogundaki float x,y,z kullanilir
+           (log'da bu blogun entity konumu oldugu goruldu) */
+        float p6[6];
+        bool pOk = sread((const void*)(uintptr_t)(e + 0x3DC), p6, sizeof(p6));
+        if (camOk && pOk) {
+            float dx = p6[0] - camx, dy = p6[1] - camy, dz = p6[2] - camz;
+            float d = sqrtf(dx * dx + dy * dy + dz * dz);
+            Note("    uzaklik: %.2f birim%s", d, (d < 30.0f) ? "  <= KENDI (30 birim)" : "");
+        }
+
+        /* (d) +3DC aday blogu (ham float) */
+        if (pOk)
+            Note("    +3DC f: %8.3f %8.3f %8.3f | %8.3f %8.3f %8.3f",
+                 p6[0], p6[1], p6[2], p6[3], p6[4], p6[5]);
+
+        /* (e) HAM DWORD SERISI: health/type/skill offset'leri header'da
+           olmadigi (atypes.h YOK) icin 0x40..0xC0 arasi ham degerler
+           log'a yazilir; makro/karsilastirma ile offset log'dan cikarilir. */
+        int32_t raw32[32];
+        if (sread((const void*)(uintptr_t)(e + 0x40), raw32, sizeof(raw32))) {
+            char l1[160], l2[160], l3[160], l4[160];
+            wsprintfA(l1, "    +40: %d %d %d %d %d %d %d %d",
+                      raw32[0], raw32[1], raw32[2], raw32[3],
+                      raw32[4], raw32[5], raw32[6], raw32[7]);
+            wsprintfA(l2, "    +60: %d %d %d %d %d %d %d %d",
+                      raw32[8], raw32[9], raw32[10], raw32[11],
+                      raw32[12], raw32[13], raw32[14], raw32[15]);
+            wsprintfA(l3, "    +80: %d %d %d %d %d %d %d %d",
+                      raw32[16], raw32[17], raw32[18], raw32[19],
+                      raw32[20], raw32[21], raw32[22], raw32[23]);
+            wsprintfA(l4, "    +A0: %d %d %d %d %d %d %d %d",
+                      raw32[24], raw32[25], raw32[26], raw32[27],
+                      raw32[28], raw32[29], raw32[30], raw32[31]);
+            Note("%s", l1); Note("%s", l2); Note("%s", l3); Note("%s", l4);
+        }
+
+        if (sread((const void*)(uintptr_t)e, raw, 64)) {
+            hex32(raw, hx, 32);    Note("    hx00: %s", hx);
+            hex32(raw + 32, hx, 32); Note("    hx20: %s", hx);
+        }
         cnt++;
         if (!nxt || nxt == e) break;
         e = nxt;

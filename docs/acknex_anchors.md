@@ -121,15 +121,24 @@ ent_next(e):
 ### 4c) Evrensel obje listesi + aktif view (Asama 2, statik kanit)
 
 - **head = `acknex_base + 0x260000`, next = `+0x04`** (entity listesinden ayri).
-- **`[obj+0x1C] & 0x4000` = "aktif view"** (kanit `100670E6/100670F6`:
-  `test dword [esi+1Ch],4000h`).
-- Aktif view'in `+0x28/+0x34` degerleri global `10271DA8/10271DB4` ile
-  `10068080` icinde senkron (kamera -> matris uretimi bu yoldan).
-- `camera` EV **aktif render kamerasi DEGIL**: ana menude `camera`/`light_view`
-  = `03120DB0` ve `+0x28..+0x3C` hepsi sifir, `render_view = 0`. Gercek kamera
-  turetilmis bloktan geldi: `DAC..DC0: 1204.012 95.618 -53.772 | 1.352 0.031
-  1279.500` + `D94..DA8: 1.000 1.778 93.994 | 0.500 0.500 270.440`
-  (aspect 1.778 = 16:9, FOV 93.994), `viewport 0 0 2560 1440`.
+  **CANLI KANIT (01.12.2026): listedeki tum node'lar sinif 0x16** (survey
+  "10 node, 10 cls16" / "6 node, 6 cls16") -> **bu bir VIEW listesi; 0x16 = VIEW
+  sinifi KESIN.** Baska sinifli nesne bu listede gorulmedi.
+- **`[obj+0x1C] & 0x4000`** (kanit `100670E6/100670F6`:
+  `test dword [esi+1Ch],4000h`). **YON KESINLESTI (`10068080` okundu):**
+  `ecx` = kaynak (float), `edx` = hedef (int), `*101B0DE0` (=1024.0) ile
+  donusum; cagri `ecx=10271DA8 (deri)`, `edx=[esi+28h]` ->
+  **`deri` -> `nesne+0x28/+0x34` YAZAR** (float -> int, x1024).
+  Yani 0x4000 tasiyan nesneler o fonksiyon calistiginda motor tarafindan
+  **ustune yazilir**.
+- **0x4000 GUVENILIR DEGIL (canli):** anchor her zaman tasmiyor
+  (orn. anchor `fl=00000001` ile taramalar var) ve ayni nesne zamanla
+  `24404041` -> `24400041` oluyor (bit kapaniyor). Ayrisc icin **`deri`
+  eslesme testi** kullaniliyor: `deri fark max=0.0000 -> DERI ILE ESLESIYOR`
+  (anchor ile birebir, iki farkli oturumda dogrulandi).
+- `camera` EV **aktif render kamerasi DEGIL**: `camera` ve `light_view`
+  **AYNI nesne** (orn. `0388EE48`), `+0x28..+0x3C` hepsi sifir, `render_view = 0`.
+  Gercek kamera `deri` blogundan geliyor.
 
 ### 4d) KESIN ANCHOR: aktif view pointer globali (canli log kaniti, 01.12.2026)
 
@@ -146,12 +155,90 @@ ent_next(e):
 - **`aktif view* = *(acknex_base + 0x271E6C)`**  (RVA 0x271E6C, `.data`)
 - Ayni deger `deri DAC..DC0` bloğunda = `+28/+2C/+30 | +34/+38/+3C`
   (`x y z | pan tilt roll`) -> **deri bloğu bu objeden geliyor** (senkron).
-- Dogrulama: `hdr` ust bayti **0x16** (VIEW sinifi) + `fl & 0x4000` set.
+- Dogrulama: `hdr` ust bayti **0x16** (VIEW sinifi). `fl & 0x4000` **her zaman
+  set degil** (bkz. 4c) -> ana dogrulama `deri` eslesme testidir.
 - Menude FOV 60.000 / onceki oturumda 93.994 -> FOV ayari duruma gore degisiyor,
   sabit degil.
 - **Aimbot yazilacak obje = `*(base+0x271E6C)`, alan `+0x34` (pan) / `+0x38` (tilt),
   int /1024 = DERECE.** Menu'de kamera sabit; maçta fare ile `cam_dump`
   "cam degisim +034/+038" satiri kanit olacak.
+
+### 4e) YAZMA ZINCIRI: deri blogunu kim besliyor (disasm, 01.12.2026)
+
+Iki yazici var, yonleri farkli:
+
+**(A) `1007D880(view*)` -> ANCHOR + DERI (nesne -> global)**
+```
+1007D880: mov ecx,[esp+8]           ; arguman = view*
+1007D885: mov [10271E6C],ecx        ; ANCHOR GLOBAL = arguman
+          fild [ecx+34h] * (1/1024) -> [10271DB4]   ; pan
+          fild [ecx+38h] * (1/1024) -> [10271DB8]   ; tilt
+          fild [ecx+3Ch] * (1/1024) -> [10271DBC]   ; roll
+          fild [ecx+28h] * (1/1024) -> [10271DA8]   ; x
+          fild [ecx+2Ch] * (1/1024) -> [10271DAC]   ; y
+          fild [ecx+30h] * (1/1024) -> [10271DB0]   ; z
+          fild [ecx+48h] * (1/1024) -> [10271D9C]   ; FOV
+          fild [ecx+40h] * (1/1024) + 0.5 -> [10271DA0]
+          fild [ecx+44h] * (1/1024) + ... -> [10271DA4]
+          fild [ecx+4Ch] * (1/1024) -> [10271D94]   ; = 1.0
+```
+**deri blogu = `base + 0x271D94`, 12 float:**
+`[+4C=1.0, ?, FOV(+48), 0.5(+40), 0.5(+44), x, y, z, pan, tilt, roll, ?]`
+-> log'daki `deri D94..DC0` ile **birebir** (`deri fark max=0.0000`).
+
+Cagrilari: `100114DA`, `10013353` (once deri'yi local'e kopyalar), `1007D986`,
+`1007DEF5`, **`1007F3F2`**:
+```
+1007F3D1: mov esi,[esp+8] ; arguman
+1007F3D7: jne ... ; yoksa
+1007F3D9: mov esi,[10243E90]       ; CAMERA globali (base+0x243E90)
+1007F3DF: cmp esi,[10271BC8]       ; son aktif view
+1007F3E5: je  skip                 ; degismediyse cagirma
+1007F3F2: call 1007D880            ; SetActiveView
+```
+Ikinci yazici `10080FA5`: `mov [10271E6C], eax` burada `eax = [10243E94]`
+= **light_view** (epler `!= ebp` ise).
+
+**(B) `100670E6` dongusu -> DERI'YI 0x4000 NESNELERINE YAZAR (global -> nesne)**
+```
+100670E6: mov esi,[10260000]       ; liste head (base+0x260000)
+100670F1: mov edi,4000h
+100670F6: test [esi+1Ch],edi       ; fl & 0x4000
+100670F9: je  next
+100670FB: lea edx,[esi+28h]        ; HEDEF = nesne x,y,z
+100670FE: mov ecx,10271DA8h        ; KAYNAK = deri
+10067103: call 10068080            ; float*1024 -> int
+10067108: lea edx,[esi+34h]        ; HEDEF = nesne pan,tilt,roll
+1006710B: mov ecx,10271DB4h
+10067110: call 10068080
+10067115: mov esi,[esi+4]          ; next
+```
+`10068080`: `ecx`=kaynak float, `edx`=hedef int, `*101B0DE0` (=1024.0),
+`call 10173E50` (float->int) -> **yon kesin: deri -> nesne.**
+
+**(C) deri'nin ASIL kaynagi (canli test, 22:44):**
+- `kaynak 2660FC: 0.000 0.000 0.000 | deri xyz fark max=1657.5703 -> eslesmiyor`
+  -> `102660FC..104` **aktif degil**.
+- `dizi 264748: blk=187D5D08 count=0 arr=00000000` -> `count=0`, dizi yolu
+  (`100670AF`) da **atlandi** (`jle 100670E5`).
+- `deri fark max=0.0000 -> DERI ILE ESLESIYOR` (anchor ile).
+-> **Kalan tek yazici (A): `deri <- anchor`.** Yani anchor'un `+0x28..+0x4C`
+alanlari gercek kaynaktir; **yazma hedefi anchor view'dir**.
+
+### 4f) `+0x04` = liste sirasi, PARENT/CHILD DEGIL (kanit)
+
+`camera -> +0x04` zinciri ile survey sirasi karsilastirildi:
+```
+0x16[3] 0388EE48 <=CAMERA   (fl=00008000, pos 0,0,0)
+0x16[4] 783C6C90            (fl=21402041, pos -500,1400,100)
+0x16[5] 3AF381B1 <=ANCHOR   (fl=24404041, pos 4842.6,24.3,-17.4)
+zincir cam->anchor: EVET (halka 2)
+```
+Zincir halkalari birebir survey indisleri -> **`+0x04` sadece listeyi tasir.**
+- `OWNER(candidate)` = "anchor'un listedeki oncesi" demektir; bazi taramalarda
+  `camera EV`, bazilarinda farkli nesne, bazilarinda **yok** (anchor listenin
+  basindaysa). **Yazma hedefi olarak kullanilamaz.**
+- `camera+0x04` her zaman anchor'u gostermez (halka 1 de olabilir, 2 de).
 
 ### 5) Diger yararli export'lar
 

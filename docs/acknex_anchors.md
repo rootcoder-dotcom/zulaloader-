@@ -246,6 +246,79 @@ Zincir halkalari birebir survey indisleri -> **`+0x04` sadece listeyi tasir.**
 - `client_find` 0x12960, `engine_getvar(name)` 0x11C70 -> `1001D110` ad lookup'i,
   donus: tanimlayici; `+8` = tip. **offset'i bilmeden ad ile de erisilebilir.**
 
+### 4g) ASAMA 2'NIN GERCEK LISTESI: ENTITY ring'i (VIEW listesi DEGIL)
+
+**Sorun:** `base+0x260000` listesi survey'de **%100 VIEW** cikti (10/10, 6/6
+node cls=0x16). VIEW sadece kamera: poz, acI, arc. **VIEW'de health/type/skill
+YOK.** ESP'in ihtiyaci ENTITY listesi: **ayri ring, ayri sinif bayti.**
+
+**Yol (player globali dolunca):**
+1. `player = *(base + 0x243F2C)` -> elde ayni anda **sinif bayti** ve **ring cipasi**.
+2. `+0x00/+0x04` link alanlari VIEW'larda oldugu gibi -> `player`'dan `+0x04`
+   yuruyerek ring'i dolas, `player`'a donunce dur (guvenlik: max 64 halka).
+3. Ring'deki her node'un **sinif baytini player'inkiyle karsilastir**;
+   eslesmeyenleri at -> prop / isik / decal gurultusu kendiliginden elenir.
+4. Kabul: >= 8 entity'de tam 2 farkli deger alan slot = **TAKIM** (skill[]);
+   yerel oyuncunun degeri hangi taraftaysa o **dost**.
+
+**KURAL: `player=00000000` iken bu adim YAZILMAZ** - menu'de henuz mac yok,
+bosa calisir. Maca girince player dolar, o zaman yazilir.
+
+### 4h) ASAMA 4 ONCESI: yazma testi (B yazicisi nedeniyle duzeltilmis)
+
+Iki yazici var, yonleri farkli (bkz. 4e):
+- **A** `1007D880`: nesne -> deri (anchor int /1024 -> deri float)
+- **B** `100670E6`: deri -> nesne (deri float x1024 -> nesne int, `fl & 0x4000`)
+
+**B varsa nesneye yazip birakmak yetmez**: B `+28..+3C`'yi deri'den geri
+basar, deger 1-2 karede eski haline doner ve "tutmuyor" sanilir.
+**Birimler karisik:** deri **FLOAT**, nesne **INT** fixed-point. Karistirma.
+
+**PROSEDUR (sira):**
+1. Nesneye `+0x34` / `+0x38`'e **int** yaz: `(int)(derece * 1024.0f)`;
+   tilt'i **+-92160** (`+-90 * 1024`) icinde clamp'le, pan 0..368640 wrap.
+2. **5 kare boyunca geri oku**, her kare degerini `cheat.log`'a yaz.
+3. Deger 1-2 karede donuyorsa -> **B'den once davranmak gerek**: A'nin
+   cagiricisini hook'la ve yaziyi **A'dan hemen sonra** yap (**Present'te degil**).
+4. Hala donuyorsa kaynak oyunun kendi input kodu -> **ayni karede fare
+   deltasini sifirla**.
+5. `deri`'ye yazma ancak 1-3 basarisiz olursa; deri muhtemelen kare ici
+   gecici, kalici degil.
+
+**B ile ilgili olcumum (canli, 22:44):** B'nin bulundugu fonksiyonun karede
+calistigi kaniti YOK - `kaynak 2660FC = 0.000 0.000 0.000` (deri ile
+eslesmiyor) ve `dizi 264748 count=0` (dizi yolu `jle` ile atlandi). Yani su
+an deri'yi A besliyor gorunuyor. Test yine de **5 kare geri okuma** ile
+yapilir; sonuc bunu ya dogrular ya da tekzip eder - tahmin yok.
+
+### 4i) EXTERNAL MIMARISI: surucu IOCTL + ayri surec overlay (02.12.2026)
+
+Oyuna DLL GIRMEZ. Okuma/yazma `IOCTL_ZULA_READ_MEMORY` (0x801) /
+`WRITE_MEMORY` (0x802), modul `GET_MODULE` (0x803) uzerinden. Sürücü
+`rw_copy` = `MmCopyVirtualMemory(PsGetCurrentProcess(), local, proc, remote, ...)`
+-> **baglam gerektirmez, dis surecten calisir** (kanit: overlay.exe
+`--pid` ile baglandi).
+
+**Canli kanit (02.12.2026):**
+- `GET_MODULE acknex.dll` dis surecten: `base=61520000` / `60CE0000`
+  (A8 `SizeOfImage=A43000` ile uyumlu) - PEB32 yuruyusu calisiyor.
+- `\\.\zuladrv2` acilmazsa `\\.\GLOBALROOT\Device\zuladrv2` fallback'i
+  kdmapper map'lenmis surecte de calisiyor (elevated olmadan bile).
+- **Zamanlama penceresi (kritik):** enjeksiyon `modul >= 40 && d3d9.dll HENUZ YOK`
+  iken yapilmalidir. `d3d9` yuklendikten sonra `Direct3DCreate9` cagrisi
+  gectigi icin internal zincirde `present` sayaci 0 kalir (02.12.2026
+  olcumu: 19 dk gecikmeli inject -> present 0; modul=40'da inject ->
+  `present 120/240/360` + `[hotkey] INSERT thread aktif` + `ImGui hazir`).
+- Internal'da `taskkill /IM zula.exe` BE tarafindan **Erisim engellendi**
+  -> pencereye `WM_CLOSE` + `SC_CLOSE` (close_game.ps1) ile kapanir.
+
+**INSERT (iki zincirde de ayni cozum):** `WM_KEYDOWN` yalnizca odakli
+pencereye gider (konsol/launcher ondeyken oyun gormez) -> hotkey thread
+`GetAsyncKeyState` ile global yakalar; `g_open` volatile, istek `g_toggle`
+uzerinden render thread'ine gecilir (user32 hook'lari tek thread'de).
+`feed_input()` ile girdi odaktan bagimsiz beslenir (`ScreenToClient` sart);
+menu acikken `WM_INPUT/WM_MOUSEMOVE/LBUTTONDOWN/UP/RBUTTONDOWN/UP` yutulur.
+
 ## Teknik kurallar (kod yazarken)
 
 - lite-C struct **alignment = 1 byte** -> header ile derleceksek `/Zp1`.

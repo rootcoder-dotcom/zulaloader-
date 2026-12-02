@@ -26,10 +26,49 @@
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
 
 static HMODULE g_ga = nullptr;
-static bool g_open = false, g_ready = false, g_unload = false, g_keyWait = false;
+/* g_open: hotkey thread YAZAR, render thread OKUR -> volatile.
+   g_toggle: thread istegi (+1 ac, -1 kapat); user32 hook'lari (menu_open_side
+   vs.) tek thread'de kalsin diye render thread'inde islenir. */
+static volatile bool  g_open = false;
+static volatile int   g_toggle = 0;
+static HANDLE        g_hkThread = NULL;
+static bool  g_ready = false, g_unload = false;
 static std::string g_log;
 static HWND g_wnd = nullptr;
 static WNDPROC g_origProc = nullptr;
+static DWORD   g_pid = 0;              /* watermark icin */
+static ImVec2  g_dragO = { 0, 0 };     /* menu surukleme ofseti */
+static bool    g_dragOn = false;
+
+/* ================= BOLUM 1: fare (user32) hook =================
+   Oyun FPS'lik her karede ShowCursor(FALSE), ClipCursor(...) ve mouselook
+   icin SetCursorPos cagirir. Menu acikken bu uc cagri da emilir:
+     SetCursorPos -> TRUE don (islem yapma): oyun imleci merkeze cekmesin
+     ClipCursor   -> o_clip(NULL): kirpmayi birak (imleci serbest birak)
+     ShowCursor   -> oyunun sayaci negatifleme: imlec gorunur kalsin
+   Hook'lar MinHook ile, hedefler GetProcAddress ile (surum bagimsiz). */
+static BOOL (__stdcall* g_oSetPos)(int, int) = nullptr;
+static BOOL (__stdcall* g_oClip)(const RECT*) = nullptr;
+static int  (__stdcall* g_oShow)(BOOL) = nullptr;
+static bool g_cursorHooked = false;
+
+static BOOL __stdcall hk_setpos(int x, int y)
+{
+    if (g_open) return TRUE;                 /* menu acikken merkeze cekmesin */
+    return g_oSetPos(x, y);
+}
+static BOOL __stdcall hk_clip(const RECT* r)
+{
+    if (g_open) return g_oClip(NULL);         /* kirpmayi birak */
+    return g_oClip(r);
+}
+static int __stdcall hk_show(BOOL s)
+{
+    int r = g_oShow(s);
+    /* sayac her cagrida 1 degisir; negatiflestiginde durur -> sonsuz degil */
+    if (g_open) while (r < 0) r = g_oShow(TRUE);
+    return r;
+}
 
 /* --- DX9 zinciri ---
    Direct3DCreate9 (MinHook, .text'e tek yama) -> IDirect3D9 yakalanir
@@ -148,9 +187,36 @@ static void* g_local = nullptr;
 static int g_localTeam = 0;
 
 struct Cfg {
+    /* --- mevcut anahtarlar (config kaydet/yukle bunlari korur) --- */
     bool esp = false, teamOnly = false, aim = false, noRecoil = false, ammo = false, speed = false;
     int key = VK_RBUTTON;
     float fov = 8.f, speedVal = 2.5f;
+
+    /* --- Gorsel modulu (Asem 3 cizim baglaninca etkili; simdi ayar) --- */
+    bool box = true, nm = true, dist = true, hpBar = true, teamColor = true;
+    bool snapline = false, headDot = false, espKey = false;
+    float espDist = 150.f;         /* cizim mesafesi (birim) */
+    float circleFov = 8.f;         /* FOV cemberi (aim FOV'undan AYRI) */
+    bool  circle = false;
+    float fillA = 0.35f;           /* dolgu saydamligi */
+
+    /* --- Nisan modulu --- */
+    bool aimSmooth = false, aimHead = true, aimTeam = false, aimHold = false;
+    int  aimTarget = 0;             /* 0 = en yakin, 1 = en az can */
+    int  aimKey = VK_RBUTTON;
+    float aimRange = 300.f;         /* menzil siniri (birim) */
+    float aimTilt = 80.f;           /* dikey sinirlama (tilt clamp, derece) */
+
+    /* --- Oyuncu modulu --- */
+    bool hpLock = false;           /* can sabitleme */
+    bool posMem = false;           /* pozisyon hatirlaniyor mu */
+    float posX = 0.f, posY = 0.f, posZ = 0.f;
+
+    /* --- Sistem --- */
+    int  menuKey = VK_INSERT;
+    bool wmOn = true;              /* watermark ac/kapa */
+    int  theme = 0;                /* 0 normal, 1 sikik, 2 ferah */
+    float mx = 24.f, my = 96.f;    /* menu konumu (hatirlanir) */
 };
 static Cfg cfg;
 
@@ -182,23 +248,109 @@ static bool w2s(const Cam& c, const V3& p, ImVec2& o)
     return true;
 }
 
-static void Note(const char* fmt, ...)
+/* Tek log yolu: g_log (menu) + C:\zula\cheat.log (kanit).
+   CAP ortak - Note ile NoteBig arasinda tutarsiz silinme olmasin. */
+#define LOG_CAP 40000
+static void log_push(const char* b)
 {
-    char b[256];
-    va_list a;
-    va_start(a, fmt);
-    vsprintf_s(b, fmt, a);
-    va_end(a);
-
     g_log += b;
     g_log += "\n";
-    if (g_log.size() > 20000) g_log.erase(0, g_log.size() - 20000);
+    if (g_log.size() > LOG_CAP) g_log.erase(0, g_log.size() - LOG_CAP);
 
     std::ofstream f("C:\\zula\\cheat.log", std::ios::app);
     if (f) {
         SYSTEMTIME t;
         GetLocalTime(&t);
         f << "[" << t.wHour << ":" << t.wMinute << ":" << t.wSecond << "] " << b << "\n";
+    }
+}
+
+static void Note(const char* fmt, ...)
+{
+    char b[256];
+    va_list a;
+    va_start(a, fmt);
+    /* vsprintf_s TASA DA PROCESS'i oldurur -> _TRUNCATE ile guvenli kes */
+    vsnprintf_s(b, sizeof(b), _TRUNCATE, fmt, a);
+    va_end(a);
+    log_push(b);
+}
+
+/* Uzun satir dump'lari (48 dword'luk entity satiri ~600 bayt; 256'ya sigmaz). */
+static void NoteBig(const char* fmt, ...)
+{
+    char b[1024];
+    va_list a;
+    va_start(a, fmt);
+    vsnprintf_s(b, sizeof(b), _TRUNCATE, fmt, a);
+    va_end(a);
+    log_push(b);
+}
+
+/* ============ BOLUM 1: fare hook kurulumu + imlec rutini ============ */
+static void hook_user32()
+{
+    if (g_cursorHooked) return;
+    HMODULE u = GetModuleHandleA("user32.dll");
+    if (!u) return;
+    struct { const char* n; void* det; void** org; } tb[] = {
+        { "SetCursorPos", (void*)hk_setpos, (void**)&g_oSetPos },
+        { "ClipCursor",   (void*)hk_clip,   (void**)&g_oClip   },
+        { "ShowCursor",   (void*)hk_show,   (void**)&g_oShow   },
+    };
+    int ok = 0;
+    for (auto& t : tb) {
+        void* tgt = (void*)GetProcAddress(u, t.n);
+        if (!tgt) continue;
+        if (MH_CreateHook(tgt, t.det, t.org) == MH_OK &&
+            MH_EnableHook(tgt) == MH_OK) ok++;
+    }
+    g_cursorHooked = (ok == 3);
+    Note("[fare] user32 hook %d/3 (SetCursorPos/ClipCursor/ShowCursor)", ok);
+}
+
+/* INSERT acilista: kirpmayi birak, imleci pencere merkezine al, sayaci ac. */
+static void menu_open_side()
+{
+    hook_user32();
+    if (g_oClip) g_oClip(NULL);
+    if (g_oShow) { int r = 0; while ((r = g_oShow(TRUE)) < 0) {} }
+    if (g_oSetPos && g_wnd) {
+        RECT r;
+        if (GetWindowRect(g_wnd, &r))
+            g_oSetPos((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+    }
+    Note("[fare] menu acildi - imlec serbest");
+}
+
+/* INSERT kapanista: sayaci oyunun istedigi yere gotur (gerisi oyunun
+   kendi ClipCursor/ShowCursor cagrisiyla bir sonraki karede kurulur). */
+static void menu_close_side()
+{
+    if (g_oShow) { int r = 0; while ((r = g_oShow(FALSE)) >= 0) {} }
+    Note("[fare] menu kapandi - imlec oyunun kontrolunde");
+}
+
+/* --- HOTKEY THREAD ---
+   WM_KEYDOWN yalnizca ODakli pencereye gider: konsol/launcher ondeyken
+   oyun INSERT'i gormez. GetAsyncKeyState her thread'den global okunur ->
+   INSERT odaktan bagimsiz yakalanir. RegisterHotKey KULLANILMAZ (sistem
+   genelinde oyunun tusunu calar). */
+static DWORD WINAPI hotkey_thread(LPVOID)
+{
+    bool wasKey = false, wasEsc = false;
+    for (;;) {
+        if (g_unload) return 0;
+        bool down = (GetAsyncKeyState(cfg.menuKey) & 0x8000) != 0;
+        if (down && !wasKey) g_toggle = g_open ? -1 : 1;   /* kenar: bir kez */
+        wasKey = down;
+
+        /* ESC: menu aciksa kapat (oyunun menu tusuyla carpismasin) */
+        bool esc = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
+        if (esc && !wasEsc && g_open) g_toggle = -1;
+        wasEsc = esc;
+
+        Sleep(15);
     }
 }
 
@@ -365,7 +517,41 @@ static void cfg_save()
       << "speed="    << (cfg.speed    ? 1 : 0) << "\n"
       << "key="      << cfg.key      << "\n"
       << "fov="      << cfg.fov      << "\n"
-      << "speedVal=" << cfg.speedVal << "\n";
+      << "speedVal=" << cfg.speedVal << "\n"
+      /* Gorsel */
+      << "box="      << (cfg.box      ? 1 : 0) << "\n"
+      << "nm="       << (cfg.nm       ? 1 : 0) << "\n"
+      << "dist="     << (cfg.dist     ? 1 : 0) << "\n"
+      << "hpBar="    << (cfg.hpBar    ? 1 : 0) << "\n"
+      << "teamColor="<< (cfg.teamColor? 1 : 0)<< "\n"
+      << "snapline=" << (cfg.snapline ? 1 : 0) << "\n"
+      << "headDot="  << (cfg.headDot  ? 1 : 0) << "\n"
+      << "espKey="   << (cfg.espKey   ? 1 : 0) << "\n"
+      << "espDist="  << cfg.espDist   << "\n"
+      << "circle="   << (cfg.circle   ? 1 : 0) << "\n"
+      << "circleFov="<< cfg.circleFov << "\n"
+      << "fillA="    << cfg.fillA     << "\n"
+      /* Nisan */
+      << "aimSmooth="<< (cfg.aimSmooth? 1 : 0) << "\n"
+      << "aimHead="  << (cfg.aimHead  ? 1 : 0) << "\n"
+      << "aimTeam="  << (cfg.aimTeam  ? 1 : 0) << "\n"
+      << "aimHold="  << (cfg.aimHold  ? 1 : 0) << "\n"
+      << "aimTarget="<< cfg.aimTarget << "\n"
+      << "aimKey="   << cfg.aimKey    << "\n"
+      << "aimRange=" << cfg.aimRange  << "\n"
+      << "aimTilt="  << cfg.aimTilt   << "\n"
+      /* Oyuncu */
+      << "hpLock="   << (cfg.hpLock   ? 1 : 0) << "\n"
+      << "posMem="   << (cfg.posMem   ? 1 : 0) << "\n"
+      << "posX="     << cfg.posX << "\n"
+      << "posY="     << cfg.posY << "\n"
+      << "posZ="     << cfg.posZ << "\n"
+      /* Sistem */
+      << "menuKey="  << cfg.menuKey   << "\n"
+      << "wmOn="     << (cfg.wmOn     ? 1 : 0) << "\n"
+      << "theme="    << cfg.theme     << "\n"
+      << "mx="       << cfg.mx        << "\n"
+      << "my="       << cfg.my        << "\n";
 }
 
 static void cfg_load()
@@ -379,16 +565,51 @@ static void cfg_load()
         std::string k = line.substr(0, eq);
         std::string v = line.substr(eq + 1);
         std::istringstream is(v);
-        if      (k == "esp")      { int t = 0; is >> t; cfg.esp = (t != 0); }
-        else if (k == "teamOnly") { int t = 0; is >> t; cfg.teamOnly = (t != 0); }
-        else if (k == "aim")      { int t = 0; is >> t; cfg.aim = (t != 0); }
-        else if (k == "noRecoil") { int t = 0; is >> t; cfg.noRecoil = (t != 0); }
-        else if (k == "ammo")     { int t = 0; is >> t; cfg.ammo = (t != 0); }
-        else if (k == "speed")    { int t = 0; is >> t; cfg.speed = (t != 0); }
-        else if (k == "key")      { is >> cfg.key; }
-        else if (k == "fov")      { is >> cfg.fov; }
-        else if (k == "speedVal") { is >> cfg.speedVal; }
+        int t = 0;
+        /* bool anahtarlar: tamlama == 1 olan her sey bool olarak okunur */
+        if      (k == "esp")       { is >> t; cfg.esp = (t != 0); }
+        else if (k == "teamOnly")  { is >> t; cfg.teamOnly = (t != 0); }
+        else if (k == "aim")       { is >> t; cfg.aim = (t != 0); }
+        else if (k == "noRecoil")  { is >> t; cfg.noRecoil = (t != 0); }
+        else if (k == "ammo")      { is >> t; cfg.ammo = (t != 0); }
+        else if (k == "speed")     { is >> t; cfg.speed = (t != 0); }
+        else if (k == "box")       { is >> t; cfg.box = (t != 0); }
+        else if (k == "nm")        { is >> t; cfg.nm = (t != 0); }
+        else if (k == "dist")      { is >> t; cfg.dist = (t != 0); }
+        else if (k == "hpBar")     { is >> t; cfg.hpBar = (t != 0); }
+        else if (k == "teamColor") { is >> t; cfg.teamColor = (t != 0); }
+        else if (k == "snapline")  { is >> t; cfg.snapline = (t != 0); }
+        else if (k == "headDot")   { is >> t; cfg.headDot = (t != 0); }
+        else if (k == "espKey")    { is >> t; cfg.espKey = (t != 0); }
+        else if (k == "circle")    { is >> t; cfg.circle = (t != 0); }
+        else if (k == "aimSmooth") { is >> t; cfg.aimSmooth = (t != 0); }
+        else if (k == "aimHead")   { is >> t; cfg.aimHead = (t != 0); }
+        else if (k == "aimTeam")   { is >> t; cfg.aimTeam = (t != 0); }
+        else if (k == "aimHold")   { is >> t; cfg.aimHold = (t != 0); }
+        else if (k == "hpLock")    { is >> t; cfg.hpLock = (t != 0); }
+        else if (k == "posMem")    { is >> t; cfg.posMem = (t != 0); }
+        else if (k == "wmOn")      { is >> t; cfg.wmOn = (t != 0); }
+        /* sayisal anahtarlar */
+        else if (k == "key")       { is >> cfg.key; }
+        else if (k == "fov")       { is >> cfg.fov; }
+        else if (k == "speedVal")  { is >> cfg.speedVal; }
+        else if (k == "espDist")   { is >> cfg.espDist; }
+        else if (k == "circleFov") { is >> cfg.circleFov; }
+        else if (k == "fillA")     { is >> cfg.fillA; }
+        else if (k == "aimTarget") { is >> cfg.aimTarget; }
+        else if (k == "aimKey")    { is >> cfg.aimKey; }
+        else if (k == "aimRange")  { is >> cfg.aimRange; }
+        else if (k == "aimTilt")   { is >> cfg.aimTilt; }
+        else if (k == "posX")      { is >> cfg.posX; }
+        else if (k == "posY")      { is >> cfg.posY; }
+        else if (k == "posZ")      { is >> cfg.posZ; }
+        else if (k == "menuKey")   { is >> cfg.menuKey; }
+        else if (k == "theme")     { is >> cfg.theme; }
+        else if (k == "mx")        { is >> cfg.mx; }
+        else if (k == "my")        { is >> cfg.my; }
     }
+    if (cfg.menuKey <= 0 || cfg.menuKey > 0xFE) cfg.menuKey = VK_INSERT;
+    if (cfg.aimKey  <= 0 || cfg.aimKey  > 0xFE) cfg.aimKey = VK_RBUTTON;
 }
 
 /* ===================== resolve() =====================
@@ -716,40 +937,648 @@ static void esp()
     (void)ds;
 }
 
+/* ================= BOLUM 2: tasarim =================
+   Tek vurgu rengi, koyu zemin, ince kenarlik. Gokkusaigi + golge kalabaligi
+   "premium" degil, ucuz durur.
+   Palet (kabul 5: menu'de varsayilan ImGui goruntusu KALMAZ): */
+static const ImVec4 C_BG    = { 14/255.f, 15/255.f, 18/255.f, 0.98f };  /* #0E0F12 */
+static const ImVec4 C_CARD  = { 22/255.f, 24/255.f, 29/255.f, 1.00f };  /* #16181D */
+static const ImVec4 C_FRAME = { 33/255.f, 36/255.f, 48/255.f, 1.00f };  /* #212430 */
+static const ImVec4 C_TEXT  = { 224/255.f,229/255.f,236/255.f,1.00f };  /* #E0E5EC */
+static const ImVec4 C_DIM   = { 115/255.f,120/255.f,128/255.f,1.00f };  /* #737880 */
+static const ImVec4 C_ACC   = { 89/255.f, 199/255.f,255/255.f,1.00f };  /* #59C7FF */
+static const ImVec4 C_ACCD  = { 42/255.f, 110/255.f,143/255.f,1.00f };  /* #2A6E8F */
+#define ACCU IM_COL32(89, 199, 255, 255)
+
+/* olculer (kabul: 460x430, baslik 34, durum 24, toggle 34x18, slider 6) */
+#define M_W      460.f
+#define M_H      430.f
+#define M_TITLE  34.f
+#define M_STATUS 24.f
+
+static void style_premium()
+{
+    ImGuiStyle& s = ImGui::GetStyle();
+    s.WindowRounding = 10.f; s.ChildRounding = 8.f; s.FrameRounding = 6.f;
+    s.GrabRounding = 6.f;    s.ScrollbarRounding = 6.f;
+    s.WindowPadding = { 16, 14 }; s.FramePadding = { 10, 6 };
+    s.ItemSpacing = { 10, 9 };    s.WindowBorderSize = 1.f;
+    s.ScrollbarSize = 8.f;
+
+    ImVec4* c = s.Colors;
+    c[ImGuiCol_WindowBg]       = C_BG;
+    c[ImGuiCol_ChildBg]        = C_CARD;
+    c[ImGuiCol_Border]         = { 1, 1, 1, 0.07f };
+    c[ImGuiCol_PopupBg]        = C_CARD;
+    c[ImGuiCol_FrameBg]        = C_FRAME;
+    c[ImGuiCol_FrameBgHovered] = { 0.180f, 0.190f, 0.220f, 1.00f };
+    c[ImGuiCol_FrameBgActive]  = { 0.220f, 0.235f, 0.270f, 1.00f };
+    c[ImGuiCol_Text]           = C_TEXT;
+    c[ImGuiCol_TextDisabled]   = C_DIM;
+    c[ImGuiCol_CheckMark]      = C_ACC;
+    c[ImGuiCol_SliderGrab]     = C_ACC;
+    c[ImGuiCol_SliderGrabActive] = C_ACC;
+    c[ImGuiCol_Button]         = C_FRAME;
+    c[ImGuiCol_ButtonHovered]  = { 0.200f, 0.215f, 0.250f, 1.00f };
+    c[ImGuiCol_ButtonActive]   = C_ACCD;
+    c[ImGuiCol_Header]         = C_FRAME;
+    c[ImGuiCol_HeaderHovered]  = { 0.200f, 0.215f, 0.250f, 1.00f };
+    c[ImGuiCol_HeaderActive]   = C_ACCD;
+    c[ImGuiCol_Separator]      = { 1, 1, 1, 0.06f };
+    c[ImGuiCol_ResizeGrip]    = C_FRAME;
+    c[ImGuiCol_TitleBg]        = C_BG;
+    c[ImGuiCol_TitleBgActive]  = C_BG;
+    c[ImGuiCol_ScrollbarBg]    = C_CARD;
+    c[ImGuiCol_ScrollbarGrab]  = C_FRAME;
+    c[ImGuiCol_ScrollbarGrabHovered] = { 0.200f, 0.215f, 0.250f, 1.00f };
+    c[ImGuiCol_ScrollbarGrabActive]  = C_ACCD;
+    c[ImGuiCol_PlotHistogram]  = C_ACC;
+    /* tab (1.93: TabActive -> TabSelected) - ayni vurgu rengi */
+    c[ImGuiCol_Tab]               = { 0.090f, 0.095f, 0.110f, 1.00f };
+    c[ImGuiCol_TabHovered]        = { 0.349f, 0.780f, 1.000f, 0.35f };
+    c[ImGuiCol_TabSelected]       = { 0.145f, 0.153f, 0.175f, 1.00f };
+    c[ImGuiCol_TabSelectedOverline] = C_ACC;
+    c[ImGuiCol_TabDimmed]         = { 0.080f, 0.085f, 0.100f, 1.00f };
+    c[ImGuiCol_TabDimmedSelected] = { 0.120f, 0.127f, 0.145f, 1.00f };
+}
+
+/* Tema yogunlugu: 0 normal / 1 sikik / 2 ferah (Bolum 3 - Sistem). */
+static void apply_theme()
+{
+    ImGuiStyle& s = ImGui::GetStyle();
+    if (cfg.theme == 1) {
+        s.WindowPadding = { 12, 10 }; s.ItemSpacing = { 8, 6 };  s.FramePadding = { 8, 5 };
+        s.ScrollbarSize = 7.f;
+    } else if (cfg.theme == 2) {
+        s.WindowPadding = { 20, 18 }; s.ItemSpacing = { 12, 12 }; s.FramePadding = { 12, 7 };
+        s.ScrollbarSize = 9.f;
+    } else {
+        s.WindowPadding = { 16, 14 }; s.ItemSpacing = { 10, 9 }; s.FramePadding = { 10, 6 };
+        s.ScrollbarSize = 8.f;
+    }
+}
+
+/* Font: Turkce glifler dahil. Fallback zinciri (kabul 7: yuklenemezse COKMEZ):
+   1) segoeui.ttf 16px  2) segoeui.ttf 14px  3) varsayilan + log uyarisi.
+   NOT: bu ImGui surumunde (1.93.1) GetGlyphRangesTurkish() YOK -> ozel aralik. */
+static void font_tr()
+{
+    ImGuiIO& io = ImGui::GetIO();
+    io.IniFilename = nullptr;      /* imgui.ini oyunun CWD'sine YAZILMAZ */
+    static const ImWchar tr[] = {
+        0x0020, 0x00FF,   /* Basic Latin + Latin-1 Supplement (Turkce o,u,c,I) */
+        0x0100, 0x017F,   /* Latin Extended-A (Turkce g, I noktali, s alttildi) */
+        0,
+    };
+    static const char* paths[] = {
+        "C:\\Windows\\Fonts\\segoeui.ttf",
+        "C:\\Windows\\Fonts\\segoeuib.ttf",   /* 2. deneme: bold (yuksek ihtimal var) */
+    };
+    for (int i = 0; i < 2; i++) {
+        ImFontConfig fc;
+        fc.OversampleH = 2;
+        fc.PixelSnapH = true;
+        ImFont* f = io.Fonts->AddFontFromFileTTF(paths[i], 16.f, &fc, tr);
+        if (f) {
+            Note("[imgui] font: %s 16px (turkce aralik)", paths[i]);
+            return;
+        }
+    }
+    Note("[-] [imgui] segoeui.ttf bulunamadi - varsayilan font, "
+         "Turkce karakterler bozuk gorunebilir");
+}
+
+/* --- olcu/yarim yardimcilari --- */
+static float minf(float a, float b) { return a < b ? a : b; }
+static float maxf(float a, float b) { return a > b ? a : b; }
+static float clampf(float v, float a, float b) { return v < a ? a : (v > b ? b : v); }
+static float lerpf(float a, float b, float t) { return a + (b - a) * t; }
+static ImVec4 lerpc(const ImVec4& a, const ImVec4& b, float t)
+{
+    return { lerpf(a.x, b.x, t), lerpf(a.y, b.y, t),
+             lerpf(a.z, b.z, t), lerpf(a.w, b.w, t) };
+}
+static ImU32 colu(const ImVec4& c) { return ImGui::ColorConvertFloat4ToU32(c); }
+
+/* Toggle: 34x18, top 180 ms ease-out (lerp - sicrama yok),
+   hover 120 ms lerp, aktifken %100 vurgu.
+   offsiz = offset yok: tklaNAbilir ama etkisiz (kabul 4) -> sönük görünüm. */
+static bool toggle(const char* label, bool* v, bool offsiz = false)
+{
+    ImGui::PushID(label);
+    const float W = 34.f, H = 18.f;
+    ImVec2 p = ImGui::GetCursorScreenPos();
+    /* satir hizasi: toggle, metnin dikey ortasinda */
+    p.y += (ImGui::GetTextLineHeightWithSpacing() - H) * 0.5f;
+    ImGui::SetCursorScreenPos(p);
+    ImGui::InvisibleButton("##t", ImVec2(W, H));
+    bool clicked = ImGui::IsItemClicked();      /* offsiz olsa da tiklanabilir */
+    if (clicked) *v = !*v;
+    bool hov = ImGui::IsItemHovered();
+    if (hov) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+
+    static std::map<ImGuiID, float> anim, hovA;
+    ImGuiID id = ImGui::GetID("##t");
+    float& t = anim[id];
+    float& h = hovA[id];
+    float dt = ImGui::GetIO().DeltaTime;
+    t += (((*v) ? 1.f : 0.f) - t) * minf(1.f, dt / 0.18f * 2.f);  /* ~180 ms */
+    h += ((hov ? 1.f : 0.f) - h) * minf(1.f, dt / 0.12f * 2.f);    /* ~120 ms */
+
+    /* taban: kapali C_FRAME -> hover'da vurguya %35 lerp; acikken %100 vurgu */
+    ImVec4 base = *v ? C_ACC : C_FRAME;
+    if (!*v) base = lerpc(base, C_ACC, h * 0.35f);
+    base.w = offsiz ? 0.40f : 1.f;
+
+    ImDrawList* d = ImGui::GetWindowDrawList();
+    d->AddRectFilled(p, { p.x + W, p.y + H }, colu(base), H * 0.5f);
+    float ball = 3.f + t * (W - H);                 /* konum lerp */
+    d->AddCircleFilled({ p.x + ball, p.y + H * 0.5f }, H * 0.5f - 2.5f,
+                       offsiz ? IM_COL32(200, 205, 212, 140)
+                              : IM_COL32(240, 244, 250, 255));
+
+    ImGui::SameLine(0, 10);
+    ImGui::AlignTextToFramePadding();
+    if (offsiz)
+        ImGui::TextDisabled("%s", label);      /* sönük metin */
+    else
+        ImGui::TextUnformatted(label);
+    ImGui::PopID();
+    return clicked;
+}
+
+/* Slider: ray 6 px C_FRAME yuvarlak, dolgu vurgu GRADYANI,
+   tutamac 12 px daire (suruklerken parlar), ustunde sag yasli deger. */
+static bool slider_f(const char* label, float* v, float mn, float mx, const char* fmt,
+                      bool disabled = false)
+{
+    ImGui::PushID(label);
+    ImDrawList* d = ImGui::GetWindowDrawList();
+    float avail = ImGui::GetContentRegionAvail().x;
+
+    /* ust satir: label solda, deger sag yasli */
+    ImVec2 top = ImGui::GetCursorScreenPos();
+    char buf[64];
+    snprintf(buf, sizeof(buf), fmt, *v);
+    ImVec2 vs = ImGui::CalcTextSize(buf);
+    ImGui::TextUnformatted(label);
+    d->AddText({ top.x + avail - vs.x, top.y }, colu(C_DIM), buf);
+
+    /* etkilesim alani */
+    const float RW = avail, RH = 18.f, TH = 6.f;
+    ImVec2 rp = ImGui::GetCursorScreenPos();
+    ImGui::InvisibleButton("##s", ImVec2(RW, RH));
+    bool hov = ImGui::IsItemHovered();
+    bool held = ImGui::IsItemActive() && ImGui::IsMouseDown(0);  /* offsiz olsa da tklaNAbilir */
+    if (hov) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+    if (held) {
+        float nt = clampf((ImGui::GetIO().MousePos.x - rp.x) / RW, 0.f, 1.f);
+        *v = mn + nt * (mx - mn);
+    }
+
+    float cy = rp.y + RH * 0.5f;
+    float t = clampf((*v - mn) / (mx - mn), 0.f, 1.f);
+    float w = RW * t;
+    float a = disabled ? 0.40f : 1.f;
+
+    /* ray */
+    d->AddRectFilled({ rp.x, cy - TH * 0.5f }, { rp.x + RW, cy + TH * 0.5f },
+                     IM_COL32(33, 36, 48, (int)(255 * a)), TH * 0.5f);
+    /* dolgu: gradyan vurgu -> vurgu-sonuk */
+    if (w > 1.f)
+        d->AddRectFilledMultiColor({ rp.x, cy - TH * 0.5f }, { rp.x + w, cy + TH * 0.5f },
+                                   IM_COL32(89, 199, 255, (int)(255 * a)),
+                                   IM_COL32(42, 110, 143, (int)(255 * a)),
+                                   IM_COL32(42, 110, 143, (int)(255 * a)),
+                                   IM_COL32(89, 199, 255, (int)(255 * a)));
+    /* tutamac: 12 px daire; suruklerken/hover'da parlar (beyaza lerp) */
+    ImVec4 k = disabled ? lerpc(C_DIM, C_TEXT, 0.5f) : C_TEXT;
+    k = lerpc(k, ImVec4(1, 1, 1, 1), (held ? 1.f : hov ? 0.55f : 0.f) * 0.35f);
+    k.w = a;
+    d->AddCircleFilled({ rp.x + w, cy }, 6.f, colu(k), 24);
+
+    ImGui::PopID();
+    return held;
+}
+
+/* Kart: zemin + 1 px kenarlik (Child), baslik 11 px harf aralikli BUYUK HARF,
+   altinda 4 px bosluk, sonra icerik. Icerik yuksekligi cagiran verir:
+   toggle satiri ~30, slider satiri ~55, buton/combo satiri ~40. */
+static void spaced_upper(const char* s, ImU32 col)
+{
+    /* ImGui'de letter-spacing yok -> karakterler arasina 1 px bosluk */
+    ImDrawList* d = ImGui::GetWindowDrawList();
+    ImVec2 p = ImGui::GetCursorScreenPos();
+    float x = p.x;
+    for (const char* c = s; *c; c++) {
+        if (c != s) x += 1.f;
+        ImVec2 sz = ImGui::CalcTextSize(c, c + 1);
+        d->AddText({ x, p.y }, col, c, c + 1);
+        x += sz.x;
+    }
+    ImGui::Dummy(ImVec2(maxf(x - p.x, 1.f), ImGui::GetTextLineHeight()));
+}
+
+static void card_begin(const char* title, float contentH, bool offsiz = false)
+{
+    ImGui::PushID(title);
+    const float PAD = 12.f;
+    float h = PAD + 20.f /*baslik*/ + 4.f + contentH + PAD;
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, { PAD, PAD });
+    ImGui::BeginChild("##card", ImVec2(0, h), true,
+                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    spaced_upper(title, colu(C_DIM));
+    ImGui::Dummy(ImVec2(0, 4.f));
+    if (offsiz) {
+        ImGui::TextDisabled("offset yok");
+        ImGui::Dummy(ImVec2(0, 4.f));
+    }
+}
+static void card_end()
+{
+    ImGui::EndChild();
+    ImGui::PopStyleVar();
+    ImGui::PopID();
+}
+
+/* ---- ozel sekmeler: ikon 14x14 vektor + aktif alt cizgi 2 px (120 ms) ---- */
+static int   g_tabSel = 0;
+static float g_tabAnim[4] = { 0, 0, 0, 0 };
+
+static void icon_draw(int id, ImVec2 p, float s, ImU32 col)
+{
+    ImDrawList* d = ImGui::GetWindowDrawList();
+    if (id == 0) {                                  /* kutu = Gorsel */
+        d->AddRect({ p.x + 1, p.y + 2.5f }, { p.x + s - 1, p.y + s - 2.5f },
+                   col, 2.5f, 0, 1.6f);
+    } else if (id == 1) {                           /* arti = Nisan */
+        d->AddLine({ p.x + s * 0.5f, p.y + 2 }, { p.x + s * 0.5f, p.y + s - 2 }, col, 1.8f);
+        d->AddLine({ p.x + 2, p.y + s * 0.5f }, { p.x + s - 2, p.y + s * 0.5f }, col, 1.8f);
+    } else if (id == 2) {                           /* kisi = Oyuncu */
+        d->AddCircleFilled({ p.x + s * 0.5f, p.y + s * 0.32f }, 2.8f, col, 12);
+        d->PathArcTo({ p.x + s * 0.5f, p.y + s * 0.95f }, 4.6f,
+                      3.14159f + 0.45f, 6.28318f - 0.45f, 12);
+        d->PathStroke(col, 0, 1.8f);
+    } else {                                        /* disli = Sistem */
+        ImVec2 c = { p.x + s * 0.5f, p.y + s * 0.5f };
+        d->AddCircle(c, 3.4f, col, 12, 1.7f);
+        for (int i = 0; i < 6; i++) {
+            float a = i * 1.04719f;                 /* 60 derece */
+            d->AddLine({ c.x + 3.4f * cosf(a), c.y + 3.4f * sinf(a) },
+                       { c.x + 5.8f * cosf(a), c.y + 5.8f * sinf(a) }, col, 1.7f);
+        }
+    }
+}
+
+static bool tab_btn(const char* label, int id)
+{
+    ImGui::PushID(label);
+    ImVec2 p = ImGui::GetCursorScreenPos();
+    float h = 30.f;
+    ImVec2 ts = ImGui::CalcTextSize(label);
+    float w = 6.f + 14.f + 6.f + ts.x + 12.f;
+    ImGui::InvisibleButton("##tab", ImVec2(w, h));
+    bool sel = (g_tabSel == id);
+    bool hov = ImGui::IsItemHovered();
+    if (ImGui::IsItemClicked() && !hov) { /* dead */ }
+    if (ImGui::IsItemClicked()) g_tabSel = id;
+
+    float dt = ImGui::GetIO().DeltaTime;
+    float& a = g_tabAnim[id];
+    a += (((g_tabSel == id) ? 1.f : 0.f) - a) * minf(1.f, dt / 0.12f * 2.f);  /* 120 ms */
+
+    float k = maxf(a, hov ? 0.6f : 0.f);
+    ImVec4 lc = lerpc(C_DIM, C_ACC, k);
+    ImDrawList* d = ImGui::GetWindowDrawList();
+    icon_draw(id, { p.x + 6, p.y + (h - 14.f) * 0.5f }, 14.f, colu(lc));
+    d->AddText({ p.x + 26.f, p.y + (h - ts.y) * 0.5f }, colu(lc), label);
+
+    /* aktif alt cizgi: 2 px vurgu, 120 ms genisler (merkezden) */
+    float uw = w * a;
+    if (uw > 0.6f)
+        d->AddRectFilled({ p.x + (w - uw) * 0.5f, p.y + h - 2.f },
+                         { p.x + (w + uw) * 0.5f, p.y + h }, ACCU, 1.f);
+    ImGui::PopID();
+    ImGui::SameLine(0, 6.f);
+    return sel;
+}
+
+/* Bolum basligi (kart disindaki ayirici baslik yerine kart basligi kullanilir) */
+static void card(const char* t)
+{
+    ImGui::Spacing();
+    ImGui::PushStyleColor(ImGuiCol_Text, C_DIM);
+    ImGui::TextUnformatted(t);
+    ImGui::PopStyleColor();
+    ImGui::Spacing();
+}
+
+/* Sol ust kose watermark: kart zemini 0.55 alfa, ZULA vurgu + v0.2/fps/pid. */
+static void watermark()
+{
+    if (!cfg.wmOn) return;
+    ImGui::SetNextWindowPos({ 16, 16 });
+    ImGui::SetNextWindowBgAlpha(0.55f);
+    ImGui::Begin("##wm", nullptr,
+                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs |
+                 ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoFocusOnAppearing);
+    ImGui::TextColored(C_ACC, "ZULA");
+    ImGui::SameLine();
+    ImGui::TextDisabled("v0.2 | %.0f fps | pid %lu",
+                        ImGui::GetIO().Framerate, g_pid);
+    ImGui::End();
+}
+
+/* ---------------- menu ---------------- */
+static void menu_open_side();    /* (Bolum 1) imleci serbest birak */
+static void menu_close_side();
+
+/* ================= BOLUM 3: moduller =================
+   Her modul Off'ta alan bekler. Alan cozulmemisse modul listelenir,
+   "offset yok" yazar (hicbiri GIZLENMEZ - kabul 4). */
+static bool off_ok(const char* alan)
+{
+    if (!strcmp(alan, "speed"))  return g_off.speed  != 0;
+    if (!strcmp(alan, "recoil")) return g_off.recoil != 0;
+    if (!strcmp(alan, "ammo"))   return g_off.ammo   != 0;
+    if (!strcmp(alan, "team"))   return g_off.team   != 0;
+    if (!strcmp(alan, "health")) return g_off.health != 0;
+    if (!strcmp(alan, "list"))   return g_off.list   != 0;
+    return true;   /* Sistem modulu offset beklemez */
+}
+static int mod_ready_count()
+{
+    bool g = off_ok("list") && off_ok("health") && off_ok("team");
+    bool n = off_ok("team") && off_ok("health");
+    bool o = off_ok("speed") && off_ok("ammo") && off_ok("recoil") && off_ok("health");
+    return (g ? 1 : 0) + (n ? 1 : 0) + (o ? 1 : 0) + 1;   /* +Sistem: her zaman hazir */
+}
+
+/* tus atamasi: butona basinca bir sonraki tiklanan tus atanir */
+static int g_keyCap = 0;
+static void key_capture()
+{
+    if (!g_keyCap) return;
+    for (int k = 1; k < 256; k++) {
+        if (k == VK_ESCAPE) continue;
+        if (GetAsyncKeyState(k) & 0x8000) {
+            if (g_keyCap == 1) cfg.aimKey = k;
+            else               cfg.menuKey = k;
+            g_keyCap = 0;
+            cfg_save();
+            break;
+        }
+    }
+}
+
+static void offset_tablosu()
+{
+    struct { const char* ad; uintptr_t v; const char* notu; } rows[] = {
+        {"entity listesi (ring)", g_off.list,   "0x265E6C"},
+        {"health",                g_off.health, "Asem 2 dump"},
+        {"takim (skill slotu)",   g_off.team,   "Asem 2 diff"},
+        {"speed",                 g_off.speed,  "offsets.ini"},
+        {"recoil (sekme yok)",    g_off.recoil, "offsets.ini"},
+        {"ammo",                  g_off.ammo,   "offsets.ini"},
+        {"kamera (view)",         1,            "EV +0x918"},
+        {"yerel oyuncu (me)",     1,            "EV +0x928"},
+    };
+    const float col1 = 170.f, col2 = 96.f;
+    for (auto& r : rows) {
+        ImVec2 p = ImGui::GetCursorScreenPos();
+        bool ok = (r.v != 0);
+        ImGui::Dummy({ 0, 17.f });
+        ImGui::GetWindowDrawList()->AddText({ p.x + 2, p.y }, colu(C_TEXT), r.ad);
+        ImGui::GetWindowDrawList()->AddText({ p.x + col1, p.y },
+            ok ? IM_COL32(80, 220, 120, 255) : IM_COL32(235, 80, 80, 255),
+            ok ? "COZULDU" : "YOK");
+        ImGui::GetWindowDrawList()->AddText({ p.x + col1 + col2, p.y },
+            colu(C_DIM), r.notu);
+    }
+}
+
+/* Sekme icerikleri: her modul kendi offset'iyle, yoksa offset yok. */
+static void menu_tab()
+{
+    key_capture();
+
+    if (g_tabSel == 0) {
+        bool off = !(off_ok("list") && off_ok("health") && off_ok("team"));
+
+        card_begin("ESP", 8 * 30.f, off);
+        toggle("Kutu",        &cfg.box, off);
+        toggle("Isim",        &cfg.nm, off);
+        toggle("Mesafe",      &cfg.dist, off);
+        toggle("Can cubugu",  &cfg.hpBar, off);
+        toggle("Takim rengi", &cfg.teamColor, off);
+        toggle("Sadece takim",&cfg.teamOnly, off);
+        toggle("Snapline",    &cfg.snapline, off);
+        toggle("Kafa noktasi",&cfg.headDot, off);
+        card_end();
+
+        card_begin("Cizim", 3 * 55.f, off);
+        slider_f("Cizim mesafesi",   &cfg.espDist,  20.f, 500.f, "%.0f", off);
+        slider_f("Dolgu saydamligi", &cfg.fillA,    0.f, 1.f,   "%.2f", off);
+        slider_f("FOV cemberi",      &cfg.circleFov,1.f, 30.f,  "%.1f", off);
+        card_end();
+
+        card_begin("ESP anahtari", 30.f, off);
+        toggle("Tus basiliyken ESP", &cfg.espKey, off);
+        card_end();
+    }
+    else if (g_tabSel == 1) {
+        bool off = !(off_ok("team") && off_ok("health"));
+
+        card_begin("Aimbot", 5 * 30.f, off);
+        toggle("Aimbot ac",      &cfg.aim, off);
+        toggle("Yumusatma",      &cfg.aimSmooth, off);
+        toggle("Kafa onceligi",  &cfg.aimHead, off);
+        toggle("Takim filtresi", &cfg.aimTeam, off);
+        toggle("Tus basiliyken", &cfg.aimHold, off);
+        card_end();
+
+        card_begin("Hedef", 40.f + 3 * 55.f, off);
+        {
+            const char* hz[] = { "En yakin", "En az can" };
+            ImGui::SetNextItemWidth(-1.f);
+            ImGui::Combo("Hedef secimi", &cfg.aimTarget, hz, 2);
+        }
+        slider_f("Menzil siniri",     &cfg.aimRange, 50.f, 1000.f, "%.0f", off);
+        slider_f("Dikey sinirlama",   &cfg.aimTilt,  30.f, 89.f,   "%.0f", off);
+        slider_f("Aim FOV",           &cfg.fov,      1.f,  30.f,   "%.1f", off);
+        card_end();
+
+        card_begin("Tus atamasi", 40.f, off);
+        if (ImGui::Button(g_keyCap == 1 ? "  Tusuna bas...  " : "  Tusu degistir  "))
+            g_keyCap = 1;
+        ImGui::SameLine();
+        ImGui::TextDisabled("tus: 0x%02X", cfg.aimKey);
+        card_end();
+    }
+    else if (g_tabSel == 2) {
+        bool off = !(off_ok("speed") && off_ok("ammo") && off_ok("recoil") &&
+                     off_ok("health"));
+
+        card_begin("Silah", 3 * 30.f, off);
+        toggle("Sekme yok",     &cfg.noRecoil, off);
+        toggle("Mermi",          &cfg.ammo, off);
+        toggle("Can sabitleme",  &cfg.hpLock, off);
+        card_end();
+
+        card_begin("Hiz", 30.f + 55.f, off);
+        toggle("Hiz ac", &cfg.speed, off);
+        slider_f("Carpan", &cfg.speedVal, 1.f, 8.f, "%.1f", off);
+        card_end();
+
+        /* pozisyon alaninin offset'i henuz yok (Asem 2 cikaracak) -> offset yok */
+        card_begin("Pozisyon", 30.f + 2 * 40.f, true);
+        toggle("Pozisyon hatirla", &cfg.posMem, true);
+        if (ImGui::Button("  Kaydet  ")) {
+            cfg.posX = 0; cfg.posY = 0; cfg.posZ = 0;   /* alan yok: etkisiz */
+            cfg.posMem = true; cfg_save();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("  Geri yukle  ")) { /* offset yok -> etkisiz */ }
+        card_end();
+    }
+    else {
+        card_begin("Menu", 40.f + 30.f + 40.f);
+        if (ImGui::Button(g_keyCap == 2 ? "  Tusuna bas...  " : "  Menu tusu  "))
+            g_keyCap = 2;
+        ImGui::SameLine();
+        ImGui::TextDisabled("aktif: 0x%02X (INSERT)", cfg.menuKey);
+        toggle("Watermark", &cfg.wmOn);
+        {
+            const char* tm[] = { "Normal", "Sikik", "Ferah" };
+            ImGui::SetNextItemWidth(-1.f);
+            ImGui::Combo("Tema yogunlugu", &cfg.theme, tm, 3);
+        }
+        card_end();
+
+        card_begin("Config", 3 * 40.f);
+        if (ImGui::Button("  Kaydet  ")) { cfg_save(); Note("[config] kaydedildi"); }
+        if (ImGui::Button("  Yukle    ")) { cfg_load(); Note("[config] yuklendi"); }
+        if (ImGui::Button("  Sifirla  ")) { Cfg e{}; cfg = e; cfg_save(); Note("[config] sifirlandi"); }
+        card_end();
+
+        card_begin("Log", 118.f);
+        {
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, { 8, 8 });
+            ImGui::BeginChild("##log", { 0, 94 }, true);
+            /* son 200 satir */
+            size_t pos = g_log.size();
+            for (int n = 0; n < 200 && pos > 0; n++) {
+                size_t p2 = g_log.rfind('\n', pos - 1);
+                if (p2 == std::string::npos) { pos = 0; break; }
+                pos = p2 + 1;
+            }
+            ImGui::TextUnformatted(g_log.c_str() + pos, g_log.c_str() + g_log.size());
+            if (ImGui::GetScrollY() >= ImGui::GetScrollMaxY()) ImGui::SetScrollHereY(1.f);
+            ImGui::EndChild();
+            ImGui::PopStyleVar();
+        }
+        card_end();
+
+        card_begin("Offset tablosu", 8 * 17.f + 4.f);
+        offset_tablosu();
+        card_end();
+    }
+}
+
 static void menu()
 {
     if (!g_open) return;
 
-    ImGui::SetNextWindowSize({ 480.f, 420.f }, ImGuiCond_FirstUseEver);
-    ImGui::Begin("zula", nullptr, ImGuiWindowFlags_NoCollapse);
+    /* konum hatirlanir (config'e yazilir); ekran disina tasmasin */
+    ImGui::SetNextWindowPos({ cfg.mx, cfg.my }, ImGuiCond_Always);
+    ImGui::SetNextWindowSize({ M_W, M_H }, ImGuiCond_FirstUseEver);
+    ImGui::Begin("zula", nullptr,
+                 ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse |
+                 ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings);
 
-    if (ImGui::BeginTabBar("t")) {
-        if (ImGui::BeginTabItem("Gorsel")) {
-            ImGui::Checkbox("ESP", &cfg.esp);
-            ImGui::Checkbox("Sadece takim", &cfg.teamOnly);
-            ImGui::EndTabItem();
-        }
-        if (ImGui::BeginTabItem("Nisan")) {
-            ImGui::Checkbox("Aimbot", &cfg.aim);
-            ImGui::SliderFloat("FOV", &cfg.fov, 1.f, 30.f, "%.1f");
-            ImGui::EndTabItem();
-        }
-        if (ImGui::BeginTabItem("Oyuncu")) {
-            ImGui::Checkbox("Sekme yok", &cfg.noRecoil);
-            ImGui::Checkbox("Mermi", &cfg.ammo);
-            ImGui::Checkbox("Hiz", &cfg.speed);
-            ImGui::SliderFloat("Carpan", &cfg.speedVal, 1.f, 8.f, "%.1f");
-            ImGui::EndTabItem();
-        }
-        if (ImGui::BeginTabItem("Cozucu")) {
-            if (ImGui::Button("Yeniden coz")) { std::lock_guard<std::mutex> lk(g_pm); resolve(); }
-            ImGui::BeginChild("log", { 0.f, 0.f }, true);
-            ImGui::TextUnformatted(g_log.c_str());
-            if (ImGui::GetScrollY() >= ImGui::GetScrollMaxY()) ImGui::SetScrollHereY(1.f);
-            ImGui::EndChild();
-            ImGui::EndTabItem();
-        }
-        ImGui::EndTabBar();
+    ImDrawList* d = ImGui::GetWindowDrawList();
+    ImVec2 wp = ImGui::GetWindowPos(), ws = ImGui::GetWindowSize();
+    const ImGuiStyle& st = ImGui::GetStyle();
+
+    /* ---- baslik seridi 34 px ---- */
+    d->AddRectFilled({ wp.x + 1, wp.y + 1 }, { wp.x + ws.x - 1, wp.y + M_TITLE },
+                     colu(C_CARD), st.WindowRounding, ImDrawFlags_RoundCornersTop);
+    d->AddLine({ wp.x + 1, wp.y + M_TITLE }, { wp.x + ws.x - 1, wp.y + M_TITLE },
+               IM_COL32(255, 255, 255, 17));
+
+    /* surukleme alani (X butonu disinda) */
+    ImGui::SetCursorScreenPos({ wp.x + 8, wp.y + 1 });
+    ImGui::InvisibleButton("##drag", ImVec2(ws.x - 16.f - 26.f, M_TITLE - 2.f));
+    if (ImGui::IsItemClicked()) {
+        ImVec2 m = ImGui::GetIO().MousePos;
+        g_dragO.x = m.x - cfg.mx;  g_dragO.y = m.y - cfg.my;
+        g_dragOn = true;
+    }
+    if (g_dragOn && ImGui::IsItemActive() && ImGui::IsMouseDown(0)) {
+        ImVec2 m = ImGui::GetIO().MousePos;
+        cfg.mx = clampf(m.x - g_dragO.x, 0.f, ImGui::GetIO().DisplaySize.x - M_W);
+        cfg.my = clampf(m.y - g_dragO.y, 0.f, ImGui::GetIO().DisplaySize.y - M_H);
+    }
+    if (!ImGui::IsItemActive()) g_dragOn = false;
+
+    d->AddText({ wp.x + 16, wp.y + (M_TITLE - 16.f) * 0.5f }, ACCU, "ZULA");
+    {
+        char fb[64];
+        snprintf(fb, sizeof(fb), "%.0f fps", ImGui::GetIO().Framerate);
+        ImVec2 fs = ImGui::CalcTextSize(fb);
+        d->AddText({ wp.x + ws.x - 26.f - 8.f - fs.x, wp.y + (M_TITLE - fs.y) * 0.5f },
+                   colu(C_DIM), fb);
+    }
+
+    /* kapatma X */
+    ImGui::SetCursorScreenPos({ wp.x + ws.x - 1 - 26.f, wp.y + 1 });
+    ImGui::InvisibleButton("##x", ImVec2(26.f, M_TITLE - 2.f));
+    {
+        bool hx = ImGui::IsItemHovered();
+        float cx = wp.x + ws.x - 1 - 13.f, cy = wp.y + M_TITLE * 0.5f;
+        float r = 5.f;
+        ImU32 c = hx ? ACCU : IM_COL32(115, 120, 128, 255);
+        d->AddLine({ cx - r, cy - r }, { cx + r, cy + r }, c, 1.6f);
+        d->AddLine({ cx + r, cy - r }, { cx - r, cy + r }, c, 1.6f);
+        if (ImGui::IsItemClicked()) { g_open = false; menu_close_side(); cfg_save(); }
+    }
+
+    /* ---- sekme cubugu ---- */
+    ImGui::SetCursorScreenPos({ wp.x + 16, wp.y + M_TITLE + 6 });
+    tab_btn("Gorsel", 0);
+    tab_btn("Nisan", 1);
+    tab_btn("Oyuncu", 2);
+    tab_btn("Sistem", 3);
+    ImGui::SameLine();
+    {
+        ImVec2 sp = ImGui::GetCursorScreenPos();
+        d->AddLine({ sp.x + 4, sp.y + 6 }, { sp.x + 4, sp.y + 24 },
+                   IM_COL32(255, 255, 255, 15));
+    }
+
+    /* ---- icerik alani (scroll serbest - kartlar alani asabilir) ---- */
+    apply_theme();
+    float top = M_TITLE + 6.f + 30.f + 6.f;
+    ImGui::SetCursorScreenPos({ wp.x + 16, wp.y + top });
+    ImGui::BeginChild("##body",
+                      ImVec2(ws.x - 32.f, ws.y - top - M_STATUS - 8.f), false);
+
+    menu_tab();
+    ImGui::EndChild();
+
+    /* ---- durum cubugu 24 px ---- */
+    {
+        ImVec2 sb0 = { wp.x + 1, wp.y + ws.y - 1.f - M_STATUS };
+        ImVec2 sb1 = { wp.x + ws.x - 1, wp.y + ws.y - 1 };
+        d->AddRectFilled(sb0, sb1, colu(C_CARD), st.WindowRounding,
+                         ImDrawFlags_RoundCornersBottom);
+        d->AddLine({ sb0.x, sb0.y }, { sb1.x, sb0.y }, IM_COL32(255, 255, 255, 15));
+        char sb[160];
+        int mods = mod_ready_count();
+        snprintf(sb, sizeof(sb), "build 0.2 | pid %lu | modul %d/4%s",
+                 g_pid, mods, mods < 4 ? " | offset yok" : "");
+        d->AddText({ sb0.x + 14, sb0.y + (M_STATUS - ImGui::GetTextLineHeight()) * 0.5f },
+                   colu(C_DIM), sb);
     }
 
     ImGui::End();
@@ -766,15 +1595,56 @@ static void tick()
 
 static LRESULT __stdcall hk_proc(HWND h, UINT msg, WPARAM w, LPARAM l)
 {
-    if (msg == WM_KEYDOWN && w == VK_INSERT && !g_keyWait) {
-        g_open = !g_open;
-        g_keyWait = true;
-        cfg_save();
-    }
-    if (msg == WM_KEYUP) g_keyWait = false;
+    /* INSERT artik hotkey thread'de (GetAsyncKeyState) - WM_KEYDOWN odakli
+       pencereye gittigi icin konsol/launcher ondeyken calismiyordu.
+       ESC de ayni thread'de (g_toggle = -1). Burada ikisi de YOK. */
 
     if (g_open && ImGui_ImplWin32_WndProcHandler(h, msg, w, l)) return 0;
+
+    /* menu acikken oyunun girdisi YUTULUR:
+       WM_INPUT     - raw input kamerayi oynatmasin
+       WM_MOUSEMOVE - imlec kaydini oyun gormesin
+       L/R BUTTON   - tiklama oyuna gitmesin (silah atmasin) */
+    if (g_open) {
+        switch (msg) {
+        case WM_INPUT: case WM_MOUSEMOVE:
+        case WM_LBUTTONDOWN: case WM_LBUTTONUP:
+        case WM_RBUTTONDOWN: case WM_RBUTTONUP:
+        case WM_MBUTTONDOWN: case WM_MBUTTONUP:
+            return 0;
+        }
+    }
+
     return CallWindowProcW(g_origProc, h, msg, w, l);
+}
+
+/* Girdiyi odaktan bagimsiz besle: SetForegroundWindow'a GUVENME.
+   ImGui koordinatlari pencere ISTEMCISINE gorelildir -> ScreenToClient sart. */
+static void feed_input()
+{
+    if (!g_wnd) return;
+    POINT p;
+    if (!GetCursorPos(&p)) return;
+    ScreenToClient(g_wnd, &p);
+    ImGuiIO& io = ImGui::GetIO();
+    io.AddMousePosEvent((float)p.x, (float)p.y);
+    io.AddMouseButtonEvent(0, (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0);
+    io.AddMouseButtonEvent(1, (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0);
+}
+
+/* hotkey thread istegini render thread'inde uygula (user32 hook'lari +
+   cfg_save tek thread'de kalsin). hk_Present9 her karede cagirir. */
+static void hotkey_apply()
+{
+    int t = g_toggle;
+    if (!t) return;
+    g_toggle = 0;
+
+    bool want = (t > 0);
+    if (want == (bool)g_open) return;
+    g_open = want;
+    if (g_open) menu_open_side(); else menu_close_side();
+    cfg_save();
 }
 
 /* --- DX9 hook zinciri (kopya vtable) ---
@@ -791,9 +1661,16 @@ static HRESULT __stdcall hk_Reset9(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS*
     return hr;
 }
 
+/* Hook calisiyor mu kaniti: her 120 karede bir loga yaz.
+   Sayaclar ARTMIYORSA Present hiç tetiklenmiyor (asıl bug bu). */
+static volatile long g_frames = 0;
+
 static HRESULT __stdcall hk_Present9(IDirect3DDevice9* dev, const RECT* src, const RECT* dst,
                                      HWND wnd, const RGNDATA* dirty)
 {
+    long f = ++g_frames;
+    if ((f % 120) == 0) Note("[*] present %ld", f);
+
     if (!g_imInit) {
         g_dev9 = dev;
 
@@ -807,20 +1684,31 @@ static HRESULT __stdcall hk_Present9(IDirect3DDevice9* dev, const RECT* src, con
 
         IMGUI_CHECKVERSION();
         ImGui::CreateContext();
-        ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
-        ImGui::StyleColorsDark();
+        /* NoMouseCursorChange YOK: ImGui imleci kendi yonetir (menu acikken
+           oyun ShowCursor'i emdigimiz icin imleci acikta tutan budur). */
+        style_premium();          /* CreateContext'ten hemen sonra, bir kez */
+        font_tr();                /* Turkce glifler + IniFilename=nullptr */
+        hook_user32();            /* Bolum 1: SetCursorPos/ClipCursor/ShowCursor */
         ImGui_ImplWin32_Init(g_wnd);
         ImGui_ImplDX9_Init(dev);
+        g_pid = GetCurrentProcessId();
         g_imInit = true;
+        /* INSERT thread: WM_KEYDOWN odakli pencereye gittigi icin konsol
+           ondeyken olmuyordu; GetAsyncKeyState global okunur. */
+        g_hkThread = CreateThread(NULL, 0, hotkey_thread, NULL, 0, NULL);
+        Note("[hotkey] INSERT thread %s", g_hkThread ? "aktif" : "OLUSTURULAMADI");
         Note("[dx9] ImGui hazir - oyunun Present'i yakalandi");
     }
 
+    hotkey_apply();              /* thread istegini bu karede uygula */
     if (g_open) tick();
 
     ImGui_ImplDX9_NewFrame();
     ImGui_ImplWin32_NewFrame();
+    if (g_open) feed_input();     /* odaktan bagimsiz girdi (SetForegroundWindow'a guvenme) */
     ImGui::NewFrame();
     if (g_ready) esp();
+    watermark();                 /* menu acik olsa da gorunur */
     menu();
     ImGui::Render();
     ImGui_ImplDX9_RenderDrawData(ImGui::GetDrawData());
@@ -1668,25 +2556,19 @@ static void acknex_scan(bool force)
             Note("    +3DC f: %8.3f %8.3f %8.3f | %8.3f %8.3f %8.3f",
                  p6[0], p6[1], p6[2], p6[3], p6[4], p6[5]);
 
-        /* (e) HAM DWORD SERISI: health/type/skill offset'leri header'da
-           olmadigi (atypes.h YOK) icin 0x40..0xC0 arasi ham degerler
-           log'a yazilir; makro/karsilastirma ile offset log'dan cikarilir. */
-        int32_t raw32[32];
-        if (sread((const void*)(uintptr_t)(e + 0x40), raw32, sizeof(raw32))) {
-            char l1[160], l2[160], l3[160], l4[160];
-            wsprintfA(l1, "    +40: %d %d %d %d %d %d %d %d",
-                      raw32[0], raw32[1], raw32[2], raw32[3],
-                      raw32[4], raw32[5], raw32[6], raw32[7]);
-            wsprintfA(l2, "    +60: %d %d %d %d %d %d %d %d",
-                      raw32[8], raw32[9], raw32[10], raw32[11],
-                      raw32[12], raw32[13], raw32[14], raw32[15]);
-            wsprintfA(l3, "    +80: %d %d %d %d %d %d %d %d",
-                      raw32[16], raw32[17], raw32[18], raw32[19],
-                      raw32[20], raw32[21], raw32[22], raw32[23]);
-            wsprintfA(l4, "    +A0: %d %d %d %d %d %d %d %d",
-                      raw32[24], raw32[25], raw32[26], raw32[27],
-                      raw32[28], raw32[29], raw32[30], raw32[31]);
-            Note("%s", l1); Note("%s", l2); Note("%s", l3); Note("%s", l4);
+        /* (e) YOGUN DUMP: +0x40..+0xFC, 4 bayt adimla = 48 dword, TEK satir.
+           Neden 4 nokta yetmiyor: skill[20] tek basina 80 bayt ve bitisik;
+           +40/+60/+80/+A0 aradaki slotlari kaciriyor. Header (atypes.h) yok ->
+           bu yogun dump + iki gecisli diff tek yol. 12 entity'ye kadar. */
+        if (i < 12) {
+            int32_t raw48[48];
+            if (sread((const void*)(uintptr_t)(e + 0x40), raw48, sizeof(raw48))) {
+                char line[900];
+                int off = snprintf(line, sizeof(line), "    D%d %08X +40..FC:", i, e);
+                for (int k = 0; k < 48 && off < (int)sizeof(line) - 16; k++)
+                    off += snprintf(line + off, sizeof(line) - off, " %d", raw48[k]);
+                NoteBig("%s", line);
+            }
         }
 
         if (sread((const void*)(uintptr_t)e, raw, 64)) {

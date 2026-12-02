@@ -504,8 +504,100 @@ static bool inject(DWORD pid)
     return true;
 }
 
+/* ================= EXTERNAL: overlay sureci (REPL inject/eject) =================
+   external mimaride "inject" = oyuna DLL girmek DEGIL; ayri surec olan
+   overlay.exe'yi pid ile baslatmaktir. Oyunda kod yok, cokme yok. */
+static DWORD g_ovPid = 0;
+
+static const char* overlay_path()
+{
+    static const char* cand[] = { "C:\\zula\\overlay.exe", "build\\overlay.exe" };
+    for (auto c : cand) {
+        DWORD a = GetFileAttributesA(c);
+        if (a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY)) return c;
+    }
+    return cand[0];
+}
+
+static bool overlay_alive()
+{
+    if (!g_ovPid) return false;
+    HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, g_ovPid);
+    if (!h) { g_ovPid = 0; return false; }
+    bool run = WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
+    CloseHandle(h);
+    if (!run) g_ovPid = 0;
+    return run;
+}
+
+static bool overlay_start(DWORD pid)
+{
+    if (overlay_alive()) { log("[!] overlay zaten acik (pid %lu)", g_ovPid); return true; }
+    const char* exe = overlay_path();
+    char cmd[260];
+    snprintf(cmd, sizeof(cmd), "\"%s\" --pid %lu", exe, pid);
+
+    STARTUPINFOA si{ sizeof(si) };
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+        log("[-] overlay baslatilamadi (%s): %lu", exe, GetLastError());
+        return false;
+    }
+    g_ovPid = pi.dwProcessId;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    log("[+] overlay: %s (pid %lu, hedef %lu)", exe, g_ovPid, pid);
+    return true;
+}
+
+static void overlay_stop()
+{
+    if (!g_ovPid) { log("[-] overlay kapali"); return; }
+    HANDLE h = OpenProcess(PROCESS_TERMINATE, FALSE, g_ovPid);
+    if (h) { TerminateProcess(h, 0); CloseHandle(h); }
+    log("[+] overlay kapatildi (pid %lu)", g_ovPid);
+    g_ovPid = 0;
+}
+
+/* GET_MODULE: acknex.dll tabani (dis surecten) */
+static ULONGLONG module_base(DWORD pid, const char* name)
+{
+    if (g_dev == INVALID_HANDLE_VALUE) return 0;
+    ZULA_GET_MODULE g{};
+    g.Pid = pid;
+    g.Pad = 0xDEAD0000u;
+    swprintf(g.ModuleName, 63, L"%hs", name);
+    DWORD ret = 0;
+    if (!DeviceIoControl(g_dev, IOCTL_ZULA_GET_MODULE, &g, sizeof(g), &g, sizeof(g), &ret, NULL))
+        return 0;
+    return g.Base;
+}
+
+/* offsets.ini sayimi: "scan" ve "status" icin */
+static int offs_count(int* verOk)
+{
+    if (verOk) *verOk = 0;
+    FILE* f = fopen("C:\\zula\\offsets.ini", "r");
+    if (!f) return 0;
+    char line[256];
+    int n = 0, first = 1, ver = 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (first) {
+            first = 0;
+            if (!strncmp(line, "ver=", 4) || !strncmp(line, "acknex_ver=", 11)) ver = 1;
+            continue;
+        }
+        if (line[0] == '#' || line[0] == '\n' || line[0] == '\r') continue;
+        if (strchr(line, '=')) n++;
+    }
+    fclose(f);
+    if (verOk) *verOk = ver;
+    return n;
+}
+
 static void teardown()
 {
+    if (g_ovPid) overlay_stop();
     if (g_dev != INVALID_HANDLE_VALUE) CloseHandle(g_dev);
     if (g_svc) {
         SERVICE_STATUS st;
@@ -517,70 +609,250 @@ static void teardown()
     if (g_scm) CloseServiceHandle(g_scm);
 }
 
-int main()
+/* external hazirlik kapisi: korumali surecte Toolhelp TH32CS_SNAPMODULE
+   ERROR_ACCESS_DENIED verir (admin de yetmez) -> surucu GET_MODULE
+   kernel'den okur, baglam gerektirmez. Kapilar: acknex.dll + pencere + BE. */
+static bool game_up_ext(DWORD pid, const char** why)
 {
-    SetConsoleTitleA("zula loader");
-    log("Guncelleniyor...");
+    if (why) *why = NULL;
 
-    privilege(L"SeLoadDriverPrivilege");
-    privilege(L"SeDebugPrivilege");
-
-    /* Once mevcut/manuel map'li surucuye baglan (kdmapper once yuklediyse
-       install() gerekmez); baglanilamazsa servis kurmayi dene. */
-    if (!connect()) {
-        log("Surucu yukleniyor...");
-        if (!install()) { teardown(); system("pause"); return 1; }
-        if (!connect()) { teardown(); system("pause"); return 1; }
+    if (!module_base(pid, "acknex.dll")) {
+        if (why) *why = "acknex.dll yuklenmedi (GET_MODULE)";
+        return false;
     }
 
-    /* Launcher akisi: oyun zaten aciksa atla, degilse kisayoldan baslat.
-       wait_game kapisi (GameAssembly + pencere + BE) oyun gercek hazir
-       olana kadar enjeksiyonu erteler. */
-    if (find_pid(ZULA_TARGET)) {
-        log("[+] Zula zaten acik, launcher atlandi");
-    } else {
-        log("Launcher baslatiliyor...");
+    WndFind w{ pid, false };
+    EnumWindows(wnd_cb, (LPARAM)&w);
+    if (!w.found) {
+        if (why) *why = "oyun penceresi acilmadi";
+        return false;
+    }
+
+    SC_HANDLE m = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
+    if (m) {
+        SC_HANDLE b = OpenServiceW(m, L"BEService", SERVICE_QUERY_STATUS);
+        if (b) {
+            SERVICE_STATUS st;
+            bool run = QueryServiceStatus(b, &st) && st.dwCurrentState == SERVICE_RUNNING;
+            CloseHandle(b);
+            CloseServiceHandle(m);
+            if (!run) {
+                if (why) *why = "BEService calismiyor";
+                return false;
+            }
+        } else CloseServiceHandle(m);
+    }
+    return true;
+}
+
+// external bekleme: GET_MODULE kapisi (Toolhelp yok)
+static DWORD wait_game_ext()
+{
+    const char* why = NULL;
+    for (int i = 0; i < 1200; i++) {          // 10 dk
+        DWORD found = 0;
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snap != INVALID_HANDLE_VALUE) {
+            PROCESSENTRY32 pe{ sizeof(pe) };
+            if (Process32First(snap, &pe)) {
+                do {
+                    if (!_stricmp(pe.szExeFile, ZULA_TARGET) &&
+                        game_up_ext(pe.th32ProcessID, &why)) {
+                        found = pe.th32ProcessID;
+                        break;
+                    }
+                } while (Process32Next(snap, &pe));
+            }
+            CloseHandle(snap);
+        }
+        if (found) return found;
+        if (GetAsyncKeyState(VK_END) & 0x8000) return 0;   // iptal
+        if (why && (i % 60) == 0) log("[*] bekleniyor: %s", why);
+        Sleep(500);
+    }
+    return 0;
+}
+
+/* ================= REPL =================
+   zula> drv load|unload, pid, scan, inject, eject, auto, status, quit
+   Her komut tek satir sonuc dondurur; komut yoksa help.
+   Hata kodlari README ile ayni: 0 ok, 1 hata, 2 durum yok. */
+
+static void help()
+{
+    printf(
+        "komutlar:\n"
+        "  drv load      surucu yukle + dogrula\n"
+        "  drv unload    surucu durdur + sil\n"
+        "  pid           hedef pid + acknex tabani + cozum durumu\n"
+        "  scan          offset tablosunu coz, sonucu yaz\n"
+        "  inject        overlay baslat (okuma/write bagla)\n"
+        "  eject         overlay kapat, handle birak\n"
+        "  auto          bekle + hazir olunca inject\n"
+        "  status        drv / pid / overlay / modul sayaci\n"
+        "  quit          cikis\n");
+}
+
+static bool ensure_drv()
+{
+    if (g_dev != INVALID_HANDLE_VALUE) return true;
+    if (connect()) return true;
+    log("[*] surucu yukleniyor...");
+    if (!install()) return false;
+    return connect();
+}
+
+/* auto akisi: launcher + hazirlik kapisi + overlay baslat
+   (eski otomatik akis --auto bayragina tasindi) */
+static int auto_flow()
+{
+    if (!ensure_drv()) { log("[-] surucu yok (2)"); return 1; }
+
+    if (find_pid(ZULA_TARGET)) log("[+] Zula zaten acik, launcher atlandi");
+    else {
+        log("[*] launcher baslatiliyor...");
         if (!launch_launcher()) log("[!] launcher'i elle ac");
     }
 
-    /* Hazirlik kapisi: launcher/login asamasindaki Zula.exe'ye
-       girmemek icin GameAssembly + pencere + BE beklenir; surec
-       kapanirsa (launcher yeniden baslatirsa) yeniden enjekte edilir. */
     bool retried = false;
     for (;;) {
-        log("Zula bekleniyor...");
-        DWORD pid = wait_game();
+        log("[*] Zula bekleniyor...");
+        DWORD pid = wait_game_ext();
         if (!pid) {
-            if (GetAsyncKeyState(VK_END) & 0x8000) break;
-            if (!retried) {                       // launcher kapandiysa bir kez daha dene
+            if (!retried) {
                 retried = true;
                 log("[!] oyun henuz acilmadi, launcher tekrar deneniyor...");
                 if (launch_launcher()) continue;
             }
-            log("[-] Zula.exe bulunamadi (10 dk)");
-            break;
+            log("[-] Zula.exe bulunamadi (10 dk) (2)");
+            return 2;
         }
-
         log("[+] Zula.exe pid %lu", pid);
-        if (!inject(pid)) { log("[!] enjeksiyon basarisiz, tekrar deneniyor"); Sleep(2000); continue; }
-
-        log("[+] INSERT: menu, END: cikis");
+        if (!overlay_start(pid)) { Sleep(2000); continue; }
 
         HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, pid);
         if (h) {
-            while (WaitForSingleObject(h, 1000) == WAIT_TIMEOUT) {
-                if (GetAsyncKeyState(VK_END) & 0x8000) { CloseHandle(h); goto cik; }
-            }
+            while (WaitForSingleObject(h, 1000) == WAIT_TIMEOUT)
+                if (GetAsyncKeyState(VK_END) & 0x8000) break;
             CloseHandle(h);
-            log("[!] surec kapandi, yeniden bekleniyor");
-        } else {
-            log("[!] surec beklenemedi: %lu", GetLastError());
-            while ((GetAsyncKeyState(VK_END) & 0x8000) == 0) Sleep(50);
-            break;
+            log("[!] surec kapandi");
         }
+        overlay_stop();
     }
+    return 0;
+}
 
-cik:
+/* tek satir sonuc ureten komutlar */
+static int cmd(const char* in)
+{
+    char c[128];
+    size_t i = 0;
+    for (; *in && i + 1 < sizeof(c); in++)       /* kucult + trim */
+        if (*in != ' ' && *in != '\t' && *in != '\r' && *in != '\n') c[i++] = (char)(*in >= 'A' && *in <= 'Z' ? *in + 32 : *in);
+    c[i] = 0;
+    if (!c[0]) return -1;                        /* bos satir: help */
+
+    if (!strcmp(c, "quit") || !strcmp(c, "exit") || !strcmp(c, "q")) return 100;
+    if (!strcmp(c, "help") || !strcmp(c, "?")) { help(); return 0; }
+
+    if (!strcmp(c, "drvload")) {                 /* "drv load" bosluksuz */
+        if (!connect()) {
+            if (!install() || !connect()) { log("[-] surucu yuklenemedi (1)"); return 1; }
+        }
+        log("[+] surucu bagli (0)");
+        return 0;
+    }
+    if (!strcmp(c, "drvunload")) {               /* "drv unload" bosluksuz */
+        if (g_dev == INVALID_HANDLE_VALUE) { log("[-] surucu kapali (2)"); return 2; }
+        BYTE u[8]{};                            /* UNLOAD: struct'siz (sadece kod) */
+        DWORD ret = 0;
+        DeviceIoControl(g_dev, IOCTL_ZULA_UNLOAD, u, sizeof(u), NULL, 0, &ret, NULL);
+        CloseHandle(g_dev); g_dev = INVALID_HANDLE_VALUE;
+        if (g_svc) {
+            SERVICE_STATUS st;
+            ControlService(g_svc, SERVICE_CONTROL_STOP, &st);
+            DeleteService(g_svc);
+            CloseHandle(g_svc); g_svc = NULL;
+        }
+        log("[+] surucu indirildi (0)");
+        return 0;
+    }
+    if (!strcmp(c, "pid")) {
+        if (g_dev == INVALID_HANDLE_VALUE) connect();
+        DWORD p = find_pid(ZULA_TARGET);
+        if (!p) { log("[-] Zula.exe yok (2)"); return 2; }
+        ULONGLONG ack = module_base(p, "acknex.dll");
+        int ver = 0, n = offs_count(&ver);
+        log("[+] pid=%lu acknex=%llX offsets=%d ver=%d", p, ack, n, ver);
+        return 0;
+    }
+    if (!strcmp(c, "scan")) {
+        if (!ensure_drv()) { log("[-] surucu yok (1)"); return 1; }
+        DWORD p = find_pid(ZULA_TARGET);
+        if (!p) { log("[-] Zula.exe yok (2)"); return 2; }
+        int ver = 0, n = offs_count(&ver);
+        ULONGLONG ack = module_base(p, "acknex.dll");
+        if (!ack) { log("[-] acknex.dll yok (2)"); return 2; }
+        if (!n || !ver) { log("[-] offsets eksik: %d alan, ver=%d (2)", n, ver); return 2; }
+        log("[+] scan: %d alan, acknex=%llX, ver=%d (0)", n, ack, ver);
+        return 0;
+    }
+    if (!strcmp(c, "inject")) {
+        if (!ensure_drv()) { log("[-] surucu yok (1)"); return 1; }
+        DWORD p = find_pid(ZULA_TARGET);
+        if (!p) { log("[-] Zula.exe yok (2)"); return 2; }
+        if (!overlay_start(p)) { log("[-] overlay yok (1)"); return 1; }
+        log("[+] inject: overlay pid %lu -> hedef %lu (0)", g_ovPid, p);
+        return 0;
+    }
+    if (!strcmp(c, "eject")) {
+        if (!overlay_alive()) { log("[-] overlay kapali (2)"); return 2; }
+        overlay_stop();
+        log("[+] eject: handle birakildi (0)");
+        return 0;
+    }
+    if (!strcmp(c, "status")) {
+        if (g_dev == INVALID_HANDLE_VALUE) connect();   /* baglanti yoksa dene */
+        int ver = 0, n = offs_count(&ver);
+        DWORD p = find_pid(ZULA_TARGET);
+        ULONGLONG ack = p ? module_base(p, "acknex.dll") : 0;
+        int ready = (n >= 6 && ver) ? 4 : (n > 0 ? 1 : 0);
+        log("[+] drv=%s pid=%lu ack=%llX overlay=%s modul=%d/4 (0)",
+            g_dev != INVALID_HANDLE_VALUE ? "bagli" : "yok",
+            p, ack, overlay_alive() ? "acik" : "kapali", ready);
+        return 0;
+    }
+    if (!strcmp(c, "auto")) return auto_flow();
+
+    log("[-] bilinmeyen komut (1)");
+    help();
+    return 1;
+}
+
+int main(int argc, char** argv)
+{
+    SetConsoleTitleA("zula loader");
+    privilege(L"SeLoadDriverPrivilege");
+    privilege(L"SeDebugPrivilege");
+
+    /* otomatik akis REPL disinda: --auto */
+    for (int i = 1; i < argc; i++)
+        if (!strcmp(argv[i], "--auto")) {
+            int r = auto_flow();
+            teardown();
+            return r;
+        }
+
+    /* REPL: surucuya dokunmadan baslar, komut iste */
+    printf("zula loader v2 (external) - komut icin help\n");
+    for (;;) {
+        printf("zula> ");
+        fflush(stdout);
+        char line[256];
+        if (!fgets(line, sizeof(line), stdin)) break;
+        int r = cmd(line);
+        if (r == 100) break;
+    }
     teardown();
     log("[+] Kapatildi");
     return 0;

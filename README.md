@@ -108,12 +108,54 @@ sign.bat YONETICI yetkisi GEREKTIRIR:
 Yani run_redeploy.bat her zaman elevated calismalidir:
    Start-Process cmd.exe -ArgumentList '/c',"...run_redeploy.bat" -Verb RunAs
 
-KULLANIM
---------
+KULLANIM (EXTERNAL - oyuna DLL girmez)
+--------------------------------------
+Mimari: surucu IOCTL + AYRI SUREC overlay.exe. Oyuna hicbir sey enjekte
+edilmez; BE sadece surucuyu gorur. hook yok, modul listesi degismez,
+oyun cokmez.
+
+1. Surucu (elevated, UAC onayi):
+   run_redeploy.bat        -> sign + kopya + kdmapper + dogrulama
+
+2. Loader REPL (build\loader.exe):
+   zula> drv load          surucu yukle + dogrula
+   zula> drv unload        surucu durdur + sil
+   zula> pid               hedef pid + acknex tabani + cozum durumu
+   zula> scan              offset tablosunu coz, sonucu yaz
+   zula> inject            overlay baslat (okuma/write bagla)
+   zula> eject             overlay kapat, handle birak
+   zula> auto              bekle + hazir olunca inject (eski otomatik akis)
+   zula> status             drv / pid / overlay / modul sayaci
+   zula> quit
+
+   Komut yoksa help basar. Her komut TEK SATIR sonuc dondurur:
+   [+] ... (0) basarili, [-] ... (1) hata, [-] ... (2) durum yok.
+   Otomatik akis istege bagli: loader.exe --auto
+
+   Boyle de calisir: build\overlay.exe --pid <pid>   (dogrudan, REPL'siz)
+
+3. Menü: INSERT (oyundan bagimsiz - hotkey thread GetAsyncKeyState ile
+   yakalar; konsol/launcher ondeyken de calisir).
+
+HATA KODLARI
+------------
+0 = basarili, 1 = hata (surucu/enjeksiyon), 2 = durum yok (oyun/cihaz yok)
+
+ESKI AKIS (internal - yedek zincir)
+-----------------------------------
 - INSERT: Menüyü aç/kapat
 - END: DLL'den çık ( unload )
 - Aimbot tuşu: Sağ tık (ayarlanabilir)
 - FOV çemberi: Aimbot açıldığında görünür
+
+  DIYAGRAM (02.12.2026 olcumu): Direct3DCreate9 oyunun ILK acilisinda bir kez
+  cagirilir. Enjeksiyon d3d9.dll yuklendikten SONRA yapilirsa hook hic
+  tetiklenmez ve hk_Present9'daki sayac 0 kalir. Zamanlama penceresi:
+  `modul >= 40  VE  d3d9.dll HENUZ YOK` (test_inject bu kosulu bekliyor).
+  Kanit: 19 dk gecikmeli inject -> present 0; pencere icinde inject ->
+  `present 120/240/360` + `ImGui hazir` + hotkey thread aktif.
+  INSERT artik hotkey thread'dedir (GetAsyncKeyState): WM_KEYDOWN yalnizca
+  odakli pencereye gider, konsol/launcher ondeyken oyun tusu gormezdi.
 
 MENÜ SEÇENEKLERI
 ---------------

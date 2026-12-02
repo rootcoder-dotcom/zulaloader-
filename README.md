@@ -1,10 +1,12 @@
-Zula Loader + Kernel Driver + DLL Overlay
+Zula External Overlay + Kernel Driver
 =========================================
 
 KISA TANIM
 ----------
-Zula (FPS/MadByte/Lokum) için harici loader, kernel sürücü ve ImGui overlay DLL.
-Korumalı süreçlere kernel enjeksiyonu yapar.
+Zula (FPS/MadByte/Lokum) için harici overlay (overlay.exe), kernel sürücü ve
+yedek ImGui DLL. Oyuna hiçbir DLL girmez: okuma/yazma sürücü IOCTL ile ayrı
+süreçten yapılır. loader.exe KALDIRILDI (konsol penceresi program gibi
+duruyordu); launcher başlatma + bekleme akışı artık `overlay.exe --auto`.
 
 ORTAM GEREKSINIMLERI
 --------------------
@@ -50,13 +52,24 @@ KURULUM
    NOT: Sürücü yüklendikten sonra reboot gerekli olabilir.
    Reboot yerine kdmapper kullanabilirsiniz.
 
-2. Loader'ı çalıştırın:
-   C:\zula\loader.exe
+2. Overlay'i çalıştırın (loader YOK — konsol penceresi açılmaz):
+   C:\zula\overlay.exe --auto
 
-   Loader otomatik olarak:
-   - Sürücüyü yükler/denetler
-   - Zula.exe'yi bekler
-   - DLL'yi kernel yoluyla enjekte eder
+   NOT (UAC): zula_launcher.exe manifesti `requireAdministrator`.
+   --auto launcher'ı başlatırken Windows UAC onayı ister (launcher'i elle
+   açsanız da aynı onay çıkar) - bir kez "Evet" yeter. Onay verilmezse
+   log: `launcher UAC onayi verilmedi (1223)` ve --auto 10 dk boyunca
+   elle açılan launcher'ı beklemeye devam eder.
+
+   --auto kendisi yapar:
+   - Sürücüye bağlanır (yoksa "run_redeploy.bat" der)
+   - Launcher'ı bulup başlatır (kısayol -> Uninstall kaydı -> kurulum klasörü)
+   - zula.exe'yi hazir olana kadar bekler (acknex + pencere + BEService)
+   - Overlay'i oyun penceresine hizalar; oyun kapanınca kendisi kapanır
+   - Bekleme sırasında iptal: END
+
+   Oyun zaten açıksa launcher atlanır ve doğrudan bağlanır.
+   Test için pid verilebilir: overlay.exe --pid <pid>
 
 DERLEME
 -------
@@ -66,13 +79,13 @@ DERLEME
    c) build_driver.bat
    d) build\zuladrv.sys dosyasını C:\zula\ klasörüne kopyalayın
 
-2. DLL ve loader:
+2. Overlay ve yedek DLL:
    a) VS Developer Command Prompt (x64) açın
    b) cd c:\Users\Baran\Desktop\zula
    c) build.bat
 
    Veya manuel:
-   cl /std:c++17 /EHsc /O2 /MT /DNDEBUG /I src src\loader.cpp /Fo:build\ /Fe:build\loader.exe /link /SUBSYSTEM:CONSOLE advapi32.lib
+   cl /std:c++17 /EHsc /O2 /MT /DNDEBUG /I deps\imgui /I deps\imgui\backends /I src src\overlay.cpp deps\imgui\*.cpp deps\imgui\backends\imgui_impl_win32.cpp deps\imgui\backends\imgui_impl_dx9.cpp d3d9.lib dwmapi.lib ole32.lib shell32.lib uuid.lib /Fo:build\ /Fe:build\overlay.exe /link /SUBSYSTEM:CONSOLE
    cl /std:c++17 /EHsc /O2 /MT /LD /DNDEBUG /I deps\imgui /I deps\imgui\backends /I deps\minhook\include /I src src\cheat.cpp deps\imgui\*.cpp deps\imgui\backends\imgui_impl_win32.cpp deps\imgui\backends\imgui_impl_dx9.cpp deps\minhook\src\*.c d3d9.lib /OUT:build\cheat32.dll
 
    NOT: build.bat x64 sonrasi otomatik vcvars32 ile x86 (WOW64) derler;
@@ -117,22 +130,18 @@ oyun cokmez.
 1. Surucu (elevated, UAC onayi):
    run_redeploy.bat        -> sign + kopya + kdmapper + dogrulama
 
-2. Loader REPL (build\loader.exe):
-   zula> drv load          surucu yukle + dogrula
-   zula> drv unload        surucu durdur + sil
-   zula> pid               hedef pid + acknex tabani + cozum durumu
-   zula> scan              offset tablosunu coz, sonucu yaz
-   zula> inject            overlay baslat (okuma/write bagla)
-   zula> eject             overlay kapat, handle birak
-   zula> auto              bekle + hazir olunca inject (eski otomatik akis)
-   zula> status             drv / pid / overlay / modul sayaci
-   zula> quit
+2. Overlay (build\overlay.exe — loader.exe KALDIRILDI, REPL yok):
 
-   Komut yoksa help basar. Her komut TEK SATIR sonuc dondurur:
-   [+] ... (0) basarili, [-] ... (1) hata, [-] ... (2) durum yok.
-   Otomatik akis istege bagli: loader.exe --auto
+   overlay.exe --auto
+      surucu -> launcher -> zula.exe bekle -> baglan. Konsol GIZLI
+      (cift tiklamada hicbir pencere acilmaz; log: C:\zula\overlay.log).
+      Oyun kapaninca overlay de kapanir. Bekleme iptali: END.
 
-   Boyle de calisir: build\overlay.exe --pid <pid>   (dogrudan, REPL'siz)
+   overlay.exe --pid <pid>
+      mevcut surece dogrudan baglan (test/pipeline icin).
+
+   Konsol ciktisi hata kodlari: 0 ok, 1 hata (surucu yok),
+   2 durum yok (zula.exe 10 dk icinde hazir olmadi).
 
 3. Menü: INSERT (oyundan bagimsiz - hotkey thread GetAsyncKeyState ile
    yakalar; konsol/launcher ondeyken de calisir).

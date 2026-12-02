@@ -24,6 +24,9 @@
    ============================================================ */
 
 #include <Windows.h>
+#include <tlhelp32.h>      /* find_pid / wait_game_ext (loader'dan tasinan) */
+#include <shlobj.h>        /* kisayol (.lnk) cozumu */
+#include <shobjidl.h>
 #include <d3d9.h>
 #include <dwmapi.h>
 #include <d3d9types.h>
@@ -48,6 +51,9 @@ extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM,
 
 #pragma comment(lib, "d3d9.lib")
 #pragma comment(lib, "dwmapi.lib")
+#pragma comment(lib, "ole32.lib")      /* launcher .lnk cozumu */
+#pragma comment(lib, "shell32.lib")    /* ShellExecuteExW */
+#pragma comment(lib, "uuid.lib")
 
 static const char* OVERLAY_VER = "0.2";
 
@@ -1175,33 +1181,355 @@ static void align_overlay()
     }
 }
 
-/* ================= main ================= */
+/* ================= LAUNCHER AKISI (loader.exe'den tasinan) =================
+   loader.exe kaldirildi - konsol penceresi "program gibi duruyordu".
+   Launcher baslatma + zula.exe pid bekleme artik BURADA: overlay.exe --auto.
+   pid verilirse (--pid) bu blok tamamen atlanir. */
+
+static DWORD find_pid(const char* name)
+{
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    PROCESSENTRY32 pe{ sizeof(pe) };
+    DWORD pid = 0;
+
+    if (snap == INVALID_HANDLE_VALUE) return 0;
+    if (Process32First(snap, &pe)) {
+        do {
+            if (!_stricmp(pe.szExeFile, name)) { pid = pe.th32ProcessID; break; }
+        } while (Process32Next(snap, &pe));
+    }
+    CloseHandle(snap);
+    return pid;
+}
+
+/* kucuk harfe cevir / icerik ara (DisplayName "Zula" icermeli) */
+static WCHAR lowcW(WCHAR c) { return (c >= L'A' && c <= L'Z') ? (WCHAR)(c + 32) : c; }
+
+static bool wcontains(const WCHAR* hay, const WCHAR* needle)
+{
+    for (const WCHAR* p = hay; *p; p++) {
+        const WCHAR* a = p;
+        const WCHAR* b = needle;
+        while (*a && *b && lowcW(*a) == lowcW(*b)) { a++; b++; }
+        if (!*b) return true;
+    }
+    return false;
+}
+
+static bool find_lnk(WCHAR* out, DWORD cch)
+{
+    static const WCHAR* roots[2] = {
+        L"%ProgramData%\\Microsoft\\Windows\\Start Menu\\Programs\\MadByte Games\\Zula.lnk",
+        L"%APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\MadByte Games\\Zula.lnk"
+    };
+    for (int i = 0; i < 2; i++) {
+        WCHAR ex[MAX_PATH];
+        if (!ExpandEnvironmentStringsW(roots[i], ex, MAX_PATH)) continue;
+        if (GetFileAttributesW(ex) != INVALID_FILE_ATTRIBUTES) {
+            wcscpy_s(out, cch, ex);
+            return true;
+        }
+    }
+    return false;
+}
+
+/* kisayol yoksa: Uninstall kaydindaki InstallLocation (yedek yol) */
+static bool find_install_dir(WCHAR* out, DWORD cch)
+{
+    static const WCHAR* keys[2] = {
+        L"SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\",
+        L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\"
+    };
+
+    for (int k = 0; k < 2; k++) {
+        HKEY h = NULL;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, keys[k], 0, KEY_READ, &h) != ERROR_SUCCESS)
+            continue;
+
+        bool found = false;
+        for (DWORD idx = 0; !found; idx++) {
+            WCHAR sub[256];
+            DWORD slen = 256;
+            if (RegEnumKeyExW(h, idx, sub, &slen, NULL, NULL, NULL, NULL) != ERROR_SUCCESS) break;
+
+            HKEY s = NULL;
+            if (RegOpenKeyExW(h, sub, 0, KEY_READ, &s) != ERROR_SUCCESS) continue;
+
+            WCHAR disp[256];
+            DWORD type = 0, sz = sizeof(disp);
+            if (RegQueryValueExW(s, L"DisplayName", NULL, &type, (LPBYTE)disp, &sz) == ERROR_SUCCESS &&
+                (type == REG_SZ || type == REG_EXPAND_SZ) && wcontains(disp, L"Zula")) {
+                WCHAR loc[MAX_PATH];
+                sz = sizeof(loc);
+                type = 0;
+                if (RegQueryValueExW(s, L"InstallLocation", NULL, &type, (LPBYTE)loc, &sz) == ERROR_SUCCESS &&
+                    (type == REG_SZ || type == REG_EXPAND_SZ) && loc[0]) {
+                    wcscpy_s(out, cch, loc);
+                    found = true;
+                }
+            }
+            RegCloseKey(s);
+        }
+        RegCloseKey(h);
+        if (found) return true;
+    }
+    return false;
+}
+
+static bool find_exe_in(const WCHAR* dir, const WCHAR* pattern, WCHAR* out, DWORD cch)
+{
+    WCHAR path[MAX_PATH];
+    _snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%s\\%s", dir, pattern);
+
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(path, &fd);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+            _snwprintf_s(out, cch, _TRUNCATE, L"%s\\%s", dir, fd.cFileName);
+            FindClose(h);
+            return true;
+        }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return false;
+}
+
+static bool launch_launcher()
+{
+    WCHAR lnk[MAX_PATH];
+    WCHAR exe[MAX_PATH] = L"";
+    WCHAR dir[MAX_PATH] = L"";
+    WCHAR target[MAX_PATH] = L"";
+    const WCHAR* file = NULL;
+
+    if (find_lnk(lnk, MAX_PATH)) {
+        file = lnk;
+
+        /* hedefi coz: sadece dogrulama/log - basarisiz olsa da devam */
+        CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+        IShellLinkW* sl = nullptr;
+        if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER,
+                                       IID_IShellLinkW, (void**)&sl))) {
+            IPersistFile* pf = nullptr;
+            if (SUCCEEDED(sl->QueryInterface(IID_IPersistFile, (void**)&pf))) {
+                if (SUCCEEDED(pf->Load(lnk, STGM_READ))) {
+                    sl->GetPath(target, MAX_PATH, NULL, SLGP_RAWPATH);
+                    sl->GetWorkingDirectory(dir, MAX_PATH);
+                }
+                pf->Release();
+            }
+            sl->Release();
+        }
+        CoUninitialize();
+    } else {
+        WCHAR inst[MAX_PATH];
+        if (find_install_dir(inst, MAX_PATH) &&
+            (find_exe_in(inst, L"*launcher*.exe", exe, MAX_PATH) ||
+             find_exe_in(inst, L"Zula*.exe", exe, MAX_PATH))) {
+            file = exe;
+            wcscpy_s(target, MAX_PATH, exe);
+            wcscpy_s(dir, MAX_PATH, inst);
+        }
+    }
+
+    if (!file) { Note("[-] Zula kisayolu/kurulumu bulunamadi"); return false; }
+
+    Note("[+] launcher hedefi: %ls", target[0] ? target : L"(kisayol)");
+
+    SHELLEXECUTEINFOW si{ sizeof(si) };
+    si.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI;
+    si.lpVerb = L"open";
+    si.lpFile = file;                          /* once .lnk, yoksa launcher exe */
+    si.lpDirectory = dir[0] ? dir : NULL;
+    si.nShow = SW_SHOWNORMAL;
+
+    if (ShellExecuteExW(&si)) {
+        if (si.hProcess) CloseHandle(si.hProcess);
+        Note("[+] launcher baslatildi");
+        return true;
+    }
+
+    DWORD e = GetLastError();
+    /* zula_launcher.exe manifesti requireAdministrator:
+       1223 = UAC onayi iptal edildi, 740 = yukseltme gerekli.
+       runas ile bir kez daha dene; ikisinde de mesaj acik olsun. */
+    if (e == ERROR_CANCELLED || e == ERROR_ELEVATION_REQUIRED) {
+        Note("[*] launcher YONETICI istiyor - UAC onayinda Evet'e basin");
+        si.lpVerb = L"runas";
+        if (ShellExecuteExW(&si)) {
+            if (si.hProcess) CloseHandle(si.hProcess);
+            Note("[+] launcher baslatildi (yukseltildi)");
+            return true;
+        }
+        e = GetLastError();
+    }
+
+    if (e == ERROR_CANCELLED)
+        Note("[-] launcher UAC onayi verilmedi (1223) - launcher'i elle acin");
+    else
+        Note("[-] launcher baslatilamadi: %lu", e);
+    return false;
+}
+
+/* ---- hazirlik kapisi: GET_MODULE (koruma altinda Toolhelp vermez) ---- */
+struct WndFindX { DWORD pid; bool found; };
+
+static BOOL CALLBACK wnd_cb_x(HWND h, LPARAM l)
+{
+    auto* p = (WndFindX*)l;
+    DWORD o = 0;
+    GetWindowThreadProcessId(h, &o);
+    if (o == p->pid && IsWindowVisible(h) && !GetWindow(h, GW_OWNER)) {
+        p->found = true;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+/* istedigim pid icin GET_MODULE (g_pid'a dokunmadan) */
+static ULONGLONG modbase_of(DWORD pid, const char* name)
+{
+    if (g_dev == INVALID_HANDLE_VALUE || !pid) return 0;
+    ZULA_GET_MODULE g{};
+    g.Pid = pid;
+    g.Pad = 0xDEAD0000u;
+    swprintf(g.ModuleName, 63, L"%hs", name);
+    DWORD br = 0;
+    if (!DeviceIoControl(g_dev, IOCTL_ZULA_GET_MODULE, &g, sizeof(g), &g, sizeof(g), &br, NULL))
+        return 0;
+    return g.Base;
+}
+
+static bool game_up_ext(DWORD pid, const char** why)
+{
+    if (why) *why = NULL;
+
+    if (!modbase_of(pid, "acknex.dll")) {
+        if (why) *why = "acknex.dll yuklenmedi (GET_MODULE)";
+        return false;
+    }
+
+    WndFindX w{ pid, false };
+    EnumWindows(wnd_cb_x, (LPARAM)&w);
+    if (!w.found) {
+        if (why) *why = "oyun penceresi acilmadi";
+        return false;
+    }
+
+    SC_HANDLE m = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
+    if (m) {
+        SC_HANDLE b = OpenServiceW(m, L"BEService", SERVICE_QUERY_STATUS);
+        if (b) {
+            SERVICE_STATUS st;
+            bool run = QueryServiceStatus(b, &st) && st.dwCurrentState == SERVICE_RUNNING;
+            CloseHandle(b);
+            CloseServiceHandle(m);
+            if (!run) {
+                if (why) *why = "BEService calismiyor";
+                return false;
+            }
+        } else CloseServiceHandle(m);
+    }
+    return true;
+}
+
+/* zula.exe'yi hazir olana kadar bekle (10 dk; END ile iptal) */
+static DWORD wait_game_ext()
+{
+    const char* why = NULL;
+    for (int i = 0; i < 1200; i++) {
+        DWORD found = 0;
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snap != INVALID_HANDLE_VALUE) {
+            PROCESSENTRY32 pe{ sizeof(pe) };
+            if (Process32First(snap, &pe)) {
+                do {
+                    if (!_stricmp(pe.szExeFile, ZULA_TARGET) &&
+                        game_up_ext(pe.th32ProcessID, &why)) {
+                        found = pe.th32ProcessID;
+                        break;
+                    }
+                } while (Process32Next(snap, &pe));
+            }
+            CloseHandle(snap);
+        }
+        if (found) return found;
+        if (GetAsyncKeyState(VK_END) & 0x8000) return 0;   /* iptal */
+        if (why && (i % 60) == 0) Note("[*] bekleniyor: %s", why);
+        Sleep(500);
+    }
+    return 0;
+}
+
+/* ================= main =================
+   Kullanim:
+     overlay.exe --pid <pid>   verilen surece baglan (test/REPL yerine)
+     overlay.exe --auto        launcher baslat + zula.exe'yi bekle + baglan
+                                (eski loader.exe --auto akisi; konsol GIZLI) */
 int main(int argc, char** argv)
 {
     SetConsoleTitleA("zula overlay (external)");
-    RemoveMenu(GetSystemMenu(GetConsoleWindow(), FALSE), SC_CLOSE, MF_BYCOMMAND);
 
-    /* konsolumuz bize aitse (tek processli konsol) Alt+Tab'da gorunmesin;
-       loader/terminal ile paylasilan konsol dokunulmaz (kullanici terminali). */
+    bool autoMode = false;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--auto")) autoMode = true;
+        else if (!strcmp(argv[i], "--pid") && i + 1 < argc)
+            g_pid = (DWORD)strtoul(argv[i + 1], nullptr, 0);
+    }
+
+    /* konsol: --auto ile acildiginda (cift tiklama) HIC GORUNMEZ - "program
+       gibi durmasin"; tek processli konsol da gizlenir, terminal ile
+       paylasilan konsol (kullanici terminali) dokunulmaz kalir. */
     {
         HWND con = GetConsoleWindow();
         if (con) {
             DWORD pids[8];
-            if (GetConsoleProcessList(pids, 8) <= 1) ShowWindow(con, SW_HIDE);
+            RemoveMenu(GetSystemMenu(con, FALSE), SC_CLOSE, MF_BYCOMMAND);
+            if (autoMode || GetConsoleProcessList(pids, 8) <= 1) ShowWindow(con, SW_HIDE);
         }
     }
 
-    for (int i = 1; i + 1 < argc; i++)
-        if (!strcmp(argv[i], "--pid")) g_pid = (DWORD)strtoul(argv[i + 1], nullptr, 0);
+    /* ---- auto akisi: surucu -> launcher -> pid bekle ---- */
+    if (autoMode && !g_pid) {
+        if (!drv_open()) {
+            Note("[-] surucu yok - once run_redeploy.bat calistirin");
+            printf("[-] surucu yok - once run_redeploy.bat calistirin\n");
+            return 1;
+        }
+        g_drvOk = true;
+
+        DWORD p = find_pid(ZULA_TARGET);
+        if (p) {
+            Note("[+] Zula zaten acik, launcher atlandi (pid %lu)", p);
+        } else {
+            Note("[*] launcher baslatiliyor...");
+            if (!launch_launcher()) Note("[!] launcher'i elle acin");
+            Note("[*] Zula.exe bekleniyor (10 dk, iptal: END)...");
+            p = wait_game_ext();
+            if (!p) {
+                Note("[-] Zula.exe bulunamadi (2)");
+                printf("[-] Zula.exe bulunamadi (10 dk)\n");
+                CloseHandle(g_dev);
+                g_dev = INVALID_HANDLE_VALUE;
+                return 2;
+            }
+            Note("[+] Zula.exe pid %lu", p);
+        }
+        g_pid = p;
+    }
 
     if (!g_pid) {
-        printf("kullanim: overlay.exe --pid <pid>\n");
+        printf("kullanim: overlay.exe --pid <pid>\n"
+               "         overlay.exe --auto     (launcher + zula.exe bekler)\n");
         return 1;
     }
 
     /* surucu + modul */
-    g_drvOk = drv_open();
-    if (!g_drvOk) { printf("[-] surucu baglantisi YOK\n"); return 1; }
+    if (!g_drvOk) {
+        g_drvOk = drv_open();
+        if (!g_drvOk) { printf("[-] surucu baglantisi YOK\n"); return 1; }
+    }
     g_acknex = umodule("acknex.dll");
     Note("[+] external: pid=%lu surucu=ok acknex=%llX", g_pid, g_acknex);
     if (!g_acknex) Note("[!] acknex.dll bulunamadi (GET_MODULE)");
@@ -1222,6 +1550,9 @@ int main(int argc, char** argv)
     find_game_window();
     Note("[+] menu: INSERT | pencere: %s", g_game ? "bulundu" : "oyun penceresi bekleniyor");
 
+    /* --auto: oyun kapaninca overlay de kapanir (launcher zinciri temiz) */
+    HANDLE hGame = autoMode ? OpenProcess(SYNCHRONIZE, FALSE, g_pid) : NULL;
+
     bool running = true;
     while (running) {
         MSG msg;
@@ -1231,6 +1562,11 @@ int main(int argc, char** argv)
             DispatchMessageA(&msg);
         }
         if (!running) break;
+
+        if (hGame && WaitForSingleObject(hGame, 0) != WAIT_TIMEOUT) {
+            Note("[*] oyun kapandi - overlay kapaniyor");
+            break;
+        }
 
         if (!find_game_window()) Sleep(200);     /* oyun kapatildi mi */
         align_overlay();
@@ -1282,6 +1618,7 @@ int main(int argc, char** argv)
     ImGui::DestroyContext();
     if (g_dev9) g_dev9->Release();
     if (g_d3d) g_d3d->Release();
+    if (hGame) CloseHandle(hGame);
     if (g_dev != INVALID_HANDLE_VALUE) CloseHandle(g_dev);
     cfg_save();
     Note("[+] overlay kapandi");

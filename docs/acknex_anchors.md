@@ -309,6 +309,19 @@ Oyuna DLL GIRMEZ. Okuma/yazma `IOCTL_ZULA_READ_MEMORY` (0x801) /
   gectigi icin internal zincirde `present` sayaci 0 kalir (02.12.2026
   olcumu: 19 dk gecikmeli inject -> present 0; modul=40'da inject ->
   `present 120/240/360` + `[hotkey] INSERT thread aktif` + `ImGui hazir`).
+- **loader.exe KALDIRILDI (02.12.2026):** konsol penceresi "program gibi
+  duruyordu". Launcher akisi (kisayol .lnk -> Uninstall InstallLocation ->
+  `*launcher*.exe`; `game_up_ext` = acknex GET_MODULE + pencere + BEService;
+  `wait_game_ext` 10 dk / END iptal) `overlay.exe --auto` icine tasinildi.
+  `--auto` konsolu `SW_HIDE` ile acar (ConsoleWindowClass gorunmez),
+  oyun kapaninca overlay de kapanir. `--pid` verilirse bekleme atlanir.
+- **UAC (02.12.2026 olcumu):** `zula_launcher.exe` manifesti
+  `requireAdministrator` -> `ShellExecuteEx(open)` **1223
+  ERROR_CANCELLED** dondurur (UAC onayi verilmezse, ~2 dk sonra iptal).
+  `runas` ile tekrar denenir; onay "Evet" -> launcher acilir. Overlay'in
+  kendisi elevated DEGIL (GLOBALROOT fallback'i yeter); tek UAC, launcher.
+  Dogrulama: `--auto` logda `[+] Zula zaten acik, launcher atlandi (pid 9404)`
+  + `[fare] menu acildi`, gorunur pencereler `zula_overlay` (konsol YOK).
 - Internal'da `taskkill /IM zula.exe` BE tarafindan **Erisim engellendi**
   -> pencereye `WM_CLOSE` + `SC_CLOSE` (close_game.ps1) ile kapanir.
 

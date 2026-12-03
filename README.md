@@ -1,12 +1,13 @@
-Zula External Overlay + Kernel Driver
+Zula Internal Enjeksiyon + Kernel Driver
 =========================================
 
 KISA TANIM
 ----------
-Zula (FPS/MadByte/Lokum) için harici overlay (overlay.exe), kernel sürücü ve
-yedek ImGui DLL. Oyuna hiçbir DLL girmez: okuma/yazma sürücü IOCTL ile ayrı
-süreçten yapılır. loader.exe KALDIRILDI (konsol penceresi program gibi
-duruyordu); launcher başlatma + bekleme akışı artık `overlay.exe --auto`.
+Zula (FPS/MadByte/Lokum) icin kernel surucu + dogrudan enjeksiyon
+(test_inject.exe) + oyuna GOMULU ImGui menu (cheat32.dll).
+loader.exe ve overlay.exe (EXTERNAL) KALDIRILDI: tek akis
+launcher -> oyun -> MENU OYUNUN ICINDE otomatik acilir; hicbir yardimci
+pencere/kolsol gorunmez (injector gizli calisir ve bittikce kapanir).
 
 ORTAM GEREKSINIMLERI
 --------------------
@@ -52,24 +53,22 @@ KURULUM
    NOT: Sürücü yüklendikten sonra reboot gerekli olabilir.
    Reboot yerine kdmapper kullanabilirsiniz.
 
-2. Overlay'i çalıştırın (loader YOK — konsol penceresi açılmaz):
-   C:\zula\overlay.exe --auto
+2. Kurulum + otomatik akis (loader/overlay KALDIRILDI - konsol HIC acilmaz):
+   install.bat     -> C:\zula\test_inject.exe + cheat32/64.dll + surucu kopyasi
 
-   NOT (UAC): zula_launcher.exe manifesti `requireAdministrator`.
-   --auto launcher'ı başlatırken Windows UAC onayı ister (launcher'i elle
-   açsanız da aynı onay çıkar) - bir kez "Evet" yeter. Onay verilmezse
-   log: `launcher UAC onayi verilmedi (1223)` ve --auto 10 dk boyunca
-   elle açılan launcher'ı beklemeye devam eder.
+   Akis:
+   - C:\zula\test_inject.exe --auto   (cift tikla; pencere/konsol YOK,
+     log: C:\zula\inject.log)
+   - oyunu SEN baslatirsin (launcher'i kendin ac; UAC onayi da ona ait)
+   - zula.exe hazir olur olmaz ZAMANLI PENCEDE enjekte eder
+     (modul >= 40 && d3d9 henuz YOK) ve program KENDI KENDINE KAPANIR
+   - MENU OYUNUN ICINDE otomatik acilir; INSERT kapatir/acar
+   - izleyici acik kalirsa oyun kapanirsa yeni oyunu bekler
+     (yeniden baslamak gerekmez); iptal: END
 
-   --auto kendisi yapar:
-   - Sürücüye bağlanır (yoksa "run_redeploy.bat" der)
-   - Launcher'ı bulup başlatır (kısayol -> Uninstall kaydı -> kurulum klasörü)
-   - zula.exe'yi hazir olana kadar bekler (acknex + pencere + BEService)
-   - Overlay'i oyun penceresine hizalar; oyun kapanınca kendisi kapanır
-   - Bekleme sırasında iptal: END
-
-   Oyun zaten açıksa launcher atlanır ve doğrudan bağlanır.
-   Test için pid verilebilir: overlay.exe --pid <pid>
+   NOT (UAC): zula_launcher.exe manifesti `requireAdministrator` - oyunu
+   launcher ile acmak zaten bir UAC onayi ister; injector elevated degil
+   (GLOBALROOT fallback'i yeter).
 
 DERLEME
 -------
@@ -79,13 +78,13 @@ DERLEME
    c) build_driver.bat
    d) build\zuladrv.sys dosyasını C:\zula\ klasörüne kopyalayın
 
-2. Overlay ve yedek DLL:
+2. Enjeksiyon + internal DLL:
    a) VS Developer Command Prompt (x64) açın
    b) cd c:\Users\Baran\Desktop\zula
-   c) build.bat
+   c) build.bat   (3 hedef: test_inject.exe, cheat64.dll, cheat32.dll)
 
    Veya manuel:
-   cl /std:c++17 /EHsc /O2 /MT /DNDEBUG /I deps\imgui /I deps\imgui\backends /I src src\overlay.cpp deps\imgui\*.cpp deps\imgui\backends\imgui_impl_win32.cpp deps\imgui\backends\imgui_impl_dx9.cpp d3d9.lib dwmapi.lib ole32.lib shell32.lib uuid.lib /Fo:build\ /Fe:build\overlay.exe /link /SUBSYSTEM:CONSOLE
+   cl /nologo /std:c++17 /EHsc /O2 /MT /DNDEBUG /I src src\test_inject.cpp /Fo:build\ /Fe:build\test_inject.exe /link /SUBSYSTEM:CONSOLE advapi32.lib user32.lib
    cl /std:c++17 /EHsc /O2 /MT /LD /DNDEBUG /I deps\imgui /I deps\imgui\backends /I deps\minhook\include /I src src\cheat.cpp deps\imgui\*.cpp deps\imgui\backends\imgui_impl_win32.cpp deps\imgui\backends\imgui_impl_dx9.cpp deps\minhook\src\*.c d3d9.lib /OUT:build\cheat32.dll
 
    NOT: build.bat x64 sonrasi otomatik vcvars32 ile x86 (WOW64) derler;
@@ -121,38 +120,46 @@ sign.bat YONETICI yetkisi GEREKTIRIR:
 Yani run_redeploy.bat her zaman elevated calismalidir:
    Start-Process cmd.exe -ArgumentList '/c',"...run_redeploy.bat" -Verb RunAs
 
-KULLANIM (EXTERNAL - oyuna DLL girmez)
---------------------------------------
-Mimari: surucu IOCTL + AYRI SUREC overlay.exe. Oyuna hicbir sey enjekte
-edilmez; BE sadece surucuyu gorur. hook yok, modul listesi degismez,
-oyun cokmez.
+KULLANIM (INTERNAL - oyuna DLL girilir, yardimci pencere YOK)
+-------------------------------------------------------------
+Mimari: surucu IOCTL + kernel MANUEL_MAP ile cheat32.dll oyuna girer;
+menu ImGui ile oyunun kendi DX9 zincirinde cizilir. Ayri surec/overlay
+YOK (EXTERNAL tamamen kaldirildi).
 
-1. Surucu (elevated, UAC onayi):
+1. Surucu (elevated, UAC onayi; reboot SONRASI her seferinde):
    run_redeploy.bat        -> sign + kopya + kdmapper + dogrulama
 
-2. Overlay (build\overlay.exe — loader.exe KALDIRILDI, REPL yok):
+2. Kurulum:
+   install.bat -> C:\zula\test_inject.exe + cheat32/64.dll + zuladrv.sys
 
-   overlay.exe --auto
-      surucu -> launcher -> zula.exe bekle -> baglan. Konsol GIZLI
-      (cift tiklamada hicbir pencere acilmaz; log: C:\zula\overlay.log).
-      Oyun kapaninca overlay de kapanir. Bekleme iptali: END.
+3. Enjeksiyon (GIZLI - konsol/pencere hic gorunmez):
+   C:\zula\test_inject.exe --auto
+      oyunu BEKLER (launcher'i sen acarsin), `modul >= 40 && d3d9 yok`
+      penceresinde enjekte eder, C:\zula\inject.log yazar, basarili
+      olunca KENDI KENDINE KAPANIR (arkada surec kalmaz).
+      Bayraklar:
+        --pid <pid>       mevcut surece dogrudan enjeksiyon (test)
+        --list <pid>      PEB32 modul listesi
+        --mod <ad> <pid>  tek modul sorgusu
+        --unload          cihaz symlink'ini birak
+      Bekleme iptali: END
 
-   overlay.exe --pid <pid>
-      mevcut surece dogrudan baglan (test/pipeline icin).
+4. Menü: oyunun icinde OTOMATIK acilir (ImGui hazir olur olmaz).
+   INSERT ac/kapat; hotkey thread GetAsyncKeyState ile odaktan bagimsiz
+   yakalar.
 
-   Konsol ciktisi hata kodlari: 0 ok, 1 hata (surucu yok),
-   2 durum yok (zula.exe 10 dk icinde hazir olmadi).
-
-3. Menü: INSERT (oyundan bagimsiz - hotkey thread GetAsyncKeyState ile
-   yakalar; konsol/launcher ondeyken de calisir).
+Kanit (04.12.2026, programsiz): launcher -> zula.exe pid 8760 ->
+pencere modul=40 (d3d9 YOK) -> manual map 755200 bayt -> "device .text
+hook Reset/Present" -> "ImGui hazir" -> "menu otomatik acildi";
+inject.log: BASARILI (hata=0); ekran: menu oyunun icinde, pencere yok.
 
 HATA KODLARI
 ------------
 0 = basarili, 1 = hata (surucu/enjeksiyon), 2 = durum yok (oyun/cihaz yok)
 
-ESKI AKIS (internal - yedek zincir)
+INTERNAL AKIS + ZAMANLAMA DIYAGRAMI
 -----------------------------------
-- INSERT: Menüyü aç/kapat
+- INSERT: Menüyü aç/kapat (auto modda oyun icinde OTOMATIK acilir)
 - END: DLL'den çık ( unload )
 - Aimbot tuşu: Sağ tık (ayarlanabilir)
 - FOV çemberi: Aimbot açıldığında görünür
@@ -302,6 +309,8 @@ BILINEN RISKLER
 
 TANILAMA ARACLARI
 ------------------
+- test_inject --auto         : GIZLI izleyici - oyunu bekle -> zamanli
+                       enjeksiyon -> menu -> kapan (log: C:\zula\inject.log)
 - inject_watch.ps1   : launcher -> yeni pid -> pencere(40 modul) -> enjeksiyon
                        -> 60 sn gozlem + crash olaylari
 - test_inject --list <pid>    : PEB32'deki TUM modul adlari (IOCTL 0x808)

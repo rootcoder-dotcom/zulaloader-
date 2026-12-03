@@ -1698,6 +1698,13 @@ static HRESULT __stdcall hk_Present9(IDirect3DDevice9* dev, const RECT* src, con
         g_hkThread = CreateThread(NULL, 0, hotkey_thread, NULL, 0, NULL);
         Note("[hotkey] INSERT thread %s", g_hkThread ? "aktif" : "OLUSTURULAMADI");
         Note("[dx9] ImGui hazir - oyunun Present'i yakalandi");
+        /* OTOMATIK MENU: enjeksiyonla gelindi -> menu oyunun icinde ACIK
+           gelsin (INSERT kapatir). cfg'ye yazilmaz, tercih bozulmaz. */
+        if (!g_open) {
+            g_open = true;
+            menu_open_side();
+            Note("[+] menu otomatik acildi (INSERT kapatir)");
+        }
     }
 
     hotkey_apply();              /* thread istegini bu karede uygula */

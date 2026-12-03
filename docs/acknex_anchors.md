@@ -291,7 +291,19 @@ eslesmiyor) ve `dizi 264748 count=0` (dizi yolu `jle` ile atlandi). Yani su
 an deri'yi A besliyor gorunuyor. Test yine de **5 kare geri okuma** ile
 yapilir; sonuc bunu ya dogrular ya da tekzip eder - tahmin yok.
 
-### 4i) EXTERNAL MIMARISI: surucu IOCTL + ayri surec overlay (02.12.2026)
+### 4i) DIS MIMARI KALDIRILDI (kuruldu 02.12, silindi 04.12.2026)
+
+**DURUM (04.12.2026):** `overlay.exe` (external ayri surec) ve `loader.exe`
+TAMAMEN SILINDI - kullanici karari: tek giris, hicbir yardimci pencere/
+konsol YOK. Tek akis: `test_inject.exe --auto` (gizli bekleme) -> kernel
+MANUEL_MAP -> `cheat32.dll` -> **menu oyunun icinde OTOMATIK acilir**
+(kanit 04.12.2026: `modul=40, d3d9 YOK` penceresinde inject ->
+`device .text hook Reset/Present` -> `ImGui hazir` -> `menu otomatik
+acildi`; `C:\zula\inject.log` = `BASARILI (hata=0)`; injector basariyla
+kendi kendine kapandi, gorunur pencere 0).
+Asagidaki bolum tarihsel kanittir; IOCTL/zamanlama/UAC bulgulari GECERLI.
+
+Eski mimari (02.12.2026): surucu IOCTL + ayri surec overlay.exe.
 
 Oyuna DLL GIRMEZ. Okuma/yazma `IOCTL_ZULA_READ_MEMORY` (0x801) /
 `WRITE_MEMORY` (0x802), modul `GET_MODULE` (0x803) uzerinden. Sürücü
@@ -312,9 +324,11 @@ Oyuna DLL GIRMEZ. Okuma/yazma `IOCTL_ZULA_READ_MEMORY` (0x801) /
 - **loader.exe KALDIRILDI (02.12.2026):** konsol penceresi "program gibi
   duruyordu". Launcher akisi (kisayol .lnk -> Uninstall InstallLocation ->
   `*launcher*.exe`; `game_up_ext` = acknex GET_MODULE + pencere + BEService;
-  `wait_game_ext` 10 dk / END iptal) `overlay.exe --auto` icine tasinildi.
-  `--auto` konsolu `SW_HIDE` ile acar (ConsoleWindowClass gorunmez),
-  oyun kapaninca overlay de kapanir. `--pid` verilirse bekleme atlanir.
+  `wait_game_ext` 10 dk / END iptal) `overlay.exe --auto` icine tasinildi,
+  **simdi o da silindi**: bekleme + zamanli enjeksiyon `test_inject.exe
+  --auto` icinde (inject.log'a yazar, ENJEKSIYONDAN SONRA KENDI KENDINE
+  KAPANIR; oyun kapanirsa izleyici yeni oyunu bekler, iptal END).
+  `--auto` konsolu `SW_HIDE` ile acar (ConsoleWindowClass gorunmez).
 - **UAC (02.12.2026 olcumu):** `zula_launcher.exe` manifesti
   `requireAdministrator` -> `ShellExecuteEx(open)` **1223
   ERROR_CANCELLED** dondurur (UAC onayi verilmezse, ~2 dk sonra iptal).

@@ -10,10 +10,14 @@
  *   6) CREATE_THREAD entry        -> RtlCreateUserThread arguman testi
  *   7) C:\zula\cheat.log beklenir -> [DllMain] mod=... reason=1
  *
- * Kullanim: test_inject.exe [--unload] [kisayol/launcher yolu]
- *           test_inject.exe --auto   GIZLI mod: konsol hic gorunmez,
- *             zula.exe'yi bekler, pencere icinde enjekte eder, cikar.
- *             cikti: C:\zula\inject.log   (launcher'i KENDIN baslarsin)
+ * Kullanim: test_inject.exe               KONSOL: dev arac penceresi
+ *             (cift tikla; banner + ENTER akisi, oyun beklemede spinner,
+ *              q ile iptal, bitiste renkli ozet + ENTER ile cikis).
+ *             launcher'i KENDIN baslarsin.
+ *           test_inject.exe --auto        GIZLI mod: hic pencere yok,
+ *             zula.exe bekler + enjekte eder + kapanir (inject.log)
+ *           test_inject.exe --console     ayni konsol akisi (kisayol)
+ *           test_inject.exe --pid/--list/--mod/--unload  test bayraklari
  * ASCII-only cikti.
  */
 #include <Windows.h>
@@ -23,6 +27,8 @@
 #include <objbase.h>
 #include <cstdio>
 #include <cstring>
+#include <cmath>
+#include <conio.h>
 #include <string>
 #include <vector>
 #include "shared.h"
@@ -31,14 +37,36 @@
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "uuid.lib")
 #pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "user32.lib")
 
 /* driver.cpp ile ayni: ZULA_READ_MEMORY.Data offseti (pack(8) -> 24) */
 #define RW_HDR FIELD_OFFSET(ZULA_READ_MEMORY, Data)
 
 static int g_fail = 0;
 
-static void ok(const char* s)  { printf("[+] %s\n", s); }
-static void bad(const char* s) { printf("[-] %s\n", s); g_fail++; }
+/* konsol modu (cift tikla): renk + interaktif akis (bak: start_console) */
+static bool g_conMode = false;
+static WORD g_defAttr = 7;                 /* varsayilan konsol rengi */
+
+static void con_attr(WORD a)
+{
+    if (g_conMode)
+        SetConsoleTextAttribute(GetStdHandle(STD_OUTPUT_HANDLE), a);
+}
+
+static void ok(const char* s)
+{
+    con_attr(FOREGROUND_GREEN | FOREGROUND_INTENSITY);
+    printf("[+] %s\n", s);
+    con_attr(g_defAttr);
+}
+static void bad(const char* s)
+{
+    con_attr(FOREGROUND_RED | FOREGROUND_INTENSITY);
+    printf("[-] %s\n", s);
+    con_attr(g_defAttr);
+    g_fail++;
+}
 
 static void hexdump(const unsigned char* p, int n)
 {
@@ -291,17 +319,138 @@ static bool already_injected(DWORD pid)
     return n > 0 && strstr(b, "ImGui hazir") != NULL;
 }
 
+/* ================= KONSOL MODU (cift tikla / --gui / --console) =================
+   "Program penceresi" YOK: konsolun kendisi arayuz (dev arac gorunumu).
+   Banner + ENTER akisi, oyun beklemede donen spinner (q ile iptal),
+   bitiste renkli ozet + ENTER ile cikis. Enjeksiyon ayni run_inject
+   boru hattinda calisir; --auto ile ayni otomatik korumalar gecerli. */
+static int run_inject(void);           /* main'den once: konsol modu da cagirir */
+
+static bool        g_autoMode = false;
+static const char* g_launchPath = NULL;
+static const char* g_dllPath = ZULA_DLL_PATH32;
+static DWORD       g_forcePid = 0;
+
+static void con_setup(void)
+{
+    if (!GetConsoleWindow()) AllocConsole();
+    SetConsoleTitleA("zulaloader - internal enjeksiyon");
+
+    HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+    CONSOLE_SCREEN_BUFFER_INFO csbi{};
+    if (GetConsoleScreenBufferInfo(out, &csbi)) g_defAttr = csbi.wAttributes;
+
+    /* dev arac gorunumu: Consolas 16 (desteklenmezse varsayilan kalir) */
+    CONSOLE_FONT_INFOEX cfi{ sizeof(cfi) };
+    cfi.dwFontSize.Y = 16;
+    cfi.FontFamily = FF_MODERN | FIXED_PITCH;
+    cfi.FontWeight = FW_NORMAL;
+    wcscpy_s(cfi.FaceName, L"Consolas");
+    SetCurrentConsoleFontEx(out, FALSE, &cfi);
+
+    /* pencere 96 x 30: once daralt, buffer'i genislet, tekrar uygula */
+    SMALL_RECT wr{ 0, 0, 95, 29 };
+    SetConsoleWindowInfo(out, TRUE, &wr);
+    COORD bs{ 96, 400 };
+    SetConsoleScreenBufferSize(out, bs);
+    SetConsoleWindowInfo(out, TRUE, &wr);
+}
+
+static bool con_prompt(void)          /* ENTER -> true; q/ESC -> false */
+{
+    fflush(stdout);
+    for (;;) {
+        int c = _getch();
+        if (c == '\r' || c == '\n') return true;
+        if (c == 'q' || c == 'Q' || c == 27) return false;
+    }
+}
+
+static bool con_q(void)               /* bekleme donguleri: q/ESC basildi mi */
+{
+    if (!g_conMode || !_kbhit()) return false;
+    int c = _getch();
+    return c == 'q' || c == 'Q' || c == 27;
+}
+
+static void con_spinner(int tick)     /* ayni satiri yenile: bekleniyor... */
+{
+    static const char fr[] = "|/-\\";
+    printf("\r[*] oyun bekleniyor %3d sn %c ", tick / 10, fr[tick & 3]);
+    fflush(stdout);
+}
+
+static void con_line_clear(void)      /* spinner satirini sil, kolon 0 */
+{
+    printf("\r%-46s\r", "");
+    fflush(stdout);
+}
+
+static int start_console(void)
+{
+    con_setup();
+
+    con_attr(FOREGROUND_RED | FOREGROUND_INTENSITY);
+    printf("==============================================\n");
+    printf("   Z U L A   internal enjeksiyon  (build 0.2)\n");
+    printf("==============================================\n");
+    con_attr(g_defAttr);
+    printf("oyun su an KAPALI olmali - launcher'i SEN baslarsin (UAC sana ait).\n");
+    printf("enjeksiyon penceresi: modul >= 40 iken, d3d9 henuz YOKKEN.\n\n");
+
+    con_attr(FOREGROUND_GREEN | FOREGROUND_INTENSITY);
+    printf("[*]");
+    con_attr(g_defAttr);
+    printf(" Devam icin ENTER  (iptal: q): ");
+    if (!con_prompt()) {
+        printf("\n[*] iptal edildi\n");
+        return 0;
+    }
+    printf("\n");
+
+    int r = run_inject();
+
+    printf("\n");
+    if (r == 0) {
+        con_attr(FOREGROUND_GREEN | FOREGROUND_INTENSITY);
+        printf("==============================================\n");
+        printf("  BASARILI - menu oyunun icinde otomatik acildi\n");
+        printf("  INSERT menuyu kapatir/acar\n");
+        printf("==============================================\n");
+    } else {
+        con_attr(FOREGROUND_RED | FOREGROUND_INTENSITY);
+        printf("==============================================\n");
+        printf("  BASARISIZ (kod=%d) - detay yukarida\n", r);
+        printf("==============================================\n");
+    }
+    con_attr(g_defAttr);
+
+    printf("\nCikmak icin ENTER: ");
+    con_prompt();
+    printf("\n");
+    return r;
+}
+
 int main(int argc, char** argv)
 {
-    /* --auto: GIZLI izleyici. Konsol HIC gorunmez (pencere de kalmaz),
-       cikti C:\zula\inject.log'a yazilir. launcher'i KENDIN baslarsin;
-       burada sadece oyun beklenir + zamanli enjeksiyon yapilir. */
-    const bool autoMode = (argc > 1 && !_stricmp(argv[1], "--auto"));
-    if (autoMode) {
+    /* KULLANIM:
+         (yok)/--gui/--console -> KONSOL: dev arac penceresi (cift tikla)
+         --auto        -> GIZLI: hic pencere yok (inject.log)
+         --pid/--list/--mod/--unload -> test bayraklari */
+    bool conMode = false, autoMode = false, hideCon = false;
+    if (argc <= 1) conMode = true;
+    else if (!_stricmp(argv[1], "--gui") || !_stricmp(argv[1], "--console"))
+        conMode = true;
+    else if (!_stricmp(argv[1], "--auto")) { autoMode = hideCon = true; }
+
+    g_autoMode = autoMode || conMode;
+    g_conMode = conMode;
+
+    if (hideCon) {
         HWND con = GetConsoleWindow();
         if (con) {
             RemoveMenu(GetSystemMenu(con, FALSE), SC_CLOSE, MF_BYCOMMAND);
-            ShowWindow(con, SW_HIDE);          /* hic gorunmesin */
+            ShowWindow(con, SW_HIDE);         /* hic gorunmesin */
         }
         if (freopen("C:\\zula\\inject.log", "w", stdout)) {
             freopen("C:\\zula\\inject.log", "a", stderr);
@@ -312,14 +461,11 @@ int main(int argc, char** argv)
     }
 
     /* argv[1] = istege bagli kisayol/launcher yolu (varsayilan: masaustu .lnk).
-       NOT: dogrudan zula.exe verme - loginsiz acilir, acilmaz. */
-    const char* launchPath = NULL;
-    const char* dllPath = ZULA_DLL_PATH32;
-    DWORD forcePid = 0;
-
-    if (argc > 2 && !_stricmp(argv[1], "--pid")) forcePid = (DWORD)atoi(argv[2]);
-    else if (argc > 1 && !autoMode && _stricmp(argv[1], "--unload")) launchPath = argv[1];
-    if (argc > 2 && !forcePid && !autoMode) dllPath = argv[2];
+       NOT: dogrudan zula.exe verme - loginsiz acilir, acilmaz.
+       Degerler global: konsol modu da run_inject'i ayni thread'de cagirir. */
+    if (argc > 2 && !_stricmp(argv[1], "--pid")) g_forcePid = (DWORD)atoi(argv[2]);
+    else if (argc > 1 && !autoMode && !conMode && _stricmp(argv[1], "--unload")) g_launchPath = argv[1];
+    if (argc > 2 && !g_forcePid && !autoMode && !conMode) g_dllPath = argv[2];
 
     SetConsoleOutputCP(CP_UTF8);
 
@@ -371,28 +517,45 @@ int main(int argc, char** argv)
         return r ? 0 : 1;
     }
 
+    if (conMode) return start_console(); /* konsol arayuzu (cift tikla) */
+    return run_inject();                 /* gizli akis (--auto/--pid) */
+}
+
+/* ================= ENJEKSIYON BORU HATTI =================
+   main'den ayrildi: konsol modu da ayni boru hattini calistirir. */
+static int run_inject(void)
+{
     printf("==== WOW64 enjeksiyon kanit testi ====\n");
 
 retry_pid:
     /* --- 1) hedef surec: --pid verildiyse O kullanilir (erken enjeksiyon),
            yoksa varsa kullan, yoksa LAUNCHER uzerinden ac --- */
-    DWORD pid = forcePid;
+    DWORD pid = g_forcePid;
     if (!pid) pid = find_pid(ZULA_TARGET);
     if (!pid) {
-        if (autoMode) {
+        if (g_autoMode) {
             /* launcher'i SEN baslarsin (UAC onayi da sana ait): biz sadece
-               zula.exe'yi bekleriz (15 dk, iptal: END). */
-            printf("[*] oyun bekleniyor - launcher'i acabilirsin (iptal: END)\n");
-            for (int i = 0; i < 900 && !pid; i++) {
-                if (GetAsyncKeyState(VK_END) & 0x8000) { bad("END ile iptal"); return 2; }
-                Sleep(1000);
-                pid = find_pid(ZULA_TARGET);
+               zula.exe'yi bekleriz (15 dk; konsolda q, her modda END). */
+            printf("[*] oyun bekleniyor - launcher'i acabilirsin (iptal: %s)\n",
+                   g_conMode ? "q" : "END");
+            for (int i = 0; i < 9000 && !pid; i++) {   /* 100 ms tik = 15 dk */
+                if (con_q() || (GetAsyncKeyState(VK_END) & 0x8000)) {
+                    if (g_conMode) con_line_clear();
+                    bad("iptal");
+                    return 2;
+                }
+                if (i % 5 == 0) pid = find_pid(ZULA_TARGET);   /* 500 ms'de bir */
+                if (!pid) {
+                    if (g_conMode) con_spinner(i);
+                    Sleep(100);
+                }
             }
+            if (g_conMode) con_line_clear();
             if (!pid) { bad("zula.exe 15 dk icinde baslamadi"); return 2; }
         } else {
             WCHAR w[MAX_PATH] = L"";
-            if (launchPath) {
-                MultiByteToWideChar(CP_ACP, 0, launchPath, -1, w, MAX_PATH);
+            if (g_launchPath) {
+                MultiByteToWideChar(CP_ACP, 0, g_launchPath, -1, w, MAX_PATH);
             } else if (!find_zula_lnk(w, MAX_PATH)) {
                 printf("[*] masaustu/Baslangic Menusu Zula.lnk bulunamadi, kurulum kaydindan aranacak\n");
             }
@@ -428,7 +591,7 @@ retry_pid:
     }
 
     /* --- 2b) auto korumasi: tekrar enjeksiyon YOK, gec pencere = bekle --- */
-    if (autoMode) {
+    if (g_autoMode) {
         ZULA_GET_MODULE gd{};
         gd.Pid = pid;
         gd.Pad = 0xDEAD0000u;
@@ -448,7 +611,10 @@ retry_pid:
             printf("[*] pencere kacirildi (d3d9 var, enjeksiyon yok) - oyunun kapanmasi bekleniyor\n");
             CloseHandle(dev);
             while (find_pid(ZULA_TARGET) == pid) {
-                if (GetAsyncKeyState(VK_END) & 0x8000) { bad("END ile iptal"); return 2; }
+                if (con_q() || (GetAsyncKeyState(VK_END) & 0x8000)) {
+                    bad("iptal");
+                    return 2;
+                }
                 Sleep(1000);
             }
             goto retry_pid;
@@ -552,7 +718,7 @@ retry_pid:
     /* --- 5) manual map --- */
     std::vector<BYTE> dll;
     {
-        HANDLE f = CreateFileA(dllPath, GENERIC_READ, FILE_SHARE_READ, NULL,
+        HANDLE f = CreateFileA(g_dllPath, GENERIC_READ, FILE_SHARE_READ, NULL,
                                OPEN_EXISTING, 0, NULL);
         if (f == INVALID_HANDLE_VALUE) { bad("dll okunamadi"); return 1; }
         DWORD sz = GetFileSize(f, NULL);
@@ -560,7 +726,7 @@ retry_pid:
         DWORD rd = 0;
         ReadFile(f, dll.data(), sz, &rd, NULL);
         CloseHandle(f);
-        printf("[+] %s (%lu bayt)\n", dllPath, sz);
+        printf("[+] %s (%lu bayt)\n", g_dllPath, sz);
     }
 
     /* DLL verisi ONCE hedef process'e yazilir (loader ile ayni akis):
@@ -674,7 +840,7 @@ retry_pid:
     }
 
     /* --auto: MENU kaniti - render baslayip menu acildi mi? (30 sn) */
-    if (autoMode && !g_fail) {
+    if (g_autoMode && !g_fail) {
         bool menuOk = false;
         for (int i = 0; i < 60 && !menuOk; i++) {
             FILE* f = fopen("C:\\zula\\cheat.log", "rb");

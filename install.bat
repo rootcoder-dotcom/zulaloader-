@@ -7,4 +7,4 @@ copy /y build\zuladrv.sys    C:\zula\zuladrv.sys    >nul
 copy /y build\test_inject.exe C:\zula\test_inject.exe >nul
 copy /y build\cheat32.dll    C:\zula\cheat32.dll    >nul
 copy /y build\cheat64.dll    C:\zula\cheat64.dll    >nul
-echo [OK] kuruldu: C:\zula\test_inject.exe --auto
+echo [OK] kuruldu: C:\zula\test_inject.exe  (cift tikla = GUI / --auto = gizli)

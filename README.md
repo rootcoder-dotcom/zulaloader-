@@ -53,18 +53,22 @@ KURULUM
    NOT: Sürücü yüklendikten sonra reboot gerekli olabilir.
    Reboot yerine kdmapper kullanabilirsiniz.
 
-2. Kurulum + otomatik akis (loader/overlay KALDIRILDI - konsol HIC acilmaz):
+2. Kurulum + otomatik akis (loader/overlay KALDIRILDI):
    install.bat     -> C:\zula\test_inject.exe + cheat32/64.dll + surucu kopyasi
 
    Akis:
-   - C:\zula\test_inject.exe --auto   (cift tikla; pencere/konsol YOK,
+   - C:\zula\test_inject.exe   (cift tikla = KONSOL modu: dev arac penceresi,
+     banner + ENTER akisi, oyun beklemede donen spinner, iptal: q,
+     bitiste renkli ozet + ENTER ile cikis)
+   - C:\zula\test_inject.exe --auto   (GIZLI: pencere/konsol YOK,
      log: C:\zula\inject.log)
    - oyunu SEN baslatirsin (launcher'i kendin ac; UAC onayi da ona ait)
    - zula.exe hazir olur olmaz ZAMANLI PENCEDE enjekte eder
      (modul >= 40 && d3d9 henuz YOK) ve program KENDI KENDINE KAPANIR
+     (--auto) ya da ozeti gosterip ENTER ile kapanir (konsol)
    - MENU OYUNUN ICINDE otomatik acilir; INSERT kapatir/acar
    - izleyici acik kalirsa oyun kapanirsa yeni oyunu bekler
-     (yeniden baslamak gerekmez); iptal: END
+     (yeniden baslamak gerekmez); iptal: q (konsol) / END (--auto)
 
    NOT (UAC): zula_launcher.exe manifesti `requireAdministrator` - oyunu
    launcher ile acmak zaten bir UAC onayi ister; injector elevated degil
@@ -132,7 +136,8 @@ YOK (EXTERNAL tamamen kaldirildi).
 2. Kurulum:
    install.bat -> C:\zula\test_inject.exe + cheat32/64.dll + zuladrv.sys
 
-3. Enjeksiyon (GIZLI - konsol/pencere hic gorunmez):
+3. Enjeksiyon (cift tikla = KONSOL modu; --auto ile GIZLI - hic gorunmez):
+   C:\zula\test_inject.exe          konsol: banner + ENTER + spinner + ozet
    C:\zula\test_inject.exe --auto
       oyunu BEKLER (launcher'i sen acarsin), `modul >= 40 && d3d9 yok`
       penceresinde enjekte eder, C:\zula\inject.log yazar, basarili

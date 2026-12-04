@@ -8,7 +8,7 @@ if not exist %OUT% mkdir %OUT%
 
 rem surucu ayri akista: build_driver.bat -> sign.bat -> load_driver.bat
 rem EXTERNAL (overlay.exe) KALDIRILDI - tek giris: injector + internal zincir
-echo [1/3] inject x64 (bekle + zamanli enjeksiyon - konsol gizli)
+echo [1/3] inject x64 (bekle + zamanli enjeksiyon - konsol arayuz / --auto gizli)
 cl /nologo /std:c++17 /EHsc /O2 /MT /DNDEBUG /I src ^
  src\test_inject.cpp /Fo:%OUT%\ /Fe:%OUT%\test_inject.exe /link /SUBSYSTEM:CONSOLE advapi32.lib user32.lib || goto err
 

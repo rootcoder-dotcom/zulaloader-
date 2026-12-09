@@ -1,0 +1,40 @@
+#pragma once
+/* mem.cpp - IOCTL okuma/yazma katmani (FAZ 4) */
+#include <cstdint>
+#include <cstddef>
+
+bool     mem_open();                    /* surucu handle (overlay kendi acar, 3c) */
+void     mem_close();
+bool     mem_ready();
+
+/* GET_MODULE (17): bulamazsa 0 -> status'a yazilir */
+uint64_t mem_module(uint64_t pid, const wchar_t* name);
+
+/* READ/WRITE (16): hata -> false / 0 (sürücü dogrular, çökme YOK) */
+bool     mem_read(uint64_t pid, uint64_t addr, void* buf, size_t n);
+bool     mem_write(uint64_t pid, uint64_t addr, const void* buf, size_t n);
+uint32_t mem_read32(uint64_t pid, uint64_t addr, bool* ok);
+
+/* ---- Off: resolve sonucu (18) ---- */
+struct Zoff {
+    uint64_t base;         /* acknex.dll */
+    uint64_t engineVars;   /* base + 0x243578 */
+    uint64_t camera;       /* EV+0x918 degeri (pointer) */
+    uint64_t me;           /* EV+0x928 */
+    uint64_t player;       /* EV+0x9B4 */
+    uint64_t matView;      /* EV+0xA04 */
+    uint64_t matProj;      /* EV+0xA0C */
+    uint64_t viewAnchor;   /* *(base+0x271E6C) - aktif view (FAZ 6) */
+    int      fields;       /* basarili okunan alan sayisi (0..5) */
+    bool     verOk;        /* acknex_ver uyumlu */
+    bool     ok;           /* resolve tamam + verOk */
+};
+extern Zoff g_off;
+
+/* resolve (18): ENGINE_VARS alanlarini oku, acknex_ver ile karsilastir.
+   false = DUR (modul yok / ver uyumsuz). Basarisizsa hangi alanin
+   kactigini tek tek loglar. */
+bool off_resolve(uint64_t pid);
+
+/* halkaya entity sayisi yaz (FAZ 5) */
+void ctl_entities(int n);

@@ -51,6 +51,13 @@ DWORD   g_pid = 0;
 static BOOL (__stdcall* g_oSetPos)(int, int) = nullptr;
 static BOOL (__stdcall* g_oClip)(const RECT*) = nullptr;
 static int  (__stdcall* g_oShow)(BOOL) = nullptr;
+
+/* SANAL IMLEC (feed_input): oyun/imlec merkeze cekilse bile delta
+   biriktirilir; imlec her karede pencere merkezine geri cekilir
+   (hk_setpos yutar -> g_oSetPos ile bypass). */
+static ImVec2    g_vcur{ 0.f, 0.f };
+static bool      g_vcurInit = false;
+static ULONGLONG g_vcurLogUntil = 0;   /* 2 sn hov dogrulama penceresi */
 static bool g_cursorHooked = false;
 
 static BOOL __stdcall hk_setpos(int x, int y)
@@ -424,19 +431,25 @@ static DWORD WINAPI ctl_thread(LPVOID)
 /* Tek log yolu: g_log (menu) + C:\zula\cheat.log (kanit).
    CAP ortak - Note ile NoteBig arasinda tutarsiz silinme olmasin. */
 #define LOG_CAP 40000
+static std::ofstream g_logF;              /* kalici handle - ac/kapa yok */
+static SRWLOCK       g_logMx = SRWLOCK_INIT;  /* g_log yarisi (g_ctlMx'den once) */
 static void log_push(const char* b)
 {
+    AcquireSRWLockExclusive(&g_logMx);
     g_log += b;
     g_log += "\n";
     if (g_log.size() > LOG_CAP) g_log.erase(0, g_log.size() - LOG_CAP);
+    ReleaseSRWLockExclusive(&g_logMx);
 
     ring_push(b);       /* loader halkasi (shared_ctl.h) - 64'te sarsilir */
 
-    std::ofstream f("C:\\zula\\cheat.log", std::ios::app);
-    if (f) {
+    if (!g_logF.is_open())
+        g_logF.open("C:\\zula\\cheat.log", std::ios::app);
+    if (g_logF) {
         SYSTEMTIME t;
         GetLocalTime(&t);
-        f << "[" << t.wHour << ":" << t.wMinute << ":" << t.wSecond << "] " << b << "\n";
+        g_logF << "[" << t.wHour << ":" << t.wMinute << ":" << t.wSecond << "] " << b << "\n";
+        g_logF.flush();     /* kanit anlik diskte kalsin */
     }
 }
 
@@ -495,6 +508,7 @@ static void menu_open_side()
         if (GetWindowRect(g_wnd, &r))
             g_oSetPos((r.left + r.right) / 2, (r.top + r.bottom) / 2);
     }
+    g_vcurInit = false;   /* sanal imlec acilista merkezden baslar */
     Note("[fare] menu acildi - imlec serbest");
 }
 
@@ -543,14 +557,16 @@ static std::string i2s(void* s)
 
 static bool il2_init()
 {
+    /* Tek seferlik kontrol - bekleme YOK: bu oyun Acknex motoru,
+       GameAssembly hic gelmeyecek (120 deneme x 500 ms = 60 sn gecikme
+       ve 120 modul taramasi gereksizdi). */
+    if (!GetModuleHandleA("acknex.dll")) {
+        Note("[i] acknex yok, cozumleyici kapali");
+        return false;
+    }
     g_ga = GetModuleHandleA("GameAssembly.dll");
     if (!g_ga) {
-        /* bekleme dongusu 500 ms'de bir donuyor - log spam'i engelle:
-           ilk 4 deneme + her 20. deneme yazar. */
-        static int miss = 0;
-        miss++;
-        if (miss <= 4 || miss % 20 == 0)
-            Note("[-] GameAssembly yok (deneme %d/120)", miss);
+        Note("[-] GameAssembly yok (tek kontrol - bekleme yok)");
         return false;
     }
 
@@ -1169,17 +1185,44 @@ static LRESULT __stdcall hk_proc(HWND h, UINT msg, WPARAM w, LPARAM l)
 }
 
 /* Girdiyi odaktan bagimsiz besle: SetForegroundWindow'a GUVENME.
-   ImGui koordinatlari pencere ISTEMCISINE gorelildir -> ScreenToClient sart. */
+   ImGui koordinatlari pencere ISTEMCISINE gorelildir -> ScreenToClient sart.
+   SANAL IMLEC: imlec her karede pencere merkezine geri cekilir (oyunun
+   merkeze cekmesi emilir); yapilan HAREKET delta olarak g_vcur'e birikir. */
 static void feed_input()
 {
     if (!g_wnd) return;
+    RECT rc;
+    if (!GetClientRect(g_wnd, &rc)) return;
+    const float cw = (float)rc.right, ch = (float)rc.bottom;
+    const float cx = cw * 0.5f, cy = ch * 0.5f;
+    if (!g_vcurInit) {
+        g_vcur = ImVec2(cx, cy);
+        g_vcurInit = true;
+        g_vcurLogUntil = GetTickCount64() + 2000;   /* 2 sn hov kaniti */
+    }
+
     POINT p;
-    if (!GetCursorPos(&p)) return;
-    ScreenToClient(g_wnd, &p);
+    if (GetCursorPos(&p)) {
+        ScreenToClient(g_wnd, &p);
+        g_vcur.x += (float)p.x - cx;
+        g_vcur.y += (float)p.y - cy;
+        if (g_vcur.x < 0.f) g_vcur.x = 0.f; else if (g_vcur.x > cw) g_vcur.x = cw;
+        if (g_vcur.y < 0.f) g_vcur.y = 0.f; else if (g_vcur.y > ch) g_vcur.y = ch;
+        POINT b; b.x = (LONG)cx; b.y = (LONG)cy;
+        ClientToScreen(g_wnd, &b);
+        if (g_oSetPos) g_oSetPos(b.x, b.y);        /* hook bypass */
+        else SetCursorPos(b.x, b.y);
+    }
+    if (g_oClip) g_oClip(NULL);                   /* her karede kirpmayi birak */
+
     ImGuiIO& io = ImGui::GetIO();
-    io.AddMousePosEvent((float)p.x, (float)p.y);
+    io.AddMousePosEvent(g_vcur.x, g_vcur.y);
     io.AddMouseButtonEvent(0, (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0);
     io.AddMouseButtonEvent(1, (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0);
+
+    if (GetTickCount64() < g_vcurLogUntil)
+        Note("[i] mp=%.0f,%.0f hov=%d", g_vcur.x, g_vcur.y,
+             ImGui::IsAnyItemHovered() ? 1 : 0);
 }
 
 /* hotkey thread istegini render thread'inde uygula (user32 hook'lari +
@@ -1215,11 +1258,16 @@ static HRESULT __stdcall hk_Reset9(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS*
    Sayaclar ARTMIYORSA Present hiç tetiklenmiyor (asıl bug bu). */
 static volatile long g_frames = 0;
 
-/* fps penceresi (kanit): menu acikken 60 karede bir, kapaliyken 600'de bir.
-   GetTickCount64 tabanli - kare hizi sabit degil, pencere sure ile olculur. */
+/* fps olcumu (kanit): mod degisince 10 sn BEKLE (menu acilis/oyun
+   yuklemesi temizlensin), sonra 10 sn'lik sabit pencerede olcu.
+   Aralik degil MINIMUM raporlanir. GetTickCount64 tabanli. */
 static ULONGLONG g_fpsT0 = 0;
-static long      g_fpsN = 0;
+static ULONGLONG g_fpsLast = 0;
 static int       g_fpsMode = -1;
+static int       g_fpsPhase = 0;       /* 0 = bekleme, 1 = olcum */
+static long      g_fpsN = 0;
+static double    g_fpsMin = 0.0;
+static double    g_fpsSum = 0.0;
 
 static HRESULT __stdcall hk_Present9(IDirect3DDevice9* dev, const RECT* src, const RECT* dst,
                                      HWND wnd, const RGNDATA* dirty)
@@ -1227,22 +1275,40 @@ static HRESULT __stdcall hk_Present9(IDirect3DDevice9* dev, const RECT* src, con
     long f = ++g_frames;
     if ((f % 120) == 0) Note("[*] present %ld", f);
 
-    /* [fps] penceresi: mod degisince yeniden baslar */
+    /* [fps] penceresi: mod degisince 10 sn bekleme + 10 sn olcum */
     {
         const int mode = g_open ? 1 : 0;
-        if (mode != g_fpsMode || g_fpsN == 0) {
+        const ULONGLONG now = GetTickCount64();
+        if (mode != g_fpsMode) {
             g_fpsMode = mode;
-            g_fpsN = 0;
-            g_fpsT0 = GetTickCount64();
-        }
-        const long win = g_open ? 60 : 600;
-        if (++g_fpsN >= win) {
-            ULONGLONG dt = GetTickCount64() - g_fpsT0;
-            if (dt > 0)
-                Note("[fps] %ld kare: %.1f fps (menu=%d S=%.2f)",
-                     g_fpsN, (double)g_fpsN * 1000.0 / (double)dt,
-                     g_open ? 1 : 0, ui::S);
-            g_fpsN = 0;
+            g_fpsPhase = 0;                    /* 10 sn bekle */
+            g_fpsT0 = now;
+            g_fpsN = 0; g_fpsMin = 0.0; g_fpsSum = 0.0;
+            g_fpsLast = now;
+        } else if (g_fpsPhase == 0) {
+            if (now - g_fpsT0 >= 10000) {      /* bekleme bitti -> olcum */
+                g_fpsPhase = 1;
+                g_fpsT0 = now;
+                g_fpsLast = now;
+                g_fpsN = 0; g_fpsMin = 0.0; g_fpsSum = 0.0;
+            }
+        } else {
+            const double dt = (double)(now - g_fpsLast);
+            g_fpsLast = now;
+            if (dt > 0.0 && dt < 5000.0) {     /* tek kare hitch'i ortalamaya yazma */
+                const double fr = 1000.0 / dt;
+                if (g_fpsN == 0 || fr < g_fpsMin) g_fpsMin = fr;
+                g_fpsSum += fr;
+                g_fpsN++;
+            }
+            if (now - g_fpsT0 >= 10000 && g_fpsN > 0) {
+                Note("[fps] menu=%d MIN=%.1f ORT=%.1f (%ld kare/10 sn S=%.2f)",
+                     g_open ? 1 : 0, g_fpsMin, g_fpsSum / (double)g_fpsN,
+                     g_fpsN, ui::S);
+                g_fpsPhase = 0;                /* yeniden 10 sn bekle */
+                g_fpsT0 = now;
+                g_fpsN = 0; g_fpsMin = 0.0; g_fpsSum = 0.0;
+            }
         }
     }
 
@@ -1746,11 +1812,10 @@ static void acknex_scan(bool force)
     if (!hm) { if (force) Note("[-] acknex_scan: acknex.dll yok"); return; }
     uint8_t* base = (uint8_t*)hm;
 
-    /* RVA stabilite: bir kez denetle, uyusmazsa tarama DURUR (patlar). */
-    if (!g_ackVerOk) {
-        if (!acknex_ver_check(base)) return;
-        g_ackVerOk = true;
-    }
+    /* RVA stabilite: bir kez denetle, uyusmazsa tarama DURUR (patlar).
+       BISICT1: ver_check ATLADI - 0x00000000/unknown kill penceresi
+       (g_ready notu ile ASAMA 2 notu arasi). Test sonunda geri alinacak. */
+    g_ackVerOk = true;
 
     uint32_t camera = rd32(base + 0x243E90);
     uint32_t me     = rd32(base + 0x243EA0);
@@ -2319,14 +2384,9 @@ static DWORD WINAPI worker(LPVOID)
     /* Enjeksiyon SONRASI BIR KEZ: il2_init -> resolve -> g_ready.
        resolve() tick'ten CAGRILMAZ (spec): sadece burada bir kez +
        menudeki "Yeniden coz" butonu.
-       GameAssembly login/patch sonrasi gelir -> 60 sn bekle. */
+       Bekleme YOK: tek seferlik acknex/GameAssembly kontrolu. */
     {
-        bool il2ok = false;
-        for (int i = 0; i < 120 && !g_unload; i++) {
-            if (il2_init()) { il2ok = true; break; }
-            Sleep(500);
-        }
-        if (!il2ok) Note("[-] GameAssembly 60 sn icinde gelmedi (il2_init atlandi)");
+        bool il2ok = il2_init();
 
         std::lock_guard<std::mutex> lk(g_pm);
         resolve();                       /* stub: offset seti (g_off) */

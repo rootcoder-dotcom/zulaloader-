@@ -29,9 +29,11 @@
 #include <cstring>
 #include <cmath>
 #include <conio.h>
+#include <cstdint>
 #include <string>
 #include <vector>
 #include "shared.h"
+#include "shared_ctl.h"    /* loader<->menu: Local\zula_ctl (PROMPT 1) */
 
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "ole32.lib")
@@ -286,6 +288,192 @@ static bool io(HANDLE dev, DWORD code, void* in, DWORD inLen, void* out, DWORD o
     return r != FALSE;
 }
 
+/* ================= LOADER HALKASI (shared_ctl.h - PROMPT 1) =================
+   CreateFileMappingW loader'da OLUSTURULUR (main, her modda); DLL
+   OpenFileMappingW ile acar. Alan sahipligi:
+     LOADER  : magic/ver/flags(alt bitler)/pid/acknexBase/viewAnchor/status
+     DLL     : log/logHead/entityCount/resolvedFields
+     ZF_REQ_*: DLL set eder, loader isleyip temizler.
+   flags'i iki taraf yazdigi icin Interlocked kullanilir (kayip bit yok).
+   SRWLOCK yalnizca AYNI process ici yarisimi onler (monitor vs main). */
+static HANDLE    g_mapH = NULL;
+static Zctl*     g_map  = NULL;
+static SRWLOCK   g_mapMx = SRWLOCK_INIT;
+static volatile DWORD  g_gamePid = 0;
+static volatile bool   g_injected = false;
+static HANDLE    g_dev = INVALID_HANDLE_VALUE;
+static char      g_holdMsg[128] = "";
+static ULONGLONG g_holdUntil = 0;
+
+#define ZF_LOADER_MASK (ZF_DRV_LOADED | ZF_PID_VALID | ZF_INJECTED | ZF_OFFSETS_OK)
+
+static void ctl_hold(const char* s)      /* status: 2 sn tut, sonra steady */
+{
+    snprintf(g_holdMsg, sizeof(g_holdMsg), "%s", s);
+    g_holdUntil = GetTickCount64() + 2000;
+}
+
+/* mapping olustur (main, her modda) */
+static bool ctl_create(void)
+{
+    g_mapH = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE,
+                                0, (DWORD)sizeof(Zctl), ZCTL_NAME);
+    if (!g_mapH) {
+        printf("[-] mapping olusturulamadi: %lu\n", GetLastError());
+        return false;
+    }
+    bool existed = (GetLastError() == ERROR_ALREADY_EXISTS);
+    g_map = (Zctl*)MapViewOfFile(g_mapH, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(Zctl));
+    if (!g_map) {
+        printf("[-] mapping goruntulenemedi: %lu\n", GetLastError());
+        CloseHandle(g_mapH);
+        g_mapH = NULL;
+        return false;
+    }
+    AcquireSRWLockExclusive(&g_mapMx);
+    g_map->magic = ZCTL_MAGIC;
+    g_map->ver   = ZCTL_VER;
+    if (!existed) {                     /* yeni nesne: sistem sifirlar */
+        memset(g_map->status, 0, sizeof(g_map->status));
+        memset(g_map->log, 0, sizeof(g_map->log));
+        g_map->pid = 0; g_map->acknexBase = 0; g_map->viewAnchor = 0;
+        g_map->entityCount = 0; g_map->resolvedFields = 0;
+        g_map->logHead = 0; g_map->flags = 0;
+    }
+    ReleaseSRWLockExclusive(&g_mapMx);
+    printf("[+] mapping: Local\\zula_ctl (%s, %u bayt)\n",
+           existed ? "mevcut" : "yeni", (unsigned)sizeof(Zctl));
+    return true;
+}
+
+/* menu komutu: halkadaki log'u ekrana bas */
+static void ctl_print_ring(void)
+{
+    AcquireSRWLockShared(&g_mapMx);
+    if (!g_map) {
+        ReleaseSRWLockShared(&g_mapMx);
+        printf("[!] mapping yok\n");
+        return;
+    }
+    unsigned head = g_map->logHead;
+    unsigned n = (head < 64) ? head : 64;
+    printf("---- halka log (son %u, head=%u) ----\n", n, head);
+    for (unsigned i = 0; i < n; i++) {
+        unsigned slot = (head - n + i) % 64;
+        printf("  %s\n", g_map->log[slot]);
+    }
+    printf("---- flags=0x%08X pid=%u alan=%u entity=%u ----\n",
+           g_map->flags, g_map->pid, g_map->resolvedFields, g_map->entityCount);
+    printf("---- acknex_base=0x%llX viewAnchor=0x%llX ----\n",
+           (unsigned long long)g_map->acknexBase,
+           (unsigned long long)g_map->viewAnchor);
+    ReleaseSRWLockShared(&g_mapMx);
+}
+
+/* monitor thread: loader alanlarinin TEK yazari (100 ms).
+   REQ isleyici: calis -> 600 ms biti tut -> temizle (DLL faz 2 gozlemi). */
+static DWORD WINAPI ctl_monitor(LPVOID)
+{
+    ULONGLONG lastAck = 0;
+    printf("[ctl] monitor basladi (100 ms)\n");
+
+    for (;;) {
+        bool needAck = false, doRescan = false, doEject = false;
+        ULONGLONG now = GetTickCount64();
+
+        /* --- loader alanlari: bayrak + pid + status --- */
+        AcquireSRWLockExclusive(&g_mapMx);
+        if (g_map) {
+            uint32_t mine = ZF_DRV_LOADED;
+            if (g_gamePid)  mine |= ZF_PID_VALID;
+            if (g_injected) mine |= ZF_INJECTED;
+            if (g_map->resolvedFields == 6) mine |= ZF_OFFSETS_OK;
+            /* REQ bitlerine dokunma: atomic clear/set -> kayip bit yok */
+            InterlockedAnd((volatile LONG*)&g_map->flags, ~(LONG)ZF_LOADER_MASK);
+            InterlockedOr ((volatile LONG*)&g_map->flags, (LONG)mine);
+            if (g_gamePid) g_map->pid = g_gamePid;
+
+            uint32_t fl = g_map->flags;            /* hizali 32-bit okuma */
+            if (fl & ZF_REQ_RESCAN) doRescan = true;
+            if (fl & ZF_REQ_EJECT)  doEject  = true;
+
+            if (g_holdMsg[0] && now >= g_holdUntil) g_holdMsg[0] = 0;
+            snprintf(g_map->status, sizeof(g_map->status), "%s",
+                     g_holdMsg[0] ? g_holdMsg
+                                  : (g_injected ? "enjekte" : "bekliyor"));
+
+            if (now - lastAck >= 1000) { lastAck = now; needAck = true; }
+        }
+        ReleaseSRWLockExclusive(&g_mapMx);
+
+        /* --- acknex tabani: 1 sn'de bir GET_MODULE (kilitsiz IOCTL) --- */
+        if (needAck && g_dev != INVALID_HANDLE_VALUE && g_gamePid) {
+            ZULA_GET_MODULE g{};
+            g.Pid = g_gamePid;
+            g.Pad = 0xDEAD0000u;
+            wcsncpy(g.ModuleName, L"acknex.dll", 63);
+            DWORD br = 0;
+            ULONGLONG base = 0;
+            if (DeviceIoControl(g_dev, IOCTL_ZULA_GET_MODULE,
+                                &g, sizeof(g), &g, sizeof(g), &br, NULL))
+                base = g.Base;
+            AcquireSRWLockExclusive(&g_mapMx);
+            if (g_map) {
+                g_map->acknexBase = base;
+                g_map->viewAnchor = base ? base + 0x243E90 : 0;
+            }
+            ReleaseSRWLockExclusive(&g_mapMx);
+        }
+
+        /* --- RESCAN: acknex tabanini tazele + log, 600 ms tut, temizle --- */
+        if (doRescan) {
+            ULONGLONG base = 0;
+            if (g_dev != INVALID_HANDLE_VALUE && g_gamePid) {
+                ZULA_GET_MODULE g{};
+                g.Pid = g_gamePid;
+                g.Pad = 0xDEAD0000u;
+                wcsncpy(g.ModuleName, L"acknex.dll", 63);
+                DWORD br = 0;
+                if (DeviceIoControl(g_dev, IOCTL_ZULA_GET_MODULE,
+                                    &g, sizeof(g), &g, sizeof(g), &br, NULL))
+                    base = g.Base;
+            }
+            AcquireSRWLockExclusive(&g_mapMx);
+            if (g_map) {
+                g_map->acknexBase = base;
+                g_map->viewAnchor = base ? base + 0x243E90 : 0;
+            }
+            ReleaseSRWLockExclusive(&g_mapMx);
+            printf("[ctl] RESCAN: acknex_base=%llX viewAnchor=%llX\n",
+                   (unsigned long long)base,
+                   (unsigned long long)(base ? base + 0x243E90 : 0));
+            Sleep(600);                     /* DLL faz 2 biti gozlemler */
+            AcquireSRWLockExclusive(&g_mapMx);
+            if (g_map)
+                InterlockedAnd((volatile LONG*)&g_map->flags, ~(LONG)ZF_REQ_RESCAN);
+            ReleaseSRWLockExclusive(&g_mapMx);
+            ctl_hold("offset yeniden cozuldu");
+            printf("[ctl] RESCAN bitti - bit temizlendi\n");
+        }
+
+        /* --- EJECT: DLL bosalt (oyun kapatilmaz), 600 ms, temizle --- */
+        if (doEject) {
+            printf("[ctl] EJECT: DLL bosaltiliyor (oyun kapatilmaz)\n");
+            Sleep(600);
+            AcquireSRWLockExclusive(&g_mapMx);
+            if (g_map)
+                InterlockedAnd((volatile LONG*)&g_map->flags, ~(LONG)ZF_REQ_EJECT);
+            ReleaseSRWLockExclusive(&g_mapMx);
+            ctl_hold("DLL bosaltildi");
+            DWORD alive = find_pid(ZULA_TARGET);
+            printf("[ctl] EJECT: oyun %s\n", alive ? "AYAKTA" : "KAPANDI");
+        }
+
+        Sleep(100);
+    }
+    return 0;
+}
+
 /* --auto: bu oyun OTURUMUNDA enjeksiyon yapildi mi?
    cheat.log bu surecin baslangicindan YENI olmali + "ImGui hazir"
    icermeli (eski oturumun kaydi yeni oyunu gecersiz saymasin). */
@@ -425,9 +613,25 @@ static int start_console(void)
     }
     con_attr(g_defAttr);
 
-    printf("\nCikmak icin ENTER: ");
-    con_prompt();
+    /* --- halka komut dongusu (PROMPT 1): menu = halkadaki log, q = cikis ---
+       Loader ayakta kaldigi surece menu LOADER YOK gormez (mapping bizde). */
     printf("\n");
+    con_attr(FOREGROUND_GREEN | FOREGROUND_INTENSITY);
+    printf("[*]");
+    con_attr(g_defAttr);
+    printf(" komut: menu = halka log, q = cikis\n");
+    for (;;) {
+        printf("zulaloader> ");
+        fflush(stdout);
+        char line[64];
+        if (!fgets(line, sizeof(line), stdin)) break;
+        size_t n = strlen(line);
+        while (n && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = '\0';
+        if (!strcmp(line, "menu")) ctl_print_ring();
+        else if (!strcmp(line, "q") || !strcmp(line, "Q")) break;
+        else if (n) printf("[?] bilinmeyen komut: %s (menu / q)\n", line);
+    }
+    printf("\n[*] loader kapatildi (menu LOADER YOK gecisini gosterir)\n");
     return r;
 }
 
@@ -497,7 +701,7 @@ int main(int argc, char** argv)
         bool ok = io(d, IOCTL_ZULA_GET_MODULE, &g, sizeof(g), &g, sizeof(g), &br);
         CloseHandle(d);
         if (!ok) { bad("GET_MODULE IO"); return 1; }
-        if (g.Base) printf("[+] %-24s base=%llX size=%lX\n", name, g.Base, g.Size);
+        if (g.Base) printf("[+] %-24s base=%llX size=%llX\n", name, g.Base, g.Size);
         else       printf("[-] %-24s YOK (why=0x%08lX, %lu modul gezildi)\n",
                            name, g.Pad, g.Pad >> 16);
         return g.Base ? 0 : 1;
@@ -515,6 +719,16 @@ int main(int argc, char** argv)
         if (r) printf("[*] UNLOAD OK (symlink + cihaz birakildi)\n");
         else   printf("[*] UNLOAD BASARISIZ: IoDeleteSymbolicLink Win32 hata=%lu\n", e);
         return r ? 0 : 1;
+    }
+
+    /* --- LOADER HALKASI (PROMPT 1): main'de, her modda ---
+       Mapping loader'da olusur; DLL OpenFileMappingW ile acar.
+       Monitor thread loader alanlarinin TEK yazari (100 ms). */
+    ctl_create();
+    {
+        HANDLE hm = CreateThread(NULL, 0, ctl_monitor, NULL, 0, NULL);
+        if (hm)  { printf("[+] ctl monitor aktif (100 ms)\n"); CloseHandle(hm); }
+        else     printf("[-] ctl monitor olusturulamadi: %lu\n", GetLastError());
     }
 
     if (conMode) return start_console(); /* konsol arayuzu (cift tikla) */
@@ -567,6 +781,7 @@ retry_pid:
     }
     printf("[+] %s pid=%lu\n", ZULA_TARGET, pid);
     if (!pid) { bad("pid yok"); return 1; }
+    g_gamePid = pid;                       /* ctl monitor: ZF_PID_VALID */
 
     /* hedef WOW64 mu? */
     {
@@ -579,6 +794,7 @@ retry_pid:
     /* --- 2) cihaz + surum --- */
     HANDLE dev = open_dev();
     if (dev == INVALID_HANDLE_VALUE) { bad("cihaz yok (driver haritali mi?)"); return 1; }
+    g_dev = dev;                            /* ctl monitor: GET_MODULE (acknex) */
 
     ZULA_VERIFY v{};
     DWORD br = 0;
@@ -601,6 +817,7 @@ retry_pid:
         if (d3d9x) {
             if (already_injected(pid)) {
                 printf("[+] zaten enjekte (bu oturum) - yeni enjeksiyon yok\n");
+                g_injected = true;      /* DLL ayakta -> monitor "enjekte" yazar */
                 printf("==== BASARILI (zaten) ====\n");
                 CloseHandle(dev);
                 return 0;
@@ -814,6 +1031,7 @@ retry_pid:
             { bad("CREATE_THREAD"); return 1; }
     }
     ok("thread olusturuldu (RtlCreateUserThread)");
+    g_injected = true;                      /* ctl monitor: ZF_INJECTED */
 
     /* --- 7) cheat.log --- */
     printf("[*] cheat.log bekleniyor (20 sn)...\n");

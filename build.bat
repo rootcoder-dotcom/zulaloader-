@@ -15,7 +15,8 @@ cl /nologo /std:c++17 /EHsc /O2 /MT /DNDEBUG /I src ^
 echo [2/3] dll x64 (yedek hedef)
 cl /nologo /std:c++17 /EHsc /O2 /MT /LD /DNDEBUG ^
  /I deps\imgui /I deps\imgui\backends /I deps\minhook\include /I src ^
- src\cheat.cpp deps\imgui\imgui.cpp deps\imgui\imgui_draw.cpp deps\imgui\imgui_tables.cpp ^
+ src\cheat.cpp src\ui_theme.cpp src\ui_widgets.cpp src\ui_pages.cpp src\ui_icons.cpp ^
+ deps\imgui\imgui.cpp deps\imgui\imgui_draw.cpp deps\imgui\imgui_tables.cpp ^
  deps\imgui\imgui_widgets.cpp deps\imgui\backends\imgui_impl_win32.cpp ^
  deps\imgui\backends\imgui_impl_dx9.cpp deps\minhook\src\hook.c deps\minhook\src\trampoline.c ^
  deps\minhook\src\buffer.c deps\minhook\src\hde\hde64.c ^
@@ -32,7 +33,8 @@ set INCLUDE=
 call "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars32.bat" -vcvars_ver=14.44 >nul || goto err
 cl /nologo /std:c++17 /EHsc /O2 /MT /LD /DNDEBUG ^
  /I deps\imgui /I deps\imgui\backends /I deps\minhook\include /I src ^
- src\cheat.cpp deps\imgui\imgui.cpp deps\imgui\imgui_draw.cpp deps\imgui\imgui_tables.cpp ^
+ src\cheat.cpp src\ui_theme.cpp src\ui_widgets.cpp src\ui_pages.cpp src\ui_icons.cpp ^
+ deps\imgui\imgui.cpp deps\imgui\imgui_draw.cpp deps\imgui\imgui_tables.cpp ^
  deps\imgui\imgui_widgets.cpp deps\imgui\backends\imgui_impl_win32.cpp ^
  deps\imgui\backends\imgui_impl_dx9.cpp deps\minhook\src\hook.c deps\minhook\src\trampoline.c ^
  deps\minhook\src\buffer.c deps\minhook\src\hde\hde32.c ^

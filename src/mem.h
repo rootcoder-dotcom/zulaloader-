@@ -45,3 +45,8 @@ void off_refresh(uint64_t pid);
 
 /* halkaya entity sayisi yaz (FAZ 5) */
 void ctl_entities(int n);
+
+/* menu istegi: ZF_REQ_MENU bitini okuyup temizler (tek seferlik).
+   INSERT oyun odaliyken enjekte girdi BE tarafindan yutulabilir -
+   halka bu durumda alternatif kanal. */
+bool ctl_take_menu(void);

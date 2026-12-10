@@ -28,9 +28,9 @@ cl /nologo /std:c++17 /EHsc /O2 /MT /DNDEBUG ^
  /I deps\imgui /I deps\imgui\backends /I src ^
  src\overlay.cpp src\mem.cpp src\esp.cpp ^
  deps\imgui\imgui.cpp deps\imgui\imgui_draw.cpp deps\imgui\imgui_tables.cpp ^
- deps\imgui\imgui_widgets.cpp deps\imgui\backends\imgui_impl_dx9.cpp ^
+ deps\imgui\imgui_widgets.cpp deps\imgui\backends\imgui_impl_dx11.cpp ^
  /Fo:%OUT%\ /Fe:%OUT%\overlay.exe ^
- /link /SUBSYSTEM:WINDOWS user32.lib gdi32.lib dwmapi.lib advapi32.lib d3d9.lib version.lib || goto err
+ /link /SUBSYSTEM:WINDOWS user32.lib gdi32.lib dwmapi.lib advapi32.lib d3d11.lib dxgi.lib dcomp.lib d3dcompiler.lib version.lib || goto err
 copy /y %OUT%\overlay.exe %OUT%\ZulaHelper.exe >nul
 echo      + ZulaHelper.exe (1f surec adi)
 :ov_done

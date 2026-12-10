@@ -10,6 +10,7 @@ enum : uint32_t {
     ZF_INJECTED   = 1u << 3,
     ZF_REQ_RESCAN = 1u << 8,
     ZF_REQ_EJECT  = 1u << 9,
+    ZF_REQ_MENU   = 1u << 10,   /* menu ac/kapa istegi (halka uzerinden) */
 };
 
 struct Zctl {

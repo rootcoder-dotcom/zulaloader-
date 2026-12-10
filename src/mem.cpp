@@ -92,6 +92,14 @@ void ctl_entities(int n)     /* FAZ 5: entity sayisi (loader status) */
     if (g_ctl) g_ctl->entityCount = (uint32_t)(n < 0 ? 0 : n);
 }
 
+bool ctl_take_menu(void)     /* ZF_REQ_MENU: bir kez yanitla ve temizle */
+{
+    if (!g_ctl) return false;
+    if (!(g_ctl->flags & ZF_REQ_MENU)) return false;
+    g_ctl->flags &= ~ZF_REQ_MENU;
+    return true;
+}
+
 /* ================= sessiz tazeleme (me/player/anchor sonradan dolar) ==== */
 void off_refresh(uint64_t pid)
 {

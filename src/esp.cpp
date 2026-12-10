@@ -67,15 +67,28 @@ static int g_nE = 0;
 /* ---- log durumlari ---- */
 static bool     g_logRef2 = false;    /* scan=2 bir kez loglanir */
 static bool     g_logCls = false;
-static ULONGLONG g_fpsT0 = 0, g_dumpT0 = 0;
+static ULONGLONG g_dumpT0 = 0;
+static double   g_fpsT0 = 0;         /* QPC ms: 10sn penceresi (tick degil) */
 static int      g_fpsN = 0;
 static float    g_fpsMaxMs = 0.f;
-static ULONGLONG g_fpsLast = 0;       /* son kare zamani (delta) */
+static double   g_fpsLast = 0;       /* son kare zamani (QPC ms) */
 static ULONGLONG g_scanT0 = 0;        /* tarama baslangici (ms) */
 static double   g_scanSum = 0;        /* tarama suresi toplami */
 static int      g_scanN = 0;          /* tarama sayisi */
 static int      g_clsSame = 0;        /* sinif eslesen node (son kare) */
 static int      g_clsFar = 0;         /* sinif + mesafe gecen (son kare) */
+
+/* QPC ms - GetTickCount64 ~15.6ms cozunurlukte, hizli karelerde
+   (5.6ms) "ms>0" kosulu kareleri eleyip fps sayacini 64/s'ye
+   sabitliyordu. QPC ile gercek kare sayisi olculur. */
+static double qpc_ms(void)
+{
+    static LARGE_INTEGER f = { 0 };
+    LARGE_INTEGER c;
+    if (!f.QuadPart) QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&c);
+    return (double)c.QuadPart * 1000.0 / (double)f.QuadPart;
+}
 
 /* pencere gizlendiginde: fps penceresini sifirla (gizliyken sure akmaya
    devam ederse olcum penceresi 54 sn'ye uzar -> fpsOrt sahte dusuk cikar) */
@@ -200,18 +213,20 @@ void esp_frame(uint64_t pid, bool menuOpen)
 {
     ini_load();
 
-    /* ---- fps: 10 sn penceresi ---- */
+    /* ---- fps: 10 sn penceresi (QPC) ---- */
     ULONGLONG now = GetTickCount64();
-    if (!g_fpsT0) g_fpsT0 = now;
+    double nowq = qpc_ms();
+    if (!g_fpsT0) g_fpsT0 = nowq;
     float ms = 0.f;
-    if (g_fpsLast) ms = (float)(now - g_fpsLast);
-    g_fpsLast = now;
-    if (ms > 0.f && ms < 5000.f) {
+    if (g_fpsLast > 0.0) ms = (float)(nowq - g_fpsLast);
+    g_fpsLast = nowq;
+    if (ms >= 0.f && ms < 5000.f) {
         g_fpsN++;
         if (ms > g_fpsMaxMs) g_fpsMaxMs = ms;
     }
-    if (now - g_fpsT0 >= 10000) {
-        float el = (float)(now - g_fpsT0);
+    if (nowq - g_fpsT0 >= 10000.0) {
+        double elq = nowq - g_fpsT0;
+        float el = (float)elq;
         g_esp.fpsAvg = g_fpsN > 0 ? (g_fpsN * 1000.f / el) : 0.f;
         g_esp.fpsMin = g_fpsMaxMs > 0.f ? (1000.f / g_fpsMaxMs) : 0.f;
         g_esp.menuOpen = menuOpen ? 1 : 0;
@@ -238,7 +253,7 @@ void esp_frame(uint64_t pid, bool menuOpen)
              g_nE, g_esp.nodes, g_esp.status,
              (k1 && k2) ? pv / 1024.f : 0.f, (k1 && k2) ? tv / 1024.f : 0.f,
              pvs, tvs, g_cls, g_clsSame, g_clsFar, (int)io, scanMs);
-        g_fpsT0 = now;
+        g_fpsT0 = nowq;
         g_fpsN = 0;
         g_fpsMaxMs = 0.f;
         g_scanSum = 0;

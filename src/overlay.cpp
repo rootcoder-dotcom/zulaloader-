@@ -6,10 +6,11 @@
    FAZ 1 (gorunmezlik):
    1a WinMain + SUBSYSTEM:WINDOWS (konsol YOK)
    1b gizli sahip penceresi: 0x0, WS_POPUP, SW_HIDE, hwndParent
-   1c WS_EX_TOOLWINDOW|NOACTIVATE|LAYERED|TOPMOST (+TRANSPARENT).
+   1c WS_EX_TOOLWINDOW|NOACTIVATE|NOREDIRECTIONBITMAP|TOPMOST
+       (+TRANSPARENT). WS_EX_LAYERED YOK (DCOM).
       WS_EX_APPWINDOW ASLA. Tepsi ikonu YOK.
    1d tam istemci alani: GetClientRect+ClientToScreen+MoveWindow,
-      kenarlik 0, CS_DROPSHADOW kapali. LWA_COLORKEY = saf siyah.
+      kenarlik 0, CS_DROPSHADOW kapali. LWA_COLORKEY YOK - zemin DCOM ile saydam
    1e IsIconic veya foreground != oyun -> SW_HIDE / SW_SHOWNOACTIVATE
    1f sinif "ZulaHelper"; surec adi ZulaHelper.exe (build kopyalar)
    6  --pid N; surucu \\.\zuladrv2 -> GLOBALROOT fallback
@@ -23,11 +24,13 @@
       AddMouseButtonEvent L/R = GetAsyncKeyState.
   10  menu acikken WS_EX_TRANSPARENT kaldirilir, kapaliyken eklenir.
   11  g_vcur menü kapaninca sifirlanir.
-  RENDER: ImGui (DX9 offscreen) -> GetRenderTargetData -> DIB ->
-      WM_PAINT BitBlt. Present YOK (layered pencereye DWM dokunmaz).
+  RENDER (DCOM): ImGui (DX11) -> premultiplied swapchain ->
+      DirectComposition visual -> compositor. Readback YOK.
    ============================================================ */
 #include <Windows.h>
-#include <d3d9.h>
+#include <d3d11.h>
+#include <dxgi1_2.h>
+#include <dcomp.h>
 #include <dwmapi.h>
 #include <tlhelp32.h>
 #include <cstdio>
@@ -35,7 +38,7 @@
 
 #include "imgui.h"
 #include "imgui_internal.h"   /* ImClamp */
-#include "imgui_impl_dx9.h"
+#include "imgui_impl_dx11.h"
 #include "mem.h"              /* FAZ 4: IOCTL + resolve */
 #include "esp.h"              /* FAZ 5: entity tarama + cizim */
 
@@ -43,7 +46,9 @@
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "advapi32.lib")
-#pragma comment(lib, "d3d9.lib")
+#pragma comment(lib, "d3d11.lib")
+#pragma comment(lib, "dxgi.lib")
+#pragma comment(lib, "dcomp.lib")
 
 #define OVN L"ZulaHelper"        /* 1f: sinif + pencere adi */
 
@@ -60,15 +65,14 @@ static bool   g_open      = false;  /* menu - FAZ 7'de acilir; simdi hep kapali 
 static ImVec2 g_vcur      = ImVec2(0, 0);
 static bool   g_vcurInit  = false;
 
-/* --- FAZ 2: DX9 offscreen + DIB cizim hatti --- */
-static IDirect3D9*        g_d3d = NULL;
-static IDirect3DDevice9*  g_dev = NULL;
-static D3DPRESENT_PARAMETERS g_pp = {};
-static LPDIRECT3DSURFACE9 g_sysSurf = NULL;   /* GetRenderTargetData hedefi */
-static HDC    g_memDC = NULL;
-static HBITMAP g_dib = NULL;
-static HBITMAP g_oldBmp = NULL;   /* DC'ye eski bitmap (temizlik) */
-static void*  g_dibBits = NULL;
+/* --- DCOM: D3D11 + Composition swapchain (readback YOK) --- */
+static ID3D11Device*           g_dev11 = NULL;
+static ID3D11DeviceContext*    g_ctx11 = NULL;
+static IDXGISwapChain1*        g_sc    = NULL;
+static ID3D11RenderTargetView* g_rtv   = NULL;
+static IDCompositionDevice*    g_dcp   = NULL;  /* DCompositionCreateDevice */
+static IDCompositionTarget*    g_tgt   = NULL;  /* CreateTargetForHwnd */
+static IDCompositionVisual*    g_dcv   = NULL;  /* CreateVisual -> SetContent */
 static int    g_bw = 0, g_bh = 0;             /* backbuffer boyutu */
 static ULONGLONG g_tickLast = 0;
 
@@ -153,101 +157,129 @@ static HWND find_game_wnd(DWORD pid)
 }
 
 /* ============================================================
-   DX9 OFFSCREEN PIPELINE
-   Pencereye DWM sunumu YAPILMAZ: backbuffer -> sistem surface
-   -> DIB -> WM_PAINT BitBlt. Present cagrilmaz.
+   DCOM PIPELINE (DX11 + DirectComposition)
+   Backbuffer -> compositor'a DOGRUDAN gider: GetRenderTargetData,
+   DIB, BitBlt, UpdateLayeredWindow YOK. Zemin premultiplied
+   saydam (0,0,0,0), renk anahtari yok.
    ============================================================ */
-static bool d3d_init()
+
+/* backbuffer -> render target view */
+static bool d3d_rt()
 {
-    g_d3d = Direct3DCreate9(D3D_SDK_VERSION);
-    if (!g_d3d) { ovlog("[d3d] Direct3DCreate9 BAŞARISIZ"); return false; }
-
-    ZeroMemory(&g_pp, sizeof(g_pp));
-    g_pp.Windowed               = TRUE;
-    g_pp.SwapEffect             = D3DSWAPEFFECT_DISCARD;
-    g_pp.hDeviceWindow          = g_ov;
-    g_pp.BackBufferFormat       = D3DFMT_UNKNOWN;
-    g_pp.BackBufferWidth        = 1;      /* ilk 1x1, ilk karede Reset */
-    g_pp.BackBufferHeight       = 1;
-    g_pp.PresentationInterval   = D3DPRESENT_INTERVAL_IMMEDIATE;
-    g_pp.Flags                  = 0;
-
-    HRESULT hr = g_d3d->CreateDevice(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, g_ov,
-                                     D3DCREATE_HARDWARE_VERTEXPROCESSING,
-                                     &g_pp, &g_dev);
-    if (FAILED(hr)) {
-        ovlog("[d3d] CreateDevice hatasi=0x%08lX", (unsigned long)hr);
+    if (g_rtv) { g_rtv->Release(); g_rtv = NULL; }
+    ID3D11Texture2D* bb = NULL;
+    HRESULT hr = g_sc->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&bb);
+    if (FAILED(hr) || !bb) {
+        ovlog("[dcm] GetBuffer hatasi=0x%08lX", (unsigned long)hr);
         return false;
     }
-
-    ImGui::CreateContext();
-    if (!ImGui_ImplDX9_Init(g_dev)) { ovlog("[imgui] DX9 init BAŞARISIZ"); return false; }
-    ImGui::GetIO().MouseDrawCursor = false;   /* madde 8: g_open ile yonetilir */
-    ovlog("[d3d] offscreen device + ImGui hazir");
+    hr = g_dev11->CreateRenderTargetView(bb, NULL, &g_rtv);
+    bb->Release();
+    if (FAILED(hr)) {
+        ovlog("[dcm] CreateRTV hatasi=0x%08lX", (unsigned long)hr);
+        return false;
+    }
     return true;
 }
 
-/* boyut degistimi -> Reset + DIB + sistem surface yenile */
+static bool d3d_init(int w, int h)
+{
+    if (w <= 0) w = 1;
+    if (h <= 0) h = 1;
+
+    const D3D_FEATURE_LEVEL lvls[] = {
+        D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0
+    };
+    D3D_FEATURE_LEVEL got = D3D_FEATURE_LEVEL_11_0;
+    HRESULT hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL,
+                                   D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                                   lvls, 3, D3D11_SDK_VERSION,
+                                   &g_dev11, &got, &g_ctx11);
+    if (FAILED(hr)) {
+        ovlog("[dcm] D3D11CreateDevice hatasi=0x%08lX", (unsigned long)hr);
+        return false;
+    }
+
+    IDXGIDevice* dxgiDev = NULL;
+    hr = g_dev11->QueryInterface(__uuidof(IDXGIDevice), (void**)&dxgiDev);
+    if (FAILED(hr) || !dxgiDev) {
+        ovlog("[dcm] IDXGIDevice hatasi=0x%08lX", (unsigned long)hr);
+        return false;
+    }
+
+    /* --- swapchain: composition, premultiplied, flip sequential --- */
+    DXGI_SWAP_CHAIN_DESC1 sd = {};
+    sd.Width            = (UINT)w;
+    sd.Height           = (UINT)h;
+    sd.Format           = DXGI_FORMAT_B8G8R8A8_UNORM;
+    sd.SampleDesc.Count = 1;
+    sd.BufferUsage      = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    sd.BufferCount      = 2;
+    sd.Scaling          = DXGI_SCALING_STRETCH;
+    sd.SwapEffect       = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+    sd.AlphaMode        = DXGI_ALPHA_MODE_PREMULTIPLIED;
+
+    IDXGIAdapter* adp = NULL;
+    dxgiDev->GetAdapter(&adp);
+    IDXGIFactory2* fac = NULL;
+    if (adp) { adp->GetParent(__uuidof(IDXGIFactory2), (void**)&fac); adp->Release(); }
+    if (!fac) { ovlog("[dcm] IDXGIFactory2 yok"); dxgiDev->Release(); return false; }
+    hr = fac->CreateSwapChainForComposition(g_dev11, &sd, NULL, &g_sc);
+    fac->Release();
+    if (FAILED(hr)) {
+        ovlog("[dcm] CreateSwapChainForComposition 0x%08lX", (unsigned long)hr);
+        dxgiDev->Release();
+        return false;
+    }
+
+    /* --- composition device -> target -> visual -> swapchain --- */
+    hr = DCompositionCreateDevice(dxgiDev, __uuidof(IDCompositionDevice), (void**)&g_dcp);
+    dxgiDev->Release();
+    if (FAILED(hr) || !g_dcp) {
+        ovlog("[dcm] DCompositionCreateDevice 0x%08lX", (unsigned long)hr);
+        return false;
+    }
+    hr = g_dcp->CreateTargetForHwnd(g_ov, TRUE, &g_tgt);
+    if (FAILED(hr)) { ovlog("[dcm] CreateTargetForHwnd 0x%08lX", (unsigned long)hr); return false; }
+    hr = g_dcp->CreateVisual(&g_dcv);
+    if (FAILED(hr)) { ovlog("[dcm] CreateVisual 0x%08lX", (unsigned long)hr); return false; }
+    g_dcv->SetContent(g_sc);
+    g_tgt->SetRoot(g_dcv);
+    hr = g_dcp->Commit();
+    if (FAILED(hr)) { ovlog("[dcm] Commit 0x%08lX", (unsigned long)hr); return false; }
+
+    if (!d3d_rt()) return false;
+
+    ImGui::CreateContext();
+    if (!ImGui_ImplDX11_Init(g_dev11, g_ctx11)) {
+        ovlog("[imgui] DX11 init BASARISIZ");
+        return false;
+    }
+    ImGui::GetIO().MouseDrawCursor = false;   /* madde 8: g_open ile yonetilir */
+    g_bw = w; g_bh = h;
+    ovlog("[dcm] %dx%d D3D11(fl=%d) + DComp hazir (flip=SEQ alpha=PREMULT)",
+          w, h, (int)got);
+    return true;
+}
+
+/* boyut degistimi -> ResizeBuffers + RTV yenile (ImGui ayakta kalir) */
 static bool d3d_resize(int w, int h)
 {
-    if (!g_dev || w <= 0 || h <= 0) return false;
+    if (!g_sc || !g_ctx11 || w <= 0 || h <= 0) return false;
     if (w == g_bw && h == g_bh) return true;
 
-    /* modern ImGui'de OnLostDevice/OnResetDevice YOK: device Reset
-       D3DPOOL_DEFAULT font texture'larini dusurur -> backend'i
-       birak + yeniden kur (ImGui context ayakta kalir). */
-    ImGui_ImplDX9_Shutdown();
-    if (g_sysSurf) { g_sysSurf->Release(); g_sysSurf = NULL; }
-    if (g_dib) {
-        if (g_memDC) SelectObject(g_memDC, g_oldBmp);
-        DeleteObject(g_dib);
-        g_dib = NULL;
-    }
-    if (g_memDC) { DeleteDC(g_memDC); g_memDC = NULL; }
-    g_dibBits = NULL;
-
-    g_pp.BackBufferWidth  = (UINT)w;
-    g_pp.BackBufferHeight = (UINT)h;
-    HRESULT hr = g_dev->Reset(&g_pp);
+    g_ctx11->OMSetRenderTargets(0, NULL, NULL);
+    if (g_rtv) { g_rtv->Release(); g_rtv = NULL; }
+    HRESULT hr = g_sc->ResizeBuffers(2, (UINT)w, (UINT)h,
+                                     DXGI_FORMAT_B8G8R8A8_UNORM, 0);
     if (FAILED(hr)) {
-        ovlog("[d3d] Reset hatasi=0x%08lX (%dx%d)", (unsigned long)hr, w, h);
+        ovlog("[dcm] ResizeBuffers 0x%08lX (%dx%d)", (unsigned long)hr, w, h);
         return false;
     }
-    ImGui_ImplDX9_Init(g_dev);
-
-    /* backbuffer formati ile AYNI formatta sistem surface */
-    IDirect3DSurface9* bb = NULL;
-    D3DSURFACE_DESC bd = {};
-    if (SUCCEEDED(g_dev->GetRenderTarget(0, &bb)) && bb) {
-        bb->GetDesc(&bd);
-        bb->Release();
-    }
-    D3DFORMAT fmt = (bd.Format != D3DFMT_UNKNOWN) ? bd.Format : D3DFMT_X8R8G8B8;
-    if (FAILED(g_dev->CreateOffscreenPlainSurface(w, h, fmt,
-                D3DPOOL_SYSTEMMEM, &g_sysSurf, NULL))) {
-        ovlog("[d3d] sistem surface olusturulamadi");
-        return false;
-    }
-
-    /* top-down 32bpp DIB (WM_PAINT BitBlt kaynagi) */
-    BITMAPINFO bi;
-    ZeroMemory(&bi, sizeof(bi));
-    bi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
-    bi.bmiHeader.biWidth       = w;
-    bi.bmiHeader.biHeight      = -h;      /* top-down */
-    bi.bmiHeader.biPlanes      = 1;
-    bi.bmiHeader.biBitCount    = 32;
-    bi.bmiHeader.biCompression = BI_RGB;
-    g_memDC = CreateCompatibleDC(NULL);
-    g_dib = CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, &g_dibBits, NULL, 0);
-    if (!g_memDC || !g_dib || !g_dibBits) {
-        ovlog("[d3d] DIB olusturulamadi");
-        return false;
-    }
-    SelectObject(g_memDC, g_dib);
+    if (!d3d_rt()) return false;
 
     g_bw = w; g_bh = h;
-    ovlog("[d3d] %dx%d (fmt=0x%08X) hazir", w, h, (unsigned)fmt);
+    ovlog("[dcm] %dx%d hazir", w, h);
     return true;
 }
 
@@ -329,10 +361,10 @@ static void apply_transparent()
 }
 
 /* ============================================================
-   ANA KARE: hizalama + girdi + ImGui + DIB kopya + BitBlt
+   ANA KARE: hizalama + girdi + ImGui + DCOM sunumu
    ============================================================ */
 /* perf biriktiricileri (frame asamalari -> [perf] satiri) */
-static double g_pEsp = 0, g_pUi = 0, g_pGpu = 0, g_pCopy = 0, g_pBlt = 0;
+static double g_pEsp = 0, g_pUi = 0, g_pGpu = 0;
 static int    g_pN = 0;
 static double now_ms(void)
 {
@@ -365,6 +397,7 @@ static void frame()
     {
         static bool insWas = false;
         bool ins = (GetAsyncKeyState(VK_INSERT) & 0x8001) != 0;
+        if (ctl_take_menu()) ins = true;   /* halka istegi: tek karelik */
         if (ins && !insWas) {
             g_open = !g_open;
             esp_fps_reset();   /* menu durumu degisti -> 10sn olcum penceresi yeniden */
@@ -384,66 +417,41 @@ static void frame()
     esp_frame(g_pid, g_open);            /* FAZ 5: tarama + fps logu */
     double t1 = now_ms();
 
-    ImGui_ImplDX9_NewFrame();
+    ImGui_ImplDX11_NewFrame();
     ImGui::NewFrame();
     esp_draw();                          /* FAZ 5: kutu/mesafe/snapline */
+    if (g_open) {
+        /* DCOM KABUL 9 (gecici): opak panel - FAZ 7'de menu ile degisir */
+        ImGui::SetNextWindowPos(ImVec2(40, 40), ImGuiCond_FirstUseEver);
+        ImGui::SetNextWindowSize(ImVec2(360, 220), ImGuiCond_FirstUseEver);
+        ImGui::Begin("ZulaHelper (DCOM test)");
+        ImGui::Text("panel opak, zemin saydam, kenarlar temiz");
+        ImGui::ColorButton("ornek", ImVec4(0.90f, 0.25f, 0.25f, 1.0f),
+                           ImGuiColorEditFlags_None, ImVec2(160, 48));
+        ImGui::End();
+    }
     /* FAZ 7: menü burada cizilir */
     ImGui::EndFrame();
     ImGui::Render();
     double t2 = now_ms();
 
-    /* --- DX9 offscreen: clear (saf siyah = colorkey saydam) + ciz --- */
-    g_dev->Clear(0, NULL, D3DCLEAR_TARGET, D3DCOLOR_XRGB(0, 0, 0), 1.0f, 0);
-    g_dev->BeginScene();
-    ImGui_ImplDX9_RenderDrawData(ImGui::GetDrawData());
-    g_dev->EndScene();
+    /* --- DCOM: premultiplied saydam zemin + ciz + sun (readback YOK) --- */
+    const float clr[4] = { 0.f, 0.f, 0.f, 0.f };
+    g_ctx11->OMSetRenderTargets(1, &g_rtv, NULL);
+    g_ctx11->ClearRenderTargetView(g_rtv, clr);   /* madde 6: (0,0,0,0) */
+    ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+    g_sc->Present(1, 0);                 /* flip sequential + vsync */
     double t3 = now_ms();
 
-    /* --- backbuffer -> sistem surface -> DIB --- */
-    IDirect3DSurface9* rt = NULL;
-    if (SUCCEEDED(g_dev->GetRenderTarget(0, &rt)) && rt) {
-        if (SUCCEEDED(g_dev->GetRenderTargetData(rt, g_sysSurf))) {
-            D3DLOCKED_RECT lr;
-            if (SUCCEEDED(g_sysSurf->LockRect(&lr, NULL, D3DLOCK_READONLY))) {
-                BYTE* dst = (BYTE*)g_dibBits;
-                const BYTE* src = (const BYTE*)lr.pBits;
-                const int row = g_bw * 4;
-                for (int y = 0; y < g_bh; y++)
-                    memcpy(dst + y * row, src + y * lr.Pitch, row);
-                g_sysSurf->UnlockRect();
-                double t4 = now_ms();
-                InvalidateRect(g_ov, NULL, FALSE);
-                UpdateWindow(g_ov);      /* WM_PAINT -> BitBlt */
-                double t5 = now_ms();
-                g_pEsp  += t1 - t0;
-                g_pUi   += t2 - t1;
-                g_pGpu  += t3 - t2;
-                g_pCopy += t4 - t3;
-                g_pBlt  += t5 - t4;
-                g_pN++;
-            }
-        }
-        rt->Release();
-    }
-}
-
-/* WM_PAINT: DIB -> pencere (renk anahtari saydam birakir) */
-static void paint(HDC dc)
-{
-    if (g_memDC && g_bw > 0)
-        BitBlt(dc, 0, 0, g_bw, g_bh, g_memDC, 0, 0, SRCCOPY);
+    g_pEsp += t1 - t0;
+    g_pUi  += t2 - t1;
+    g_pGpu += t3 - t2;
+    g_pN++;
 }
 
 static LRESULT __stdcall wnd_proc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     switch (m) {
-    case WM_PAINT: {
-        PAINTSTRUCT ps;
-        HDC dc = BeginPaint(h, &ps);
-        paint(dc);
-        EndPaint(h, &ps);
-        return 0;
-    }
     case WM_ERASEBKGND:
         return 1;
     case WM_NCHITTEST:
@@ -498,23 +506,26 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR cmd, int)
     if (!g_owner) { ovlog("[hata] sahip pencere (kod=1)"); return 1; }
     ShowWindow(g_owner, SW_HIDE);
 
-    /* --- 4/1c: overlay penceresi --- */
-    g_ov = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW |
-                           WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+    /* --- 4/1c: overlay penceresi (DCOM: WS_EX_LAYERED YOK,
+       WS_EX_NOREDIRECTIONBITMAP -> DWM bu pencereyi yeniden
+       yonlendirmez, icerik composition visual'dan gelir) --- */
+    g_ov = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW |
+                           WS_EX_NOACTIVATE | WS_EX_TRANSPARENT |
+                           WS_EX_NOREDIRECTIONBITMAP,
                            OVN, L"", WS_POPUP,
                            0, 0, 0, 0, g_owner, NULL, hInst, NULL);
     if (!g_ov) { ovlog("[hata] overlay pencere (kod=1)"); return 1; }
+    ovlog("[dcm] WS_EX_NOREDIRECTIONBITMAP (WS_EX_LAYERED/LWA_COLORKEY yok)");
 
-    /* TANI Adim 2: saydamligi KAPAT - LWA_COLORKEY yerine tam opaklik.
-       Eger siyah dikdorgtun ekranda gorunuyorsa render + konum saglam,
-       sorun renk anahtarinda (Adim 5'te geri alinacak). */
-    if (!SetLayeredWindowAttributes(g_ov, 0, 255, LWA_ALPHA))
-        ovlog("[uyari] LWA_ALPHA kurulamadi err=%lu", GetLastError());
-    else
-        ovlog("[tani] Adim2 LWA_ALPHA aktif (colorkey kapali) - zemin opak");
-
-    /* --- DX9 + ImGui (FAZ 2) --- */
-    if (!d3d_init()) { ovlog("[hata] d3d/imgui init (kod=1)"); return 1; }
+    /* --- DCOM: D3D11 + composition swapchain + ImGui (FAZ 2) --- */
+    {
+        RECT rc0 = { 0, 0, 0, 0 };
+        GetClientRect(g_ov, &rc0);
+        if (!d3d_init(rc0.right - rc0.left, rc0.bottom - rc0.top)) {
+            ovlog("[hata] dcomp/imgui init (kod=1)");
+            return 1;
+        }
+    }
 
     /* --- FAZ 4: IOCTL katmani + resolve (17/18) --- */
     if (!mem_open()) {
@@ -626,11 +637,11 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR cmd, int)
                 if (tFlush1 - pT0 >= 10000 && pN > 0) {
                     double n = g_pN > 0 ? (double)g_pN : 1.0;
                     ovlog("[perf] 10sn: dongu=%.1fms kare=%.1fms flush=%.1fms kareSay=%d "
-                          "esp=%.1f ui=%.1f gpu=%.1f kopya=%.1f blt=%.1f",
+                          "esp=%.1f ui=%.1f gpu=%.1f",
                           pLoop / pN, pFrame / pN, pFlush / pN, pN,
-                          g_pEsp / n, g_pUi / n, g_pGpu / n, g_pCopy / n, g_pBlt / n);
+                          g_pEsp / n, g_pUi / n, g_pGpu / n);
                     pT0 = 0; pLoop = pFrame = pFlush = 0; pN = 0;
-                    g_pEsp = g_pUi = g_pGpu = g_pCopy = g_pBlt = 0; g_pN = 0;
+                    g_pEsp = g_pUi = g_pGpu = 0; g_pN = 0;
                 }
             } else {
                 pT0 = 0; pLoop = pFrame = pFlush = 0; pN = 0;
@@ -639,14 +650,15 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR cmd, int)
     }
 
     /* --- temizlik (3c: handle birak) --- */
-    if (g_dev)   ImGui_ImplDX9_Shutdown();
+    if (g_dev11) ImGui_ImplDX11_Shutdown();
     ImGui::DestroyContext();
-    if (g_sysSurf) g_sysSurf->Release();
-    if (g_memDC && g_dib) SelectObject(g_memDC, g_oldBmp);
-    if (g_dib)    DeleteObject(g_dib);
-    if (g_memDC)  DeleteDC(g_memDC);
-    if (g_dev)    g_dev->Release();
-    if (g_d3d)    g_d3d->Release();
+    if (g_rtv)  g_rtv->Release();
+    if (g_dcv)  g_dcv->Release();
+    if (g_tgt)  g_tgt->Release();
+    if (g_dcp)  g_dcp->Release();
+    if (g_sc)   g_sc->Release();
+    if (g_ctx11) g_ctx11->Release();
+    if (g_dev11) g_dev11->Release();
     if (g_ov)     DestroyWindow(g_ov);
     if (g_owner)  DestroyWindow(g_owner);
     if (g_game)   CloseHandle(g_game);

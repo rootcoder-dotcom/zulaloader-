@@ -15,6 +15,9 @@ bool     mem_read(uint64_t pid, uint64_t addr, void* buf, size_t n);
 bool     mem_write(uint64_t pid, uint64_t addr, const void* buf, size_t n);
 uint32_t mem_read32(uint64_t pid, uint64_t addr, bool* ok);
 
+/* IOCTL read sayaci (fps maliyet kaniti): mem_read basinda artar */
+uint32_t mem_reads(void);
+
 /* ---- Off: resolve sonucu (18) ---- */
 struct Zoff {
     uint64_t base;         /* acknex.dll */
@@ -35,6 +38,10 @@ extern Zoff g_off;
    false = DUR (modul yok / ver uyumsuz). Basarisizsa hangi alanin
    kactigini tek tek loglar. */
 bool off_resolve(uint64_t pid);
+
+/* resolve'u sessizce tazele (5 sn'de bir): me/player/anchor sonradan
+   dolabilir (mac basinda/sonunda). Sadece DEGER DEGISTIGINDE loglar. */
+void off_refresh(uint64_t pid);
 
 /* halkaya entity sayisi yaz (FAZ 5) */
 void ctl_entities(int n);

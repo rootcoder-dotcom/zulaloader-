@@ -85,9 +85,56 @@ static void ctl_publish()    /* resolve sonrasi alanlar */
     if (g_off.ok) g_ctl->flags |= ZF_OFFSETS_OK;
 }
 
+static void ctl_both(const char* s);   /* asagida tanimlanir */
+
 void ctl_entities(int n)     /* FAZ 5: entity sayisi (loader status) */
 {
     if (g_ctl) g_ctl->entityCount = (uint32_t)(n < 0 ? 0 : n);
+}
+
+/* ================= sessiz tazeleme (me/player/anchor sonradan dolar) ==== */
+void off_refresh(uint64_t pid)
+{
+    if (!g_off.base || !mem_ready()) return;
+    static const struct { const char* name; uint64_t rva; uint64_t* dst; } t[] = {
+        { "camera",  0x243E90, &g_off.camera  },
+        { "me",      0x243EA0, &g_off.me      },
+        { "player",  0x243F2C, &g_off.player  },
+        { "matView", 0x243F7C, &g_off.matView },
+        { "matProj", 0x243F84, &g_off.matProj },
+    };
+    int good = 0;
+    char msg[192];
+    for (int i = 0; i < 5; i++) {
+        bool ok = false;
+        uint32_t v = mem_read32(pid, g_off.base + t[i].rva, &ok);
+        uint64_t nv = (ok && v) ? v : 0;
+        if (nv != *t[i].dst) {
+            snprintf(msg, sizeof(msg), "[refresh] %s %s = 0x%llX", t[i].name,
+                     nv ? "doldu" : "sifirlandi", (unsigned long long)nv);
+            ctl_both(msg);
+            *t[i].dst = nv;
+        }
+        if (*t[i].dst) good++;
+    }
+    {
+        bool ok = false;
+        uint32_t av = mem_read32(pid, g_off.base + 0x271E6C, &ok);
+        uint64_t nv = ok ? av : 0;
+        if (nv != g_off.viewAnchor) {
+            snprintf(msg, sizeof(msg), "[refresh] viewAnchor = 0x%llX",
+                     (unsigned long long)nv);
+            ctl_both(msg);
+            g_off.viewAnchor = nv;
+        }
+    }
+    if (good != g_off.fields) {
+        g_off.fields = good;
+        g_off.ok = (good == 5) && g_off.verOk;
+        snprintf(msg, sizeof(msg), "resolve: %d/5 alan, ver=OK", good);
+        ctl_status(msg);
+        ctl_publish();
+    }
 }
 
 static void ctl_both(const char* s)   /* hem halkaya hem overlay.log'a */
@@ -141,9 +188,13 @@ uint64_t mem_module(uint64_t pid, const wchar_t* name)
 /* driver: out = RW_HDR + n dondurur (src/driver.cpp CTL_READ) */
 #define RW_HDR FIELD_OFFSET(ZULA_READ_MEMORY, Data)   /* pack(8) -> 24 */
 
+static uint32_t g_rdN = 0;        /* IOCTL read sayaci (fps kaniti) */
+uint32_t mem_reads(void) { return g_rdN; }
+
 bool mem_read(uint64_t pid, uint64_t addr, void* buf, size_t n)
 {
     if (!mem_ready() || !buf || n == 0) return false;
+    g_rdN++;
 
     /* giris + cikis tamponu: header (24) + veri */
     size_t total = RW_HDR + n;

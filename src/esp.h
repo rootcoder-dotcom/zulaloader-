@@ -21,5 +21,9 @@ extern EspStat g_esp;
 /* her gorunur karede cagrilir: tarama + fps + istatistik logu */
 void esp_frame(uint64_t pid, bool menuOpen);
 
+/* pencere gizlendiginde cagrilir: 10 sn fps penceresini sifirla
+   (gizliyken kare uretilmez, gecen sure olcumu bozar - fpsOrt sahte dusuk cikar) */
+void esp_fps_reset(void);
+
 /* ImGui NewFrame icinde cagrilir: kutu / mesafe / snapline / (offset varsa) bar */
 void esp_draw(void);

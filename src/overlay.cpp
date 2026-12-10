@@ -331,6 +331,18 @@ static void apply_transparent()
 /* ============================================================
    ANA KARE: hizalama + girdi + ImGui + DIB kopya + BitBlt
    ============================================================ */
+/* perf biriktiricileri (frame asamalari -> [perf] satiri) */
+static double g_pEsp = 0, g_pUi = 0, g_pGpu = 0, g_pCopy = 0, g_pBlt = 0;
+static int    g_pN = 0;
+static double now_ms(void)
+{
+    static LARGE_INTEGER f = { 0 };
+    LARGE_INTEGER c;
+    if (!f.QuadPart) QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&c);
+    return (double)c.QuadPart * 1000.0 / (double)f.QuadPart;
+}
+
 static void frame()
 {
     RECT rc;
@@ -346,12 +358,16 @@ static void frame()
     feed_input();                        /* FAZ 2 (9, 11) */
     apply_transparent();                 /* FAZ 2 (10) */
 
-    /* INSERT: menu ac/kapa (FAZ 2 girdi testi; menu cizimi FAZ 7) */
+    /* INSERT: menu ac/kapa (FAZ 2 girdi testi; menu cizimi FAZ 7)
+       0x8001 = basili VEYA "son cagridan beri basildi" (LSB): kisa
+       bas-birak çiftleri tek karede yakalanir (48ms kare araliginda
+       yalnizca 0x8000 ile kacirilirdi) */
     {
         static bool insWas = false;
-        bool ins = (GetAsyncKeyState(VK_INSERT) & 0x8000) != 0;
+        bool ins = (GetAsyncKeyState(VK_INSERT) & 0x8001) != 0;
         if (ins && !insWas) {
             g_open = !g_open;
+            esp_fps_reset();   /* menu durumu degisti -> 10sn olcum penceresi yeniden */
             ovlog("[menu] %s (INSERT)", g_open ? "acildi" : "kapandi");
         }
         insWas = ins;
@@ -364,7 +380,9 @@ static void frame()
     io.DeltaTime = g_tickLast ? (float)(t - g_tickLast) / 1000.0f : (1.0f / 60.0f);
     g_tickLast = t;
 
+    double t0 = now_ms();
     esp_frame(g_pid, g_open);            /* FAZ 5: tarama + fps logu */
+    double t1 = now_ms();
 
     ImGui_ImplDX9_NewFrame();
     ImGui::NewFrame();
@@ -372,12 +390,14 @@ static void frame()
     /* FAZ 7: menü burada cizilir */
     ImGui::EndFrame();
     ImGui::Render();
+    double t2 = now_ms();
 
     /* --- DX9 offscreen: clear (saf siyah = colorkey saydam) + ciz --- */
     g_dev->Clear(0, NULL, D3DCLEAR_TARGET, D3DCOLOR_XRGB(0, 0, 0), 1.0f, 0);
     g_dev->BeginScene();
     ImGui_ImplDX9_RenderDrawData(ImGui::GetDrawData());
     g_dev->EndScene();
+    double t3 = now_ms();
 
     /* --- backbuffer -> sistem surface -> DIB --- */
     IDirect3DSurface9* rt = NULL;
@@ -391,8 +411,16 @@ static void frame()
                 for (int y = 0; y < g_bh; y++)
                     memcpy(dst + y * row, src + y * lr.Pitch, row);
                 g_sysSurf->UnlockRect();
+                double t4 = now_ms();
                 InvalidateRect(g_ov, NULL, FALSE);
                 UpdateWindow(g_ov);      /* WM_PAINT -> BitBlt */
+                double t5 = now_ms();
+                g_pEsp  += t1 - t0;
+                g_pUi   += t2 - t1;
+                g_pGpu  += t3 - t2;
+                g_pCopy += t4 - t3;
+                g_pBlt  += t5 - t4;
+                g_pN++;
             }
         }
         rt->Release();
@@ -477,9 +505,13 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR cmd, int)
                            0, 0, 0, 0, g_owner, NULL, hInst, NULL);
     if (!g_ov) { ovlog("[hata] overlay pencere (kod=1)"); return 1; }
 
-    /* 4: LWA_COLORKEY = saf siyah -> zemin saydam */
-    if (!SetLayeredWindowAttributes(g_ov, RGB(0, 0, 0), 0, LWA_COLORKEY))
-        ovlog("[uyari] colorkey kurulamadi err=%lu", GetLastError());
+    /* TANI Adim 2: saydamligi KAPAT - LWA_COLORKEY yerine tam opaklik.
+       Eger siyah dikdorgtun ekranda gorunuyorsa render + konum saglam,
+       sorun renk anahtarinda (Adim 5'te geri alinacak). */
+    if (!SetLayeredWindowAttributes(g_ov, 0, 255, LWA_ALPHA))
+        ovlog("[uyari] LWA_ALPHA kurulamadi err=%lu", GetLastError());
+    else
+        ovlog("[tani] Adim2 LWA_ALPHA aktif (colorkey kapali) - zemin opak");
 
     /* --- DX9 + ImGui (FAZ 2) --- */
     if (!d3d_init()) { ovlog("[hata] d3d/imgui init (kod=1)"); return 1; }
@@ -494,11 +526,22 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR cmd, int)
     }
 
     g_ghwnd = find_game_wnd(g_pid);
-    ovlog("[basladi] pid=%lu hwnd=%p surucu=%p oyunPencere=%p",
-          g_pid, g_ov, g_drv, g_ghwnd);
+    {
+        RECT rOv = { 0, 0, 0, 0 }, rGm = { 0, 0, 0, 0 };
+        GetWindowRect(g_ov, &rOv);
+        if (g_ghwnd) GetClientRect(g_ghwnd, &rGm);
+        HWND fg = GetForegroundWindow();
+        ovlog("[basladi] pid=%lu hwnd=%p visible=%d ovRect=%ld,%ld-%ld,%ld "
+              "oyunClient=%ldx%ld oyunPencere=%p fg=%p surucu=%p",
+              g_pid, g_ov, IsWindowVisible(g_ov) ? 1 : 0,
+              rOv.left, rOv.top, rOv.right, rOv.bottom,
+              rGm.right - rGm.left, rGm.bottom - rGm.top,
+              g_ghwnd, fg, g_drv);
+    }
 
     /* ================= ANA DONGU (5, 1d, 1e, 3d) ================= */
     for (;;) {
+        ULONGLONG tIter = GetTickCount64();      /* perf: dongu basi */
         if (WaitForSingleObject(g_game, 0) != WAIT_TIMEOUT) {   /* 3d */
             ovlog("[cikis] oyun kapandi - handle birakildi");
             break;
@@ -525,17 +568,74 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR cmd, int)
             }
         }
 
-        /* 1e */
-        bool show = !IsIconic(g_ghwnd) && GetForegroundWindow() == g_ghwnd;
+        /* 1e (GUNCEL): gizleme foreground'a bagli DEGIL - masaustunde baska
+           pencereler (Discord/Chrome) one cikabilir, oyun arka planda kalabilir.
+           Gizleme yalnizca: oyun ikon durumunda VEYA oyun penceresi gorunur
+           degilse. Menu ACIKKEN hic gizlenmez (overlay NOACTIVATE). */
+        bool icon = IsIconic(g_ghwnd);
+        bool wndV = IsWindowVisible(g_ghwnd);
+        bool show;
+        const char* why;
+        if (g_open)      { show = true;  why = "menu";   }
+        else if (icon)   { show = false; why = "iconic"; }
+        else if (!wndV)  { show = false; why = "wnd";    }
+        else             { show = true;  why = "show";   }
         if (show != g_vis) {
-            ShowWindow(g_ov, show ? SW_SHOWNOACTIVATE : SW_HIDE);
+            if (show) {
+                /* z-order: SW_HIDE/SW_SHOWNA sonrasi geriye dusmesin ->
+                   ONCE topmost ol, SONRA goster */
+                SetWindowPos(g_ov, HWND_TOPMOST, 0, 0, 0, 0,
+                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                ShowWindow(g_ov, SW_SHOWNA);
+            } else {
+                ShowWindow(g_ov, SW_HIDE);
+            }
             g_vis = show;
-            ovlog("[vis] %s", show ? "gorunur (SW_SHOWNOACTIVATE)" : "gizli (SW_HIDE)");
+            ovlog("[vis] -> %d sebep=%s", show ? 1 : 0, why);
         }
 
-        if (g_vis) frame();     /* FAZ 1+2 karesi */
+        /* resolve tazeleme: me/player/anchor sonradan dolar (5 sn) */
+        {
+            static ULONGLONG lastRef = 0;
+            ULONGLONG nw = GetTickCount64();
+            if (nw - lastRef >= 5000) {
+                lastRef = nw;
+                off_refresh(g_pid);
+            }
+        }
 
+        ULONGLONG tFrame0 = GetTickCount64();
+        if (g_vis) frame();     /* FAZ 1+2 karesi */
+        ULONGLONG tFrame1 = GetTickCount64();
+
+        ULONGLONG tFlush0 = GetTickCount64();
         DwmFlush();             /* 5: vsync senkronu */
+        ULONGLONG tFlush1 = GetTickCount64();
+
+        /* --- perf olcumu (10 sn penceresi, yalnizca gorunurken) --- */
+        {
+            static ULONGLONG pT0 = 0;
+            static double pLoop = 0, pFrame = 0, pFlush = 0;
+            static int pN = 0;
+            if (g_vis) {
+                if (!pT0) pT0 = tIter;
+                pLoop  += (double)(tFlush1 - tIter);
+                pFrame += (double)(tFrame1 - tFrame0);
+                pFlush += (double)(tFlush1 - tFlush0);
+                pN++;
+                if (tFlush1 - pT0 >= 10000 && pN > 0) {
+                    double n = g_pN > 0 ? (double)g_pN : 1.0;
+                    ovlog("[perf] 10sn: dongu=%.1fms kare=%.1fms flush=%.1fms kareSay=%d "
+                          "esp=%.1f ui=%.1f gpu=%.1f kopya=%.1f blt=%.1f",
+                          pLoop / pN, pFrame / pN, pFlush / pN, pN,
+                          g_pEsp / n, g_pUi / n, g_pGpu / n, g_pCopy / n, g_pBlt / n);
+                    pT0 = 0; pLoop = pFrame = pFlush = 0; pN = 0;
+                    g_pEsp = g_pUi = g_pGpu = g_pCopy = g_pBlt = 0; g_pN = 0;
+                }
+            } else {
+                pT0 = 0; pLoop = pFrame = pFlush = 0; pN = 0;
+            }
+        }
     }
 
     /* --- temizlik (3c: handle birak) --- */

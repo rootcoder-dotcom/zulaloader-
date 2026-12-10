@@ -70,6 +70,34 @@ static bool     g_logCls = false;
 static ULONGLONG g_fpsT0 = 0, g_dumpT0 = 0;
 static int      g_fpsN = 0;
 static float    g_fpsMaxMs = 0.f;
+static ULONGLONG g_fpsLast = 0;       /* son kare zamani (delta) */
+static ULONGLONG g_scanT0 = 0;        /* tarama baslangici (ms) */
+static double   g_scanSum = 0;        /* tarama suresi toplami */
+static int      g_scanN = 0;          /* tarama sayisi */
+static int      g_clsSame = 0;        /* sinif eslesen node (son kare) */
+static int      g_clsFar = 0;         /* sinif + mesafe gecen (son kare) */
+
+/* pencere gizlendiginde: fps penceresini sifirla (gizliyken sure akmaya
+   devam ederse olcum penceresi 54 sn'ye uzar -> fpsOrt sahte dusuk cikar) */
+void esp_fps_reset(void)
+{
+    g_fpsT0 = 0;
+    g_fpsLast = 0;
+    g_fpsN = 0;
+    g_fpsMaxMs = 0.f;
+    g_scanT0 = 0;
+    g_scanSum = 0;
+    g_scanN = 0;
+}
+
+/* tarama bitti: suresi biriktir (fps blok'unda ortalamasi loglanir) */
+static void scan_end(void)
+{
+    if (!g_scanT0) return;
+    g_scanSum += (double)(GetTickCount64() - g_scanT0);
+    g_scanN++;
+    g_scanT0 = 0;
+}
 
 /* ---- yardimcilar ---- */
 static uint32_t blk32(const uint8_t* b, int off)
@@ -176,35 +204,47 @@ void esp_frame(uint64_t pid, bool menuOpen)
     ULONGLONG now = GetTickCount64();
     if (!g_fpsT0) g_fpsT0 = now;
     float ms = 0.f;
-    {
-        static ULONGLONG last = 0;
-        if (last) ms = (float)(now - last);
-        last = now;
-        if (ms > 0.f && ms < 5000.f) {
-            g_fpsN++;
-            if (ms > g_fpsMaxMs) g_fpsMaxMs = ms;
-        }
+    if (g_fpsLast) ms = (float)(now - g_fpsLast);
+    g_fpsLast = now;
+    if (ms > 0.f && ms < 5000.f) {
+        g_fpsN++;
+        if (ms > g_fpsMaxMs) g_fpsMaxMs = ms;
     }
     if (now - g_fpsT0 >= 10000) {
         float el = (float)(now - g_fpsT0);
         g_esp.fpsAvg = g_fpsN > 0 ? (g_fpsN * 1000.f / el) : 0.f;
         g_esp.fpsMin = g_fpsMaxMs > 0.f ? (1000.f / g_fpsMaxMs) : 0.f;
         g_esp.menuOpen = menuOpen ? 1 : 0;
-        /* kamera durumu kaniti: aktif view pan/tilt (derece) */
-        float pan = 0.f, tilt = 0.f;
+        /* kamera durumu kaniti: aktif view pan/tilt (derece) + ham int */
+        int32_t pv = 0, tv = 0;
+        bool k1 = false, k2 = false;
         if (g_off.viewAnchor) {
-            bool k1 = false, k2 = false;
-            int32_t pv = (int32_t)mem_read32(pid, g_off.viewAnchor + 0x34, &k1);
-            int32_t tv = (int32_t)mem_read32(pid, g_off.viewAnchor + 0x38, &k2);
-            if (k1 && k2) { pan = pv / 1024.f; tilt = tv / 1024.f; }
+            pv = (int32_t)mem_read32(pid, g_off.viewAnchor + 0x34, &k1);
+            tv = (int32_t)mem_read32(pid, g_off.viewAnchor + 0x38, &k2);
         }
-        elog("[fps] 10sn: kare=%d fpsOrt=%.1f fpsMin=%.1f menu=%d ent=%d node=%d status=%d pan=%.2f tilt=%.2f",
+        char pvs[16], tvs[16];
+        snprintf(pvs, sizeof(pvs), k1 ? "%d" : "NA", (int)pv);
+        snprintf(tvs, sizeof(tvs), k2 ? "%d" : "NA", (int)tv);
+        /* maliyet kaniti: IOCTL sayisi + tarama suresi (son 10 sn ort) */
+        static uint32_t lastIo = 0;
+        uint32_t ioNow = mem_reads();
+        uint32_t io = ioNow - lastIo;
+        lastIo = ioNow;
+        float scanMs = g_scanN ? (float)(g_scanSum / g_scanN) : 0.f;
+        elog("[fps] 10sn: kare=%d fpsOrt=%.1f fpsMin=%.1f menu=%d ent=%d node=%d "
+             "status=%d pan=%.2f tilt=%.2f pv=%s tv=%s cls=%02X same=%d far=%d "
+             "io=%d scan=%.1fms",
              g_fpsN, g_esp.fpsAvg, g_esp.fpsMin, g_esp.menuOpen,
-             g_nE, g_esp.nodes, g_esp.status, pan, tilt);
+             g_nE, g_esp.nodes, g_esp.status,
+             (k1 && k2) ? pv / 1024.f : 0.f, (k1 && k2) ? tv / 1024.f : 0.f,
+             pvs, tvs, g_cls, g_clsSame, g_clsFar, (int)io, scanMs);
         g_fpsT0 = now;
         g_fpsN = 0;
         g_fpsMaxMs = 0.f;
+        g_scanSum = 0;
+        g_scanN = 0;
     }
+    g_scanT0 = GetTickCount64();      /* tarama basi (scan_end ile kapanir) */
 
     /* ---- dump tetigi ---- */
     bool dumpDue = (GetFileAttributesA(ESP_DUMPON) != INVALID_FILE_ATTRIBUTES) &&
@@ -219,6 +259,7 @@ void esp_frame(uint64_t pid, bool menuOpen)
 
     if (!g_off.base) {
         g_esp.status = 2;
+        g_scanT0 = 0;                 /* tarama yok - ortalamaya yazma */
         if (df) fclose(df);
         return;
     }
@@ -229,6 +270,7 @@ void esp_frame(uint64_t pid, bool menuOpen)
     g_ref = g_pl ? g_pl : g_me;
     if (!g_ref) {
         g_esp.status = 2;
+        g_scanT0 = 0;
         if (!g_logRef2) {
             g_logRef2 = true;
             elog("[esp] scan=2 - me ve player 0, referans yok");
@@ -243,6 +285,7 @@ void esp_frame(uint64_t pid, bool menuOpen)
     uint8_t refBlk[ESP_BLK];
     if (!mem_read(pid, g_ref, refBlk, ESP_BLK)) {
         g_esp.status = 2;
+        g_scanT0 = 0;
         if (!g_logCls) { g_logCls = true; elog("[esp] referans blogu okunamadi 0x%llX", (unsigned long long)g_ref); }
         if (df) fclose(df);
         return;
@@ -281,10 +324,13 @@ void esp_frame(uint64_t pid, bool menuOpen)
     uint32_t mn = mem_read32(pid, g_off.base + 0x265E70, &ok);
     uint32_t mx = mem_read32(pid, g_off.base + 0x265E74, &ok);
     if (!ok || !head) {
+        scan_end();
         if (df) fclose(df);
         return;
     }
 
+    g_clsSame = 0;
+    g_clsFar = 0;
     uint32_t e = head;
     for (int i = 0; i < ESP_MAX && e; i++) {
         if (mn && (e < mn || e >= mx)) break;      /* arena disi -> dur */
@@ -304,6 +350,7 @@ void esp_frame(uint64_t pid, bool menuOpen)
         }
 
         /* filtreler */
+        if (cls == g_cls) g_clsSame++;
         bool pass = (cls == g_cls)              /* sinif bayti == ref sinifi */
                     && (e != g_me) && (e != g_pl);   /* ptr != me / player */
         float dist = 0.f;
@@ -315,6 +362,7 @@ void esp_frame(uint64_t pid, bool menuOpen)
             dist = sqrtf(dx * dx + dy * dy + dz * dz);
             if (dist <= 30.f) pass = false;      /* kameraya 30 birimden yakin = kendim */
         }
+        if (pass) g_clsFar++;
         if (pass && g_oDead && (g_oDead < ESP_BLK) && (fl & g_oDead))
             pass = false;                        /* ceset bayragi */
 
@@ -353,6 +401,7 @@ void esp_frame(uint64_t pid, bool menuOpen)
 
     g_esp.ents = g_nE;
     ctl_entities(g_nE);
+    scan_end();
     if (df) fclose(df);
 }
 

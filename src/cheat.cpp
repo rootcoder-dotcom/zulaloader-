@@ -1367,6 +1367,7 @@ static volatile long g_frames = 0;
 /* D0.5a: paylasimli sayac (iki DLL map'li ise her ikisi de ayni sayaci artirir) */
 static HANDLE g_d05MapH = NULL;
 static volatile LONG* g_d05Shared = NULL;
+static uintptr_t g_d05DllBase = 0;     /* D05: DLL tabani - cift-map tespiti */
 static LONG g_d05LocalFrames = 0;
 static LONG g_d05BaseShared = -1;
 static ULONGLONG g_d05StartMs = 0;
@@ -1409,6 +1410,12 @@ static HRESULT __stdcall hk_Present9(IDirect3DDevice9* dev, const RECT* src, con
         DWORD _d05err = GetLastError();
         if (g_d05MapH) g_d05Shared = (volatile LONG*)MapViewOfFile(g_d05MapH, FILE_MAP_ALL_ACCESS, 0, 0, 64);
         if (g_d05Shared && _d05err != ERROR_ALREADY_EXISTS) InterlockedExchange((volatile LONG*)g_d05Shared, 0);
+    }
+    if (f == 1 && g_d05Shared) {
+        /* Bayat shared deger kalmasin: enjeksiyon aninda sifirla. */
+        InterlockedExchange(g_d05Shared, 0);
+        Note("[D05a][build %s] sayac sifirlandi frame=%ld base=0x%p",
+             g_d05Build[0] ? g_d05Build : "?", f, (void*)g_d05DllBase);
     }
     g_d05LocalFrames++;
     if (g_d05Shared) InterlockedIncrement(g_d05Shared);   /* D05a: cift-enjeksiyon sayaci (1.00 = tek ornek) */
@@ -1656,6 +1663,8 @@ static void hook_device(IDirect3DDevice9* dev)
             g_devHooked = true;
             Note("[dx9] device .text hook: Reset=%p Present=%p (vtable cevrilmedi)",
                  vt[16], vt[17]);
+            Note("[D05a][build %s] d05 base=0x%p hook_frame=%ld (device .text)",
+                 g_d05Build[0] ? g_d05Build : "?", (void*)g_d05DllBase, g_frames);
         }
         /* cleanup'ta kapatmak icin hedefleri sakla (yalnizca basarili olan) */
         if (okR) g_hookRT = vt[16];
@@ -1672,6 +1681,8 @@ static void hook_device(IDirect3DDevice9* dev)
     *(void**)dev = g_vtDev;                       /* isaretci cevrildi, .text'e dokunulmadi */
     g_devHooked = true;
     Note("[dx9] device vtable cevrildi (Reset=16 Present=17)");
+    Note("[D05a][build %s] d05 base=0x%p hook_frame=%ld (vtable)",
+         g_d05Build[0] ? g_d05Build : "?", (void*)g_d05DllBase, g_frames);
 }
 
 
@@ -2271,7 +2282,8 @@ static void fazd05_tick()
             Note("[D05a] map_sayisi=%d sayac_artis=%d aktif_taban=%p islem=%s",
                  mapCount, artisInt, (void*)selfBase, islem);
             /* tanisal detay */
-            Note("[D05a][build %s] artis_raw=%.2f tabanlar=%s trampoline=%p", B, artis, mapBuf[0]?mapBuf:"NOREAD", tramp);
+            Note("[D05a][build %s] artis_raw=%.2f shared_raw=%ld delta=%ld local=%ld tabanlar=%s trampoline=%p",
+                 B, artis, sharedNow, delta, localNow, mapBuf[0]?mapBuf:"NOREAD", tramp);
             Note("[D05a][build %s] mod_count=%d mods=%s", B, modCount, modBuf[0]?modBuf:"NOREAD");
             g_d05aLogged = true;
         }
@@ -3678,6 +3690,7 @@ extern "C" BOOL WINAPI zula_entry(void* base)
     MEMORY_BASIC_INFORMATION mbi{};
     if (VirtualQuery((const void*)&zula_entry, &mbi, sizeof(mbi)) && mbi.AllocationBase)
         base = mbi.AllocationBase;
+    g_d05DllBase = (uintptr_t)base;
 
     dmain_note((HMODULE)base, 0xDEADu);   // teşhis: entry calisti
     _CRT_INIT((HMODULE)base, DLL_PROCESS_ATTACH, NULL);

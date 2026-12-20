@@ -2297,8 +2297,8 @@ static void fazd05_tick()
     if (!g_d05bLogged) {
         uint8_t* base = (uint8_t*)GetModuleHandleA("acknex.dll");
         if (base) {
-            uint32_t mePtr  = rd32(base + 0x243978 + 0x928);
-            uint32_t camPtr = rd32(base + 0x243978 + 0x918);
+            uint32_t mePtr  = rd32(base + 0x243578 + 0x928);
+            uint32_t camPtr = rd32(base + 0x243578 + 0x918);
             if (d5b_frame < 5) { d5b_mePtr[d5b_frame]=mePtr; d5b_camPtr[d5b_frame]=camPtr; d5b_frame++; }
             if (d5b_frame >= 5 && !d5b_ready) d5b_ready = true;
 
@@ -2307,7 +2307,7 @@ static void fazd05_tick()
                 char engv[256]; engv[0]=0;
                 __try {
                     uint32_t dv[8]={};
-                    for(int i=0;i<8;i++) dv[i]=rd32(base + 0x243978 + 0x910 + i*4);
+                    for(int i=0;i<8;i++) dv[i]=rd32(base + 0x243578 + 0x910 + i*4);
                     _snprintf_s(engv,sizeof(engv),_TRUNCATE,
                         "910=%08X 914=%08X 918=%08X 91C=%08X 920=%08X 924=%08X 928=%08X 92C=%08X",
                         dv[0],dv[1],dv[2],dv[3],dv[4],dv[5],dv[6],dv[7]);

@@ -1411,6 +1411,7 @@ static HRESULT __stdcall hk_Present9(IDirect3DDevice9* dev, const RECT* src, con
         if (g_d05Shared && _d05err != ERROR_ALREADY_EXISTS) InterlockedExchange((volatile LONG*)g_d05Shared, 0);
     }
     g_d05LocalFrames++;
+    if (g_d05Shared) InterlockedIncrement(g_d05Shared);   /* D05a: cift-enjeksiyon sayaci (1.00 = tek ornek) */
     if ((f % 120) == 0) NoteLim("[*] present %ld", f);
 
     /* [fps] penceresi: mod degisince 10 sn bekleme + 10 sn olcum */

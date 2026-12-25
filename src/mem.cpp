@@ -17,6 +17,7 @@
 #include "shared.h"      /* IOCTL + ZULA_* struct */
 #include "shared_ctl.h"  /* Local\zula_ctl (15) */
 #include "mem.h"
+#include "ui_theme.h"    /* CtlSnap: UI arka ucu (ctl_snapshot) */
 
 #pragma comment(lib, "version.lib")   /* GetFileVersionInfo */
 
@@ -100,16 +101,45 @@ bool ctl_take_menu(void)     /* ZF_REQ_MENU: bir kez yanitla ve temizle */
     return true;
 }
 
+/* ---- UI koprusu: render thread goruntuyu alir, istekleri yazar ---- */
+void ctl_snapshot(CtlSnap* out)
+{
+    if (!out) return;
+    *out = CtlSnap{};
+    if (!g_ctl || g_ctl->magic != ZCTL_MAGIC || g_ctl->ver != ZCTL_VER) return;
+    out->ok         = true;
+    out->flags      = g_ctl->flags;
+    out->pid        = g_ctl->pid;
+    out->entity     = g_ctl->entityCount;
+    out->fields     = g_ctl->resolvedFields;
+    out->logHead    = g_ctl->logHead;
+    out->ackBase    = g_ctl->acknexBase;
+    out->viewAnchor = g_ctl->viewAnchor;
+    memcpy(out->status, g_ctl->status, sizeof(out->status) - 1);
+    out->status[sizeof(out->status) - 1] = '\0';
+}
+
+void ctl_req_rescan(void) { if (g_ctl) g_ctl->flags |= ZF_REQ_RESCAN; }
+void ctl_req_eject(void)  { if (g_ctl) g_ctl->flags |= ZF_REQ_EJECT; }
+
+uint32_t ctl_take_req(uint32_t mask)   /* istek bitlerini oku + temizle */
+{
+    if (!g_ctl) return 0;
+    uint32_t got = g_ctl->flags & mask;
+    g_ctl->flags &= ~mask;
+    return got;
+}
+
 /* ================= sessiz tazeleme (me/player/anchor sonradan dolar) ==== */
 void off_refresh(uint64_t pid)
 {
     if (!g_off.base || !mem_ready()) return;
     static const struct { const char* name; uint64_t rva; uint64_t* dst; } t[] = {
-        { "camera",  0x243E90, &g_off.camera  },
-        { "me",      0x243EA0, &g_off.me      },
-        { "player",  0x243F2C, &g_off.player  },
-        { "matView", 0x243F7C, &g_off.matView },
-        { "matProj", 0x243F84, &g_off.matProj },
+        { "camera",  0x252088, &g_off.camera  },
+        { "me",      0x252098, &g_off.me      },
+        { "player",  0x252124, &g_off.player  },
+        { "matView", 0x252174, &g_off.matView },
+        { "matProj", 0x25217C, &g_off.matProj },
     };
     int good = 0;
     char msg[192];
@@ -127,8 +157,9 @@ void off_refresh(uint64_t pid)
     }
     {
         bool ok = false;
-        uint32_t av = mem_read32(pid, g_off.base + 0x271E6C, &ok);
-        uint64_t nv = ok ? av : 0;
+        uint32_t av = mem_read32(pid, g_off.base + 0x27FFB8, &ok);
+        /* ActiveView kare sonunda sifirlanir: gecici 0 son gecerli degeri ezmesin. */
+        uint64_t nv = (ok && av) ? (uint64_t)av : g_off.viewAnchor;
         if (nv != g_off.viewAnchor) {
             snprintf(msg, sizeof(msg), "[refresh] viewAnchor = 0x%llX",
                      (unsigned long long)nv);
@@ -252,8 +283,8 @@ uint32_t mem_read32(uint64_t pid, uint64_t addr, bool* ok)
 
 /* ================= 18: acknex_ver karsilastirmasi ================= */
 
-/* beklenen: offsets.ini -> acknex_ver=<FileVersion>_<SizeOfImage>_0x271E6C
-   bulunan : FileVersion (disk acknex.dll) + SizeOfImage (bellek PE) + 0x271E6C */
+/* beklenen: offsets.ini -> acknex_ver=<FileVersion>_<SizeOfImage>
+   bulunan : FileVersion (disk acknex.dll) + SizeOfImage (bellek PE) */
 static bool ver_check(uint64_t pid, uint64_t base, char* expOut, size_t expN)
 {
     /* 1) beklenen deger - offsets.ini */
@@ -318,7 +349,7 @@ static bool ver_check(uint64_t pid, uint64_t base, char* expOut, size_t expN)
         return false;
     }
     char found[128];
-    snprintf(found, sizeof(found), "%s_%08X_0x271E6C",
+    snprintf(found, sizeof(found), "%s_%08X",
              ver, nt.OptionalHeader.SizeOfImage);
 
     if (strcmp(found, expect) != 0) {
@@ -345,7 +376,7 @@ bool off_resolve(uint64_t pid)
         return false;
     }
     g_off.base = base;
-    g_off.engineVars = base + 0x243578;   /* ENGINE_VARS (anchors.md) */
+    g_off.engineVars = base + 0x251770;   /* ENGINE_VARS (00A4C000) */
     snprintf(msg, sizeof(msg), "[resolve] acknex_base=0x%llX engineVars=0x%llX",
              (unsigned long long)base, (unsigned long long)g_off.engineVars);
     ctl_both(msg);
@@ -365,11 +396,11 @@ bool off_resolve(uint64_t pid)
 
     /* 18: ENGINE_VARS alanlarini TEK TEK oku */
     struct { const char* name; uint64_t rva; uint64_t* dst; } t[] = {
-        { "camera",  0x243E90, &g_off.camera  },   /* EV+0x918 */
-        { "me",      0x243EA0, &g_off.me      },   /* EV+0x928 */
-        { "player",  0x243F2C, &g_off.player  },   /* EV+0x9B4 */
-        { "matView", 0x243F7C, &g_off.matView },   /* EV+0xA04 */
-        { "matProj", 0x243F84, &g_off.matProj },   /* EV+0xA0C */
+        { "camera",  0x252088, &g_off.camera  },   /* EV+0x918 */
+        { "me",      0x252098, &g_off.me      },   /* EV+0x928 */
+        { "player",  0x252124, &g_off.player  },   /* EV+0x9B4 */
+        { "matView", 0x252174, &g_off.matView },   /* EV+0xA04 */
+        { "matProj", 0x25217C, &g_off.matProj },   /* EV+0xA0C */
     };
     int good = 0;
     for (int i = 0; i < 5; i++) {
@@ -391,10 +422,10 @@ bool off_resolve(uint64_t pid)
     }
     g_off.fields = good;
 
-    /* aktif view anchor (FAZ 6 yazma hedefi): *(base+0x271E6C) */
+    /* aktif view anchor (FAZ 6 yazma hedefi): *(base+0x27FFB8) */
     {
         bool ok = false;
-        uint32_t av = mem_read32(pid, base + 0x271E6C, &ok);
+        uint32_t av = mem_read32(pid, base + 0x27FFB8, &ok);
         g_off.viewAnchor = ok ? av : 0;
         snprintf(msg, sizeof(msg), "[resolve] viewAnchor = 0x%llX (ok=%d)",
                  (unsigned long long)g_off.viewAnchor, ok ? 1 : 0);
@@ -409,4 +440,34 @@ bool off_resolve(uint64_t pid)
     snprintf(msg, sizeof(msg), "[resolve] tamam: %d/5 alan okundu", good);
     ctl_both(msg);
     return g_off.ok;
+}
+/* ================= yeni eklenen fonksiyonlar ================= */
+
+bool mem_read_float(uint64_t pid, uint64_t addr, float* value, bool* ok)
+{
+    if (!value) {
+        if (ok) *ok = false;
+        return false;
+    }
+    
+    uint32_t int_value;
+    bool read_ok = false;
+    int_value = mem_read32(pid, addr, &read_ok);
+    
+    if (read_ok) {
+        memcpy(value, &int_value, sizeof(float));
+        if (ok) *ok = true;
+        return true;
+    } else {
+        *value = 0.0f;
+        if (ok) *ok = false;
+        return false;
+    }
+}
+
+bool mem_write32(uint64_t pid, uint64_t addr, uint32_t value, bool* ok)
+{
+    bool write_ok = mem_write(pid, addr, &value, sizeof(uint32_t));
+    if (ok) *ok = write_ok;
+    return write_ok;
 }

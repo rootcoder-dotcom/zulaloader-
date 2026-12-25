@@ -1,0 +1,281 @@
+static void fazd05e(void)
+{
+    if (g_d05edone) return;
+    if (!g_d05aLogged || !g_d05ArtisOk) return;
+    if (!g_c2done) return;
+    const char* B = g_d05Build[0] ? g_d05Build : "?";
+    uint8_t* base = (uint8_t*)GetModuleHandleA("acknex.dll");
+    if (!base) {
+        Note("[D05e][build %s] base=NOREAD gate=HAKEM_YOK", B);
+        g_d05edone = true; return;
+    }
+
+    fazb_resolve();
+    uint32_t viewAnchor = rd32(base + 0x271E6C);
+    uint32_t matVptr = rd32(base + 0x243F7C);   /* ENGINE_VARS+0xA04 */
+    uint32_t matPptr = rd32(base + 0x243F84);   /* ENGINE_VARS+0xA0C */
+    Mat4 V={}, P={};
+    bool vOk = mat4_read(matVptr, V);
+    bool pOk = mat4_read(matPptr, P);
+
+    D3DVIEWPORT9 vp={}; bool vpOk=false;
+    if (g_dev9) { __try { vpOk = SUCCEEDED(g_dev9->GetViewport(&vp)); } __except(EXCEPTION_EXECUTE_HANDLER) { vpOk=false; } }
+    float cxp=0.f, cyp=0.f;
+    if (vpOk) { cxp=(float)vp.X+(float)vp.Width*0.5f; cyp=(float)vp.Y+(float)vp.Height*0.5f; }
+    else Note("[D05e][build %s] viewport=NOREAD", B);
+
+    if (!g_vec_to_screen || !viewAnchor) {
+        Note("[D05e][build %s] B=NOREAD vec_to_screen=%p viewAnchor=0x%08X gate=HAKEM_YOK", B, (void*)g_vec_to_screen, (unsigned)viewAnchor);
+        g_d05edone = true; return;
+    }
+
+    auto i3 = [&](const int32_t v[3], char* out, size_t n) {
+        _snprintf_s(out, n, _TRUNCATE, "(%ld,%ld,%ld)", (long)v[0],(long)v[1],(long)v[2]);
+    };
+    auto d3 = [&](const int32_t v[3], char* out, size_t n) {
+        _snprintf_s(out, n, _TRUNCATE, "(%.3f,%.3f,%.3f)", (double)v[0]/1024.0,(double)v[1]/1024.0,(double)v[2]/1024.0);
+    };
+
+    /* ===== A) referans adaylari: ENT_POS = 0x10 (D05d'de kesinlendi, tekrar taranmaz) ===== */
+    struct RefE {
+        void* ent; float wx,wy,wz; float dist;
+        int32_t pos[3]; bool posOk;
+        int32_t scr[3]; bool scrOk;
+        int32_t revA[3], revB[3];
+        float sx,sy,sz;
+    };
+    RefE refs[64]; int refN=0;
+    float camRef[3]={0,0,0}; if (vOk) cam_from_view_row(V, camRef);
+    for (int i=0;i<g_candN && i<64;i++) {
+        RefE r{}; FazcCand& c=g_cands[i];
+        r.ent=c.ent; r.wx=c.tx; r.wy=c.ty; r.wz=c.tz;
+        float dx=c.tx-camRef[0], dy=c.ty-camRef[1], dz=c.tz-camRef[2];
+        r.dist=sqrtf(dx*dx+dy*dy+dz*dz);
+        r.posOk=true; r.scrOk=false; r.sx=r.sy=r.sz=0.f;
+        r.scr[0]=r.scr[1]=r.scr[2]=0;
+        r.revA[0]=r.revA[1]=r.revA[2]=0; r.revB[0]=r.revB[1]=r.revB[2]=0;
+        __try { memcpy(r.pos, (void*)((uint8_t*)c.ent + 0x10), 12); }
+        __except(EXCEPTION_EXECUTE_HANDLER) { r.posOk=false; }
+        refs[refN++]=r;
+    }
+    Note("[D05e][build %s] A_ref=%d ENT_POS=0x10 camRef=(%.2f,%.2f,%.2f)", B, refN, camRef[0],camRef[1],camRef[2]);
+
+    /* ===== B) hakem: vec_to_screen(vPos, vScreen), ham int32 bitleri ===== */
+    int scrNonzero=0, depthPos=0; void* Bret=nullptr; int nearest=-1;
+    for (int i=0;i<refN;i++)
+        if (refs[i].posOk && (nearest<0 || refs[i].dist < refs[nearest].dist)) nearest=i;
+
+    for (int i=0;i<refN;i++) {
+        if (!refs[i].posOk) continue;
+        int32_t out[3]={0,0,0}; Vec3* ret=nullptr; bool callOk=false;
+        __try { ret = g_vec_to_screen((Vec3*)refs[i].pos, (Vec3*)out); callOk=true; }
+        __except(EXCEPTION_EXECUTE_HANDLER) { callOk=false; }
+        if (!callOk) { Note("[D05e][build %s] B CALL_CRASH i=%d ent=%p", B, i, refs[i].ent); continue; }
+        int32_t z3[3]={0,0,0};
+        bool nz = (memcmp(out,z3,12)!=0);
+        float dep = (float)out[2]/1024.f;
+        if (nz) scrNonzero++;
+        if (dep > 0.f) depthPos++;
+        memcpy(refs[i].scr,out,12);
+        refs[i].scrOk=nz;
+        refs[i].sx=(float)out[0]/1024.f; refs[i].sy=(float)out[1]/1024.f; refs[i].sz=dep;
+        if (i==0) Bret=(void*)ret;
+        char p[64], r[64], f[96];
+        i3(refs[i].pos,p,sizeof(p)); i3(out,r,sizeof(r)); d3(out,f,sizeof(f));
+        Note("[D05e][build %s] B%d vpos=%s ret=%p vscr_raw=%s vscr=%s nz=%d dep=%.3f", B, i, p, (void*)ret, r, f, (int)nz, (double)dep);
+    }
+
+    /* B yedek: argumanlari ters dene */
+    void* Tret=nullptr; int revNonzero=0; int revDepthPos=0;
+    if (scrNonzero == 0) {
+        for (int i=0;i<refN;i++) {
+            if (!refs[i].posOk) continue;
+            int32_t a[3]={0,0,0}, b[3]; memcpy(b, refs[i].pos, 12);
+            Vec3* ret=nullptr; bool callOk=false;
+            __try { ret = g_vec_to_screen((Vec3*)a, (Vec3*)b); callOk=true; }
+            __except(EXCEPTION_EXECUTE_HANDLER) { callOk=false; }
+            if (!callOk) { Note("[D05e][build %s] TERS CALL_CRASH i=%d", B, i); continue; }
+            int32_t z3[3]={0,0,0};
+            bool nz = (memcmp(a,z3,12)!=0) || (memcmp(b,refs[i].pos,12)!=0);
+            if (nz) revNonzero++;
+            int32_t src[3]; memcpy(src, (memcmp(a,z3,12)!=0)?a:b, 12);
+            if ((float)src[2]/1024.f > 0.f) revDepthPos++;
+            memcpy(refs[i].revA,a,12); memcpy(refs[i].revB,b,12);
+            if (i==0) Tret=(void*)ret;
+            char c1[64],c2[64],c3[96],c4[96];
+            i3(a,c1,sizeof(c1)); i3(b,c2,sizeof(c2)); d3(a,c3,sizeof(c3)); d3(b,c4,sizeof(c4));
+            Note("[D05e][build %s] TERS%d ret=%p A_raw=%s A=%s B_raw=%s B=%s nz=%d", B, i, (void*)ret, c1, c3, c2, c4, (int)nz);
+        }
+        if (revNonzero > 0) {
+            for (int i=0;i<refN;i++) {
+                if (!refs[i].posOk) continue;
+                int32_t z3[3]={0,0,0}; int32_t chosen[3];
+                memcpy(chosen, (memcmp(refs[i].revA,z3,12)!=0)?refs[i].revA:refs[i].revB, 12);
+                memcpy(refs[i].scr,chosen,12);
+                refs[i].scrOk=(memcmp(chosen,z3,12)!=0);
+                refs[i].sx=(float)chosen[0]/1024.f; refs[i].sy=(float)chosen[1]/1024.f; refs[i].sz=(float)chosen[2]/1024.f;
+            }
+            scrNonzero=revNonzero; depthPos=revDepthPos;
+        }
+    } else {
+        Note("[D05e][build %s] TERS atlandi (scrNonzero=%d)", B, scrNonzero);
+    }
+
+    float nearUzak=-1.f; bool nearSane=false;
+    if (nearest>=0) {
+        nearUzak = sqrtf((refs[nearest].sx-cxp)*(refs[nearest].sx-cxp) + (refs[nearest].sy-cyp)*(refs[nearest].sy-cyp));
+        nearSane = (refs[nearest].scrOk && nearUzak > 5.f && refs[nearest].sz > 0.f);
+        Note("[D05e][build %s] SAGLAMA nearest=%d dist=%.2f scr=(%.2f,%.2f) merkezUzak=%.2f dep=%.3f sane=%d", B, nearest, refs[nearest].dist, refs[nearest].sx, refs[nearest].sy, nearUzak, refs[nearest].sz, (int)nearSane);
+    }
+    bool hakemYok = (refN>0 && scrNonzero==0);
+    Note("[D05e][build %s] B_hakem=%d scrNonzero=%d depthPos=%d tersNonzero=%d Bret=%p Tret=%p", B, scrNonzero, scrNonzero, depthPos, revNonzero, Bret, Tret);
+
+    /* ===== C) 48 kombinasyon ===== */
+    struct ComboE { const char* perm; const char* cam; int sign; const char* lay; float err; int n; int on; };
+    ComboE combos[48]; int combN=0;
+    float cBestErr=99999.f; int cBestN=0; const char* cPerm="none", *cCam="none", *cLay="none"; int cSign=1; bool cPass=false;
+
+    auto scoreCombo = [&](const float* e0,const float* e1,const float* e2,int sg,const float* cam,int lay,float* errOut,int* nOut,int* onOut) {
+        float sum=0; int n=0,on=0;
+        for (int i=0;i<refN;i++) {
+            if (!refs[i].scrOk) continue;
+            float dx=refs[i].wx-cam[0], dy=refs[i].wy-cam[1], dz=refs[i].wz-cam[2];
+            float vx=dx*e0[0]+dy*e0[1]+dz*e0[2];
+            float vy=dx*e1[0]+dy*e1[1]+dz*e1[2];
+            float vz=(float)sg*(dx*e2[0]+dy*e2[1]+dz*e2[2]);
+            if (!(vz>0.0001f) || !is_finite_f(vz)) continue;
+            float vc[4];
+            if (lay==0) mul_row(P,vx,vy,vz,1.f,vc); else mul_col(P,vx,vy,vz,1.f,vc);
+            if (!(vc[3]>0.0001f) || !is_finite_f(vc[3])) continue;
+            float sx=(vc[0]/vc[3]*0.5f+0.5f)*(float)vp.Width+(float)vp.X;
+            float sy=(-vc[1]/vc[3]*0.5f+0.5f)*(float)vp.Height+(float)vp.Y;
+            if (!is_finite_f(sx)||!is_finite_f(sy)) continue;
+            float ex=sx-refs[i].sx, ey=sy-refs[i].sy;
+            sum+=sqrtf(ex*ex+ey*ey); n++;
+            if (vpOk && sx>=(float)vp.X && sx<=(float)vp.X+(float)vp.Width && sy>=(float)vp.Y && sy<=(float)vp.Y+(float)vp.Height) on++;
+        }
+        *errOut=(n>0)?(sum/n):99999.f; *nOut=n; *onOut=on;
+    };
+
+    if (!hakemYok && vOk && pOk && vpOk) {
+        float rv0[3]={V.m[0],V.m[1],V.m[2]}, rv1[3]={V.m[4],V.m[5],V.m[6]}, rv2[3]={V.m[8],V.m[9],V.m[10]};
+        const float* perms[6][3]={{rv0,rv1,rv2},{rv0,rv2,rv1},{rv1,rv0,rv2},{rv1,rv2,rv0},{rv2,rv0,rv1},{rv2,rv1,rv0}};
+        const char* pn[6]={"r0,r1,r2","r0,r2,r1","r1,r0,r2","r1,r2,r0","r2,r0,r1","r2,r1,r0"};
+        float ca[3]; cam_from_view_row(V,ca);
+        float ct[3]={V.m[12],V.m[13],V.m[14]};
+        float cams[2][3]={{ca[0],ca[1],ca[2]},{ct[0],ct[1],ct[2]}};
+        const char* cn[2]={"camA","t"};
+        int signs[2]={1,-1};
+        for (int pi=0;pi<6;pi++) for (int ci=0;ci<2;ci++) for (int si=0;si<2;si++) for (int li=0;li<2;li++) {
+            float err=0; int n=0,on=0;
+            scoreCombo(perms[pi][0],perms[pi][1],perms[pi][2],signs[si],cams[ci],li,&err,&n,&on);
+            ComboE cc{}; cc.perm=pn[pi]; cc.cam=cn[ci]; cc.sign=signs[si]; cc.lay=(li==0?"row":"col"); cc.err=err; cc.n=n; cc.on=on;
+            if (combN<48) combos[combN++]=cc;
+            Note("[D05e][build %s] C perm=%s cam=%s sign=%+d lay=%s n=%d on=%d err=%.2fpx", B, cc.perm,cc.cam,cc.sign,cc.lay,n,on,(double)err);
+        }
+        for (int k=0;k<5 && k<combN;k++) {
+            int bi=k; for (int j=k+1;j<combN;j++) if (combos[j].n>=3 && (combos[j].err<combos[bi].err || combos[bi].n<3)) bi=j;
+            if (bi!=k) { ComboE t=combos[k]; combos[k]=combos[bi]; combos[bi]=t; }
+        }
+        for (int k=0;k<5 && k<combN;k++)
+            Note("[D05e][build %s] C_top%d perm=%s cam=%s sign=%+d lay=%s n=%d on=%d err=%.2fpx", B, k+1, combos[k].perm,combos[k].cam,combos[k].sign,combos[k].lay,combos[k].n,combos[k].on,(double)combos[k].err);
+        for (int j=0;j<combN;j++) if (combos[j].n>=3 && combos[j].err<cBestErr) {
+            cBestErr=combos[j].err; cBestN=combos[j].n; cPerm=combos[j].perm; cCam=combos[j].cam; cLay=combos[j].lay; cSign=combos[j].sign;
+        }
+        cPass=(cBestErr<5.f && cBestN>=3);
+        Note("[D05e][build %s] C_en_iyi=%s hata=%.2f n=%d perm=%s kamera=%s isaret=%+d yerlesim=%s gate=%s", B, cPerm,(double)cBestErr,cBestN,cPerm,cCam,cSign,cLay, cPass?"GECTI":"GECMEDI");
+    } else {
+        Note("[D05e][build %s] C atlandi hakemYok=%d vOk=%d pOk=%d vpOk=%d", B, (int)hakemYok,(int)vOk,(int)pOk,(int)vpOk);
+    }
+    /* ===== D) matris tarama: desen kapigi YOK ===== */
+    auto scoreMat = [&](const Mat4& M, int lay, float* errOut, int* nOut, int* onOut) {
+        float sum=0; int n=0,on=0;
+        for (int i=0;i<refN;i++) {
+            if (!refs[i].scrOk) continue;
+            float vc[4];
+            if (lay==0) mul_row(M, refs[i].wx,refs[i].wy,refs[i].wz,1.f,vc);
+            else        mul_col(M, refs[i].wx,refs[i].wy,refs[i].wz,1.f,vc);
+            if (!(vc[3]>0.0001f)||!is_finite_f(vc[3])) continue;
+            float sx=(vc[0]/vc[3]*0.5f+0.5f)*(float)vp.Width+(float)vp.X;
+            float sy=(-vc[1]/vc[3]*0.5f+0.5f)*(float)vp.Height+(float)vp.Y;
+            if (!is_finite_f(sx)||!is_finite_f(sy)) continue;
+            float ex=sx-refs[i].sx, ey=sy-refs[i].sy;
+            sum+=sqrtf(ex*ex+ey*ey); n++;
+            if (vpOk && sx>=(float)vp.X && sx<=(float)vp.X+(float)vp.Width && sy>=(float)vp.Y && sy<=(float)vp.Y+(float)vp.Height) on++;
+        }
+        *errOut=(n>0)?(sum/n):99999.f; *nOut=n; *onOut=on;
+    };
+
+    struct DTop { uint32_t ofs; float err; int n; int lay; };
+    DTop top[10]; for (int i=0;i<10;i++){ top[i].ofs=0; top[i].err=99999.f; top[i].n=0; top[i].lay=0; }
+    uint32_t scanStart=0x240000, scanEnd=0x280000;
+    size_t scanLen=(size_t)(scanEnd-scanStart);
+    uint8_t* scanBuf=(uint8_t*)malloc(scanLen);
+    bool bulk = (scanBuf!=NULL) && sread(base+scanStart, scanBuf, scanLen);
+    if (!bulk) Note("[D05e][build %s] D bulk=NOREAD -> per-offset", B);
+    int dCandN=0, dScored=0;
+    for (uint32_t ofs=scanStart; ofs+64<=scanEnd; ofs+=4) {
+        Mat4 M{};
+        if (bulk) memcpy(M.m, scanBuf+(ofs-scanStart), 64);
+        else if (!sread(base+ofs, M.m, 64)) continue;
+        bool fin=true; int nz=0;
+        for (int k=0;k<16;k++) { if (!is_finite_f(M.m[k])) { fin=false; break; } if (M.m[k]!=0.f) nz++; }
+        if (!fin || nz<8) continue;
+        dCandN++;
+        float bestE=99999.f; int bestN=0, bestOn=0, bestLay=0;
+        for (int lay=0;lay<2;lay++) {
+            float e=0; int n=0,on=0; scoreMat(M,lay,&e,&n,&on);
+            if (n>0 && e<bestE) { bestE=e; bestN=n; bestOn=on; bestLay=lay; }
+        }
+        dScored++;
+        DTop c{}; c.ofs=ofs; c.err=bestE; c.n=bestN; c.lay=bestLay;
+        for (int k=0;k<10;k++) {
+            bool better = (c.n>0) && (top[k].n<=0 || c.err<top[k].err);
+            if (better) { for (int m=9;m>k;m--) top[m]=top[m-1]; top[k]=c; break; }
+        }
+    }
+    if (scanBuf) free(scanBuf);
+    for (int k=0;k<10;k++)
+        Note("[D05e][build %s] D_top%d ofs=0x%X err=%.2fpx n=%d lay=%s", B, k+1, (unsigned)top[k].ofs, (double)top[k].err, top[k].n, top[k].lay==0?"row":"col");
+    float dBestErr=99999.f; uint32_t dBestOfs=0; int dBestN=0;
+    if (top[0].n>0) { dBestErr=top[0].err; dBestOfs=top[0].ofs; dBestN=top[0].n; }
+    bool dPass=(dBestErr<5.f && dBestN>0);
+    Note("[D05e][build %s] D_bulunan=%d D_en_iyi=0x%X hata=%.2f n=%d gate=%s", B, dCandN, (unsigned)dBestOfs, (double)dBestErr, dBestN, dPass?"GECTI":"GECMEDI");
+
+    /* D4 kontrol: mevcut V / P / V*P ayni puanlamaya sokulur */
+    float vErr=99999.f, pErr=99999.f, vpErr=99999.f; int vN=0,pN=0,vpN=0;
+    if (vOk) { int on=0; scoreMat(V,0,&vErr,&vN,&on); Note("[D05e][build %s] V_ref ptr=0x%08X hata=%.2f n=%d on=%d", B,(unsigned)matVptr,(double)vErr,vN,on); }
+    if (pOk) { int on=0; scoreMat(P,0,&pErr,&pN,&on); Note("[D05e][build %s] P_ref ptr=0x%08X hata=%.2f n=%d on=%d", B,(unsigned)matPptr,(double)pErr,pN,on); }
+    if (vOk && pOk) {
+        Mat4 VP{}; for (int r=0;r<4;r++) for (int c=0;c<4;c++) { float s=0; for (int k=0;k<4;k++) s+=V.m[r*4+k]*P.m[k*4+c]; VP.m[r*4+c]=s; }
+        int on=0; scoreMat(VP,0,&vpErr,&vpN,&on); Note("[D05e][build %s] VP_ref hata=%.2f n=%d on=%d", B,(double)vpErr,vpN,on);
+    }
+
+    /* ===== E) VirtualQuery bolge tipleri ===== */
+    auto regType = [&](uint32_t ptr)->const char* {
+        MEMORY_BASIC_INFORMATION mbi; memset(&mbi,0,sizeof(mbi));
+        if (!ptr || !VirtualQuery((const void*)(uintptr_t)ptr,&mbi,sizeof(mbi))) return "NOREAD";
+        switch (mbi.Type) {
+            case MEM_IMAGE:   return "MEM_IMAGE";
+            case MEM_PRIVATE: return "MEM_PRIVATE";
+            case MEM_MAPPED:  return "MEM_MAPPED";
+            default:          return "OTHER";
+        }
+    };
+    const char* vReg=regType(matVptr), *pReg=regType(matPptr);
+    char bolgeBuf[96]; _snprintf_s(bolgeBuf,sizeof(bolgeBuf),_TRUNCATE,"%s/%s",vReg,pReg);
+    Note("[D05e][build %s] E_bolge V=0x%08X:%s P=0x%08X:%s", B,(unsigned)matVptr,vReg,(unsigned)matPptr,pReg);
+
+    /* ===== KANIT ===== */
+    char pv[64], pr[64], pd[96], pt[64], ptval[96];
+    i3(refs[0].pos,pv,sizeof(pv));
+    i3(refs[0].scr,pr,sizeof(pr));
+    d3(refs[0].scr,pd,sizeof(pd));
+    int32_t tsel[3]; { int32_t z3[3]={0,0,0}; memcpy(tsel,(memcmp(refs[0].revA,z3,12)!=0)?refs[0].revA:refs[0].revB,12); }
+    i3(tsel,pt,sizeof(pt)); d3(tsel,ptval,sizeof(ptval));
+    const char* gate = hakemYok ? "HAKEM_YOK" : ((cPass||dPass) ? "GECTI" : "GECMEDI");
+    Note("[D05e] B_ret=%p vpos=%s vscr_raw=%s vscr=%s ters_ret=%p ters_scr=%s C_en_iyi=%s hata=%.2f D_en_iyi=0x%X hata=%.2f V_hata=%.2f P_hata=%.2f E_bolge=%s gate=%s",
+         Bret, pv, pr, pd, Tret, ptval, cPerm, (double)cBestErr, (unsigned)dBestOfs, (double)dBestErr, (double)vErr, (double)pErr, bolgeBuf, gate);
+
+    g_d05edone = true;
+}

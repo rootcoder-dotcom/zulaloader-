@@ -1,7 +1,13 @@
 #include "ui_theme.h"
 #include <cstdio>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <algorithm>
+#include <cmath>
+#include <cstring>
 
-/* ============ ZULA UI v1 - tokenlar ============ */
+/* ============ ZULA UI T1 - sabit palet + DPI olcegi ============ */
 namespace ui {
 
 float S = 1.f;
@@ -10,26 +16,30 @@ float A = 1.f;
 float px(float n) { return n * S; }
 
 namespace col {
-const ImVec4 bg         = { 11/255.f, 11/255.f, 14/255.f, 0.99f };  /* #0B0B0E %99 */
-const ImVec4 rail       = { 16/255.f, 16/255.f, 19/255.f, 1.00f };  /* #101013 */
-const ImVec4 card       = { 22/255.f, 22/255.f, 26/255.f, 1.00f };  /* #16161A */
-const ImVec4 sunken     = { 30/255.f, 30/255.f, 36/255.f, 1.00f };  /* #1E1E24 */
-const ImVec4 hover      = { 38/255.f, 38/255.f, 46/255.f, 1.00f };  /* #26262E */
-const ImVec4 border     = { 1.f, 1.f, 1.f, 0.06f };                 /* beyaz %6 */
-const ImVec4 highlight  = { 1.f, 1.f, 1.f, 0.04f };                 /* beyaz %4 */
-const ImVec4 text       = { 237/255.f, 237/255.f, 240/255.f, 1.f }; /* #EDEDF0 */
-const ImVec4 label      = { 201/255.f, 201/255.f, 210/255.f, 1.f }; /* #C9C9D2 */
-const ImVec4 muted      = { 122/255.f, 122/255.f, 133/255.f, 1.f }; /* #7A7A85 */
-const ImVec4 accent     = { 139/255.f,  92/255.f, 246/255.f, 1.f }; /* #8B5CF6 */
-const ImVec4 accentSoft = { 139/255.f,  92/255.f, 246/255.f, 0.16f };
-const ImVec4 accentHi   = { 164/255.f, 123/255.f, 255/255.f, 1.f }; /* #A47BFF */
-const ImVec4 ok         = {  74/255.f, 222/255.f, 128/255.f, 1.f }; /* #4ADE80 */
-const ImVec4 warn       = { 251/255.f, 191/255.f,  36/255.f, 1.f }; /* #FBBF24 */
-/* spec disi ama zorunlu gorsel durumlar - hepsi token (denetim madde 9) */
-const ImVec4 clear      = { 0.f, 0.f, 0.f, 0.f };                    /* saydam */
-const ImVec4 scroll     = { 1.f, 1.f, 1.f, 0.14f };                  /* beyaz %14 */
-const ImVec4 scrollH    = { 1.f, 1.f, 1.f, 0.24f };                  /* beyaz %24 */
-const ImVec4 dim        = { 0.f, 0.f, 0.f, 0.55f };                  /* modal karartma */
+/* T1 palet - sabit, yeni renk eklenmez */
+const ImVec4 bg        = {  11/255.f,  12/255.f,  15/255.f, 1.00f }; /* #0B0C0F pencere */
+const ImVec4 panel     = {  19/255.f,  21/255.f,  25/255.f, 1.00f }; /* #131519 sol ray / kart basligi */
+const ImVec4 card      = {  16/255.f,  18/255.f,  22/255.f, 1.00f }; /* #101216 kart govdesi */
+const ImVec4 border    = {  30/255.f,  32/255.f,  39/255.f, 1.00f }; /* #1E2027 1px */
+const ImVec4 text      = { 230/255.f, 232/255.f, 236/255.f, 1.00f }; /* #E6E8EC */
+const ImVec4 muted     = { 138/255.f, 143/255.f, 153/255.f, 1.00f }; /* #8A8F99 */
+const ImVec4 accent    = { 139/255.f,  92/255.f, 246/255.f, 1.00f }; /* #8B5CF6 tek vurgu */
+const ImVec4 accentDim = { 139/255.f,  92/255.f, 246/255.f, 0.12f }; /* #8B5CF6 %12 */
+const ImVec4 ok        = {  74/255.f, 222/255.f, 128/255.f, 1.00f }; /* #4ADE80 */
+const ImVec4 warn      = { 251/255.f, 191/255.f,  36/255.f, 1.00f }; /* #FBBF24 */
+
+/* Geriye uyum adlari: hepsi yukaridaki sabit palete eslenir. */
+const ImVec4 rail      = panel;
+const ImVec4 sunken    = card;
+const ImVec4 hover     = panel;
+const ImVec4 highlight = accentDim;
+const ImVec4 label     = text;
+const ImVec4 accentSoft = accentDim;
+const ImVec4 accentHi  = accent;
+const ImVec4 clear     = { 0.f, 0.f, 0.f, 0.f };
+const ImVec4 scroll    = { text.x, text.y, text.z, 0.14f };
+const ImVec4 scrollH   = { text.x, text.y, text.z, 0.24f };
+const ImVec4 dim       = { bg.x, bg.y, bg.z, 0.55f };
 }
 
 ImFont* f20  = nullptr;
@@ -44,25 +54,22 @@ ImU32 u32(const ImVec4& c)
 {
     float a = c.w * A;
     if (a < 0.f) a = 0.f; else if (a > 1.f) a = 1.f;
-    return IM_COL32((int)(c.x * 255.f), (int)(c.y * 255.f),
-                    (int)(c.z * 255.f), (int)(a * 255.f));
+    return IM_COL32((int)(c.x * 255.f + 0.5f), (int)(c.y * 255.f + 0.5f),
+                    (int)(c.z * 255.f + 0.5f), (int)(a * 255.f + 0.5f));
 }
 
 ImU32 u32a(const ImVec4& c, float m)
 {
     float a = c.w * A * m;
     if (a < 0.f) a = 0.f; else if (a > 1.f) a = 1.f;
-    return IM_COL32((int)(c.x * 255.f), (int)(c.y * 255.f),
-                    (int)(c.z * 255.f), (int)(a * 255.f));
+    return IM_COL32((int)(c.x * 255.f + 0.5f), (int)(c.y * 255.f + 0.5f),
+                    (int)(c.z * 255.f + 0.5f), (int)(a * 255.f + 0.5f));
 }
 
-/* ============ font ============
-   Tek aile (segoeui), Turkce glif araligi bu ImGui'de
-   GetGlyphRangesTurkish() YOK -> ozel aralik.
-   Fallback: segoeuib yoksa duz, ikisi de yoksa varsayilan (cokmez). */
+/* ============ font ============ */
 static const ImWchar k_tr[] = {
-    0x0020, 0x00FF,   /* Basic Latin + Latin-1 Supplement (Turkce o,u,c,I) */
-    0x0100, 0x017F,   /* Latin Extended-A (Turkce g, I noktali, s alttildi) */
+    0x0020, 0x00FF,
+    0x0100, 0x017F,
     0,
 };
 
@@ -83,60 +90,291 @@ static ImFont* font_add(ImGuiIO& io, const char* fn, float sz)
     return io.Fonts->AddFontFromFileTTF(p, sz, &fc, k_tr);
 }
 
+/* Stil renkleri yalniz sabit palette isaret eder. */
 static void set_colors()
 {
     ImVec4* c = ImGui::GetStyle().Colors;
-    c[ImGuiCol_Text]             = col::text;
-    c[ImGuiCol_TextDisabled]     = col::muted;
-    c[ImGuiCol_WindowBg]         = col::bg;
-    c[ImGuiCol_ChildBg]          = { col::bg.x, col::bg.y, col::bg.z, 0.f };
-    c[ImGuiCol_PopupBg]          = col::card;
-    c[ImGuiCol_Border]           = col::border;
-    c[ImGuiCol_FrameBg]          = col::sunken;
-    c[ImGuiCol_FrameBgHovered]   = col::hover;
-    c[ImGuiCol_FrameBgActive]    = col::hover;
-    c[ImGuiCol_Button]           = col::sunken;
-    c[ImGuiCol_ButtonHovered]    = col::hover;
-    c[ImGuiCol_ButtonActive]     = col::accentSoft;
-    c[ImGuiCol_Header]           = col::accentSoft;
-    c[ImGuiCol_HeaderHovered]    = col::hover;
-    c[ImGuiCol_HeaderActive]     = col::accentSoft;
-    c[ImGuiCol_CheckMark]        = col::accent;
-    c[ImGuiCol_SliderGrab]       = col::accent;
-    c[ImGuiCol_SliderGrabActive] = col::accentHi;
-    c[ImGuiCol_Separator]        = col::border;
-    c[ImGuiCol_ScrollbarBg]      = { col::rail.x, col::rail.y, col::rail.z, 0.f };
-    c[ImGuiCol_ScrollbarGrab]    = { col::text.x, col::text.y, col::text.z, 0.14f };
-    c[ImGuiCol_ScrollbarGrabHovered] = { col::text.x, col::text.y, col::text.z, 0.24f };
-    c[ImGuiCol_ScrollbarGrabActive]  = { col::accent.x, col::accent.y, col::accent.z, 0.5f };
-    c[ImGuiCol_ResizeGrip]       = { col::bg.x, col::bg.y, col::bg.z, 0.f };
-    c[ImGuiCol_TitleBg]          = col::bg;
-    c[ImGuiCol_TitleBgActive]    = col::bg;
-    c[ImGuiCol_MenuBarBg]        = col::rail;
-    c[ImGuiCol_ModalWindowDimBg] = { col::bg.x, col::bg.y, col::bg.z, 0.55f };
-    c[ImGuiCol_PlotHistogram]    = col::accent;
-    c[ImGuiCol_DragDropTarget]   = col::accent;
-    /* NavEnableKeyboard acik: ImGui'nin varsayilan odak imleci mavi
-       (imgui_draw.cpp StyleColorsDark: 0.26,0.59,0.98,1) - "varsayilan
-       ImGui gorunmez" kabulunu ihlal eder + bizim col::text halkamizla
-       cift cizim olur. Saydam yapildi; halkayi biz ciziyoruz. */
-    c[ImGuiCol_NavCursor]        = col::clear;
-    /* tab (1.93: TabActive -> TabSelected) */
-    c[ImGuiCol_Tab]               = col::sunken;
-    c[ImGuiCol_TabHovered]        = col::hover;
-    c[ImGuiCol_TabSelected]       = col::accentSoft;
-    c[ImGuiCol_TabSelectedOverline] = col::accent;
-    c[ImGuiCol_TabDimmed]         = col::rail;
-    c[ImGuiCol_TabDimmedSelected] = col::sunken;
+    c[ImGuiCol_Text]                 = col::text;
+    c[ImGuiCol_TextDisabled]         = col::muted;
+    c[ImGuiCol_WindowBg]             = col::bg;
+    c[ImGuiCol_ChildBg]              = col::clear;
+    c[ImGuiCol_PopupBg]              = col::card;
+    c[ImGuiCol_Border]               = col::border;
+    c[ImGuiCol_BorderShadow]         = col::clear;
+    c[ImGuiCol_FrameBg]              = col::card;
+    c[ImGuiCol_FrameBgHovered]       = col::panel;
+    c[ImGuiCol_FrameBgActive]        = col::panel;
+    c[ImGuiCol_Button]               = col::panel;
+    c[ImGuiCol_ButtonHovered]        = col::accentDim;
+    c[ImGuiCol_ButtonActive]         = col::accentDim;
+    c[ImGuiCol_Header]               = col::accentDim;
+    c[ImGuiCol_HeaderHovered]        = col::panel;
+    c[ImGuiCol_HeaderActive]         = col::accentDim;
+    c[ImGuiCol_CheckMark]            = col::accent;
+    c[ImGuiCol_SliderGrab]           = col::accent;
+    c[ImGuiCol_SliderGrabActive]     = col::accent;
+    c[ImGuiCol_Separator]            = col::border;
+    c[ImGuiCol_ScrollbarBg]          = col::clear;
+    c[ImGuiCol_ScrollbarGrab]        = col::scroll;
+    c[ImGuiCol_ScrollbarGrabHovered] = col::scrollH;
+    c[ImGuiCol_ScrollbarGrabActive]  = { col::accent.x, col::accent.y, col::accent.z, 0.55f };
+    c[ImGuiCol_ResizeGrip]           = col::clear;
+    c[ImGuiCol_TitleBg]              = col::bg;
+    c[ImGuiCol_TitleBgActive]        = col::bg;
+    c[ImGuiCol_MenuBarBg]            = col::panel;
+    c[ImGuiCol_ModalWindowDimBg]     = col::dim;
+    c[ImGuiCol_PlotHistogram]        = col::accent;
+    c[ImGuiCol_DragDropTarget]       = col::accent;
+    c[ImGuiCol_NavCursor]            = col::clear;
+    c[ImGuiCol_Tab]                  = col::panel;
+    c[ImGuiCol_TabHovered]           = col::accentDim;
+    c[ImGuiCol_TabSelected]          = col::accentDim;
+    c[ImGuiCol_TabSelectedOverline]  = col::accent;
+    c[ImGuiCol_TabDimmed]            = col::card;
+    c[ImGuiCol_TabDimmedSelected]    = col::panel;
+}
+
+static const char* UI_CFG_PATH = "C:\\zula\\ui_cfg.ini";
+
+static int bi(bool v) { return v ? 1 : 0; }
+
+static const char* palNameTr[7] = { "Vurgu", "Basarili", "Uyari", "Dusman", "Takim", "Metin", "Soluk" };
+static const char* palNameEn[7] = { "Accent", "Success", "Warning", "Enemy", "Team", "Text", "Muted" };
+
+const ImVec4& palette_color(int idx)
+{
+    static const ImVec4 enemy = { 0xEF / 255.f, 0x44 / 255.f, 0x44 / 255.f, 1.f };
+    if (idx < 0 || idx > 6) idx = 0;
+    switch (idx) {
+    case 1: return ui::col::ok;
+    case 2: return ui::col::warn;
+    case 3: return enemy;
+    case 4: return ui::col::ok;
+    case 5: return ui::col::text;
+    case 6: return ui::col::muted;
+    default: return ui::col::accent;
+    }
+}
+
+const char* palette_color_name(int idx, int lang)
+{
+    if (idx < 0 || idx > 6) idx = 0;
+    return lang ? palNameEn[idx] : palNameTr[idx];
+}
+
+void ui_cfg_save()
+{
+    std::ofstream f(UI_CFG_PATH, std::ios::trunc);
+    if (!f) return;
+    f << "box=" << bi(cfg.box) << "\n"
+      << "nm=" << bi(cfg.nm) << "\n"
+      << "dist=" << bi(cfg.dist) << "\n"
+      << "hpBar=" << bi(cfg.hpBar) << "\n"
+      << "teamColor=" << bi(cfg.teamColor) << "\n"
+      << "snapline=" << bi(cfg.snapline) << "\n"
+      << "fill=" << bi(cfg.fill) << "\n"
+      << "chamfer=" << bi(cfg.chamfer) << "\n"
+      << "snapPos=" << cfg.snapPos << "\n"
+      << "weaponName=" << bi(cfg.weaponName) << "\n"
+      << "visFade=" << bi(cfg.visFade) << "\n"
+      << "filtEnemy=" << bi(cfg.filtEnemy) << "\n"
+      << "filtTeam=" << bi(cfg.filtTeam) << "\n"
+      << "filtSelf=" << bi(cfg.filtSelf) << "\n"
+      << "maxDistM=" << cfg.maxDistM << "\n"
+      << "fontScale=" << cfg.fontScale << "\n"
+      << "thick=" << cfg.thick << "\n"
+      << "boxH=" << cfg.boxH << "\n"
+      << "boxRatio=" << cfg.boxRatio << "\n"
+      << "boxAuto=" << bi(cfg.boxAuto) << "\n"
+      << "avatar=" << bi(cfg.avatar) << "\n"
+      << "avatarPath=" << cfg.avatarPath << "\n"
+      << "avatarSize=" << cfg.avatarSize << "\n"
+      << "offscreenArrow=" << bi(cfg.offscreenArrow) << "\n"
+      << "behindWall=" << bi(cfg.behindWall) << "\n"
+      << "colBox=" << cfg.colBox << "\n"
+      << "colName=" << cfg.colName << "\n"
+      << "colSnap=" << cfg.colSnap << "\n"
+      << "colHp=" << cfg.colHp << "\n"
+      << "flags=" << bi(cfg.flags) << "\n"
+      << "aimKeyMode=" << cfg.aimKeyMode << "\n"
+      << "aimPoint=" << cfg.aimPoint << "\n"
+      << "aimFovPx=" << cfg.aimFovPx << "\n"
+      << "aimFovCircle=" << bi(cfg.aimFovCircle) << "\n"
+      << "aimSmoothVal=" << cfg.aimSmoothVal << "\n"
+      << "aimMaxDist=" << cfg.aimMaxDist << "\n"
+      << "aimTarget=" << cfg.aimTarget << "\n"
+      << "aimVis=" << bi(cfg.aimVis) << "\n"
+      << "aimShake=" << cfg.aimShake << "\n"
+      << "aimCurve=" << bi(cfg.aimCurve) << "\n"
+      << "fpsHud=" << bi(cfg.fpsHud) << "\n"
+      << "crosshair=" << bi(cfg.crosshair) << "\n"
+      << "crossStyle=" << cfg.crossStyle << "\n"
+      << "recoilPatch=" << bi(cfg.recoilPatch) << "\n"
+      << "spreadPatch=" << bi(cfg.spreadPatch) << "\n"
+      << "menuAnim=" << bi(cfg.menuAnim) << "\n"
+      << "hideEspMenu=" << bi(cfg.hideEspMenu) << "\n"
+      << "skinModel=" << bi(cfg.skinModel) << "\n"
+      << "skinKnife=" << bi(cfg.skinKnife) << "\n"
+      << "skinWeapon=" << bi(cfg.skinWeapon) << "\n"
+      << "skinModelIdx=" << cfg.skinModelIdx << "\n"
+      << "skinKnifeIdx=" << cfg.skinKnifeIdx << "\n"
+      << "skinWeaponIdx=" << cfg.skinWeaponIdx << "\n"
+      << "maxTargets=" << cfg.maxTargets << "\n"
+      << "crossLen=" << cfg.crossLen << "\n"
+      << "crossGap=" << cfg.crossGap << "\n"
+      << "textShadow=" << bi(cfg.textShadow) << "\n"
+      << "statusBar=" << bi(cfg.statusBar) << "\n"
+      << "keyHints=" << bi(cfg.keyHints) << "\n"
+      << "dimBg=" << cfg.dimBg << "\n"
+      << "dpiScale=" << cfg.dpiScale << "\n"
+      << "lang=" << cfg.lang << "\n";
+}
+
+void ui_cfg_load()
+{
+    std::ifstream f(UI_CFG_PATH);
+    if (!f) return;
+    std::string line;
+    while (std::getline(f, line)) {
+        size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        std::string k = line.substr(0, eq);
+        std::string v = line.substr(eq + 1);
+        std::istringstream is(v);
+        int t = 0;
+        if (k == "box") { is >> t; cfg.box = (t != 0); }
+        else if (k == "nm") { is >> t; cfg.nm = (t != 0); }
+        else if (k == "dist") { is >> t; cfg.dist = (t != 0); }
+        else if (k == "hpBar") { is >> t; cfg.hpBar = (t != 0); }
+        else if (k == "teamColor") { is >> t; cfg.teamColor = (t != 0); }
+        else if (k == "snapline") { is >> t; cfg.snapline = (t != 0); }
+        else if (k == "fill") { is >> t; cfg.fill = (t != 0); }
+        else if (k == "chamfer") { is >> t; cfg.chamfer = (t != 0); }
+        else if (k == "snapPos") { is >> cfg.snapPos; }
+        else if (k == "weaponName") { is >> t; cfg.weaponName = (t != 0); }
+        else if (k == "visFade") { is >> t; cfg.visFade = (t != 0); }
+        else if (k == "filtEnemy") { is >> t; cfg.filtEnemy = (t != 0); }
+        else if (k == "filtTeam") { is >> t; cfg.filtTeam = (t != 0); }
+        else if (k == "filtSelf") { is >> t; cfg.filtSelf = (t != 0); }
+        else if (k == "maxDistM") { is >> cfg.maxDistM; }
+        else if (k == "fontScale") { is >> cfg.fontScale; }
+        else if (k == "thick") { is >> cfg.thick; }
+        else if (k == "boxH") { is >> cfg.boxH; }
+        else if (k == "boxRatio") { is >> cfg.boxRatio; }
+        else if (k == "boxAuto") { is >> t; cfg.boxAuto = (t != 0); }
+        else if (k == "avatar") { is >> t; cfg.avatar = (t != 0); }
+        else if (k == "avatarPath") {
+            std::string p = v;
+            while (!p.empty() && (p.back() == '\r' || p.back() == '\n')) p.pop_back();
+            if (p.empty()) p = "C:\\zula\\avatar.png";
+            strncpy(cfg.avatarPath, p.c_str(), sizeof(cfg.avatarPath) - 1);
+            cfg.avatarPath[sizeof(cfg.avatarPath) - 1] = 0;
+        }
+        else if (k == "avatarSize") { is >> cfg.avatarSize; }
+        else if (k == "offscreenArrow") { is >> t; cfg.offscreenArrow = (t != 0); }
+        else if (k == "behindWall") { is >> t; cfg.behindWall = (t != 0); }
+        else if (k == "colBox") { is >> cfg.colBox; }
+        else if (k == "colName") { is >> cfg.colName; }
+        else if (k == "colSnap") { is >> cfg.colSnap; }
+        else if (k == "colHp") { is >> cfg.colHp; }
+        else if (k == "flags") { is >> t; cfg.flags = (t != 0); }
+        else if (k == "aimKeyMode") { is >> cfg.aimKeyMode; }
+        else if (k == "aimPoint") { is >> cfg.aimPoint; }
+        else if (k == "aimFovPx") { is >> cfg.aimFovPx; }
+        else if (k == "aimFovCircle") { is >> t; cfg.aimFovCircle = (t != 0); }
+        else if (k == "aimSmoothVal") { is >> cfg.aimSmoothVal; }
+        else if (k == "aimMaxDist") { is >> cfg.aimMaxDist; }
+        else if (k == "aimTarget") { is >> cfg.aimTarget; }
+        else if (k == "aimVis") { is >> t; cfg.aimVis = (t != 0); }
+        else if (k == "aimShake") { is >> cfg.aimShake; }
+        else if (k == "aimCurve") { is >> t; cfg.aimCurve = (t != 0); }
+        else if (k == "fpsHud") { is >> t; cfg.fpsHud = (t != 0); }
+        else if (k == "crosshair") { is >> t; cfg.crosshair = (t != 0); }
+        else if (k == "crossStyle") { is >> cfg.crossStyle; }
+        else if (k == "recoilPatch") { is >> t; cfg.recoilPatch = (t != 0); }
+        else if (k == "spreadPatch") { is >> t; cfg.spreadPatch = (t != 0); }
+        else if (k == "menuAnim") { is >> t; cfg.menuAnim = (t != 0); }
+        else if (k == "hideEspMenu") { is >> t; cfg.hideEspMenu = (t != 0); }
+        else if (k == "skinModel") { is >> t; cfg.skinModel = (t != 0); }
+        else if (k == "skinKnife") { is >> t; cfg.skinKnife = (t != 0); }
+        else if (k == "skinWeapon") { is >> t; cfg.skinWeapon = (t != 0); }
+        else if (k == "skinModelIdx") { is >> cfg.skinModelIdx; }
+        else if (k == "skinKnifeIdx") { is >> cfg.skinKnifeIdx; }
+        else if (k == "skinWeaponIdx") { is >> cfg.skinWeaponIdx; }
+        else if (k == "maxTargets") { is >> cfg.maxTargets; }
+        else if (k == "crossLen") { is >> cfg.crossLen; }
+        else if (k == "crossGap") { is >> cfg.crossGap; }
+        else if (k == "textShadow") { is >> t; cfg.textShadow = (t != 0); }
+        else if (k == "statusBar") { is >> t; cfg.statusBar = (t != 0); }
+        else if (k == "keyHints") { is >> t; cfg.keyHints = (t != 0); }
+        else if (k == "dimBg") { is >> cfg.dimBg; }
+        else if (k == "dpiScale") { is >> cfg.dpiScale; }
+        else if (k == "lang") { is >> cfg.lang; }
+    }
+    if (cfg.maxDistM < 50.f) cfg.maxDistM = 50.f;
+    if (cfg.maxDistM > 500.f) cfg.maxDistM = 500.f;
+    if (cfg.fontScale < 80.f) cfg.fontScale = 80.f;
+    if (cfg.fontScale > 160.f) cfg.fontScale = 160.f;
+    if (cfg.thick < 1.f) cfg.thick = 1.f;
+    if (cfg.thick > 6.f) cfg.thick = 6.f;
+    if (!isfinite(cfg.boxH)) cfg.boxH = 210.f;
+    if (cfg.boxH < 120.f) cfg.boxH = 120.f;
+    if (cfg.boxH > 400.f) cfg.boxH = 400.f;
+    if (!isfinite(cfg.boxRatio)) cfg.boxRatio = 0.42f;
+    if (cfg.boxRatio < 0.30f) cfg.boxRatio = 0.30f;
+    if (cfg.boxRatio > 0.60f) cfg.boxRatio = 0.60f;
+    if (!isfinite(cfg.avatarSize)) cfg.avatarSize = 28.f;
+    if (cfg.avatarSize < 16.f) cfg.avatarSize = 16.f;
+    if (cfg.avatarSize > 64.f) cfg.avatarSize = 64.f;
+    if (!cfg.avatarPath[0]) {
+        strncpy(cfg.avatarPath, "C:\\zula\\avatar.png", sizeof(cfg.avatarPath) - 1);
+        cfg.avatarPath[sizeof(cfg.avatarPath) - 1] = 0;
+    }
+    if (cfg.aimFovPx < 20.f) cfg.aimFovPx = 20.f;
+    if (cfg.aimFovPx > 400.f) cfg.aimFovPx = 400.f;
+    if (cfg.aimSmoothVal < 0.f) cfg.aimSmoothVal = 0.f;
+    if (cfg.aimSmoothVal > 100.f) cfg.aimSmoothVal = 100.f;
+    if (cfg.aimMaxDist < 50.f) cfg.aimMaxDist = 50.f;
+    if (cfg.aimMaxDist > 500.f) cfg.aimMaxDist = 500.f;
+    if (cfg.aimShake < 0.f) cfg.aimShake = 0.f;
+    if (cfg.aimShake > 10.f) cfg.aimShake = 10.f;
+    if (cfg.dpiScale < 80.f) cfg.dpiScale = 80.f;
+    if (cfg.dpiScale > 150.f) cfg.dpiScale = 150.f;
+    if (cfg.lang < 0 || cfg.lang > 1) cfg.lang = 0;
+    if (cfg.maxTargets < 1 || cfg.maxTargets > 64) cfg.maxTargets = 40;
+    if (cfg.snapPos < 0 || cfg.snapPos > 1) cfg.snapPos = 0;
+    if (cfg.aimKeyMode < 0 || cfg.aimKeyMode > 1) cfg.aimKeyMode = 0;
+    if (cfg.aimPoint < 0 || cfg.aimPoint > 2) cfg.aimPoint = 0;
+    if (cfg.aimTarget < 0 || cfg.aimTarget > 2) cfg.aimTarget = 0;
+    if (cfg.crossStyle < 0 || cfg.crossStyle > 1) cfg.crossStyle = 0;
+    if (cfg.colBox < 0 || cfg.colBox > 6) cfg.colBox = 0;
+    if (cfg.colName < 0 || cfg.colName > 6) cfg.colName = 0;
+    if (cfg.colSnap < 0 || cfg.colSnap > 6) cfg.colSnap = 0;
+    if (cfg.colHp < 0 || cfg.colHp > 6) cfg.colHp = 0;
+    cfg.espDist = cfg.maxDistM * 1000.f;
+}
+
+void ui_reset_defaults()
+{
+    Cfg fresh;
+    unsigned int menuk = cfg.menuKey;
+    unsigned int lang = cfg.lang;
+    unsigned int dpi = (unsigned int)cfg.dpiScale;
+    (void)menuk; (void)lang; (void)dpi;
+    cfg = fresh;
+    cfg.menuKey = VK_INSERT;
+    cfg_save();
+    ui_cfg_save();
 }
 
 void ui_init()
 {
     ImGuiIO& io = ImGui::GetIO();
-    io.IniFilename = nullptr;      /* imgui.ini oyunun CWD'sine YAZILMAZ */
-    /* Tab/ok tuslari odak tassin (spec: odak durumu). NavCursor rengi
-       set_colors() icinde col::clear (bizim halkamiz gorunur). */
+    io.IniFilename = nullptr;
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+
+    ui_cfg_load();
+    ui_cfg_save();   /* H5: 12 anahtar ilk acilista da dosyaya yazilir */
 
     const bool hasReg = font_exists("segoeui.ttf");
     const bool hasBld = font_exists("segoeuib.ttf");
@@ -145,7 +383,6 @@ void ui_init()
     if (!hasBld)
         Note("[-] [imgui] segoeuib.ttf yok - bold yerine duz agirlik");
 
-    /* Fonts[0] = varsayilan: her zaman bir sey eklenir (kabul: cokmez) */
     ImFont* def = hasReg ? font_add(io, "segoeui.ttf", 14.f) : nullptr;
     if (!def) def = io.Fonts->AddFontDefault();
 
@@ -163,9 +400,8 @@ void ui_init()
     f11b = get("segoeuib.ttf", "segoeui.ttf", 11.f, f11);
     f20  = get("segoeuib.ttf", "segoeui.ttf", 20.f, f14b);
 
-    Note("[imgui] font hazir (segoeui 20/14/13/11, 2 agirlik)");
+    Note("[imgui] T1 font hazir (segoeui 20/14/13/11)");
 
-    /* sabit olcek disi stil */
     ImGuiStyle& s = ImGui::GetStyle();
     s.WindowPadding     = { 0, 0 };
     s.FramePadding      = { 0, 0 };
@@ -173,35 +409,48 @@ void ui_init()
     s.ItemInnerSpacing  = { 0, 0 };
     s.FrameBorderSize   = 0.f;
     s.ChildBorderSize   = 0.f;
-    /* PopupBorderSize/ScrollbarSize frame_style'a tasinadi (px() ile) */
     s.SelectableTextAlign = { 0.f, 0.5f };
-    s.HoverDelayNormal  = 0.4f;      /* tooltip 400 ms */
+    s.HoverDelayNormal  = 0.4f;
     s.FontScaleDpi      = 1.f;
+    s.AntiAliasedLines  = true;
+    s.AntiAliasedFill   = true;
+    s.CircleTessellationMaxError = 0.20f;
+    s.CurveTessellationTol       = 0.60f;
 
     set_colors();
 }
 
-/* her karede: olcek + olcekle bagimli stil */
+/* her karede: S olcegi + olcekle bagimli stil. Tum olculer px()/S ile. */
 void frame_style()
 {
     float sh = ImGui::GetIO().DisplaySize.y;
     if (sh < 1.f) sh = 1080.f;
-    float v = (float)(int)((sh / 1080.f) + 0.5f);   /* round */
+    float v = (float)(int)((sh / 1080.f) + 0.5f);
     if (v < 0.85f) v = 0.85f;
     if (v > 1.5f)  v = 1.5f;
+    float dpi = cfg.dpiScale;
+    if (dpi < 80.f) dpi = 80.f;
+    if (dpi > 150.f) dpi = 150.f;
+    v *= dpi / 100.f;
+    if (v < 0.70f) v = 0.70f;
+    if (v > 1.80f) v = 1.80f;
     S = v;
 
     ImGuiStyle& s = ImGui::GetStyle();
-    s.FontScaleMain   = S;
-    s.WindowRounding  = px(14);
-    s.ChildRounding   = px(12);
-    s.FrameRounding   = px(6);
-    s.GrabRounding    = px(4);       /* 4-izgara yuvarlak (spec disi olcum -> en yakin adim) */
-    s.ScrollbarRounding = px(4);     /* 4-izgara yuvarlak */
-    s.PopupRounding   = px(12);      /* popup = kart yuvarlagi */
-    s.WindowBorderSize = px(1);
-    s.PopupBorderSize  = px(1);
-    s.ScrollbarSize    = px(6);
+    s.FontScaleMain      = S;
+    s.WindowPadding      = { 0, 0 };
+    s.FramePadding       = { 0, 0 };
+    s.ItemSpacing        = { 0, 0 };
+    s.ItemInnerSpacing   = { 0, 0 };
+    s.WindowRounding     = px(14);
+    s.ChildRounding      = px(12);
+    s.FrameRounding      = px(6);
+    s.GrabRounding       = px(4);
+    s.ScrollbarRounding  = px(4);
+    s.PopupRounding      = px(12);
+    s.WindowBorderSize   = px(1);
+    s.PopupBorderSize    = px(1);
+    s.ScrollbarSize      = px(6);
 }
 
 } /* namespace ui */

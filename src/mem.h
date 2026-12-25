@@ -14,6 +14,8 @@ uint64_t mem_module(uint64_t pid, const wchar_t* name);
 bool     mem_read(uint64_t pid, uint64_t addr, void* buf, size_t n);
 bool     mem_write(uint64_t pid, uint64_t addr, const void* buf, size_t n);
 uint32_t mem_read32(uint64_t pid, uint64_t addr, bool* ok);
+bool     mem_read_float(uint64_t pid, uint64_t addr, float* value, bool* ok);
+bool     mem_write32(uint64_t pid, uint64_t addr, uint32_t value, bool* ok);
 
 /* IOCTL read sayaci (fps maliyet kaniti): mem_read basinda artar */
 uint32_t mem_reads(void);
@@ -21,13 +23,13 @@ uint32_t mem_reads(void);
 /* ---- Off: resolve sonucu (18) ---- */
 struct Zoff {
     uint64_t base;         /* acknex.dll */
-    uint64_t engineVars;   /* base + 0x243578 */
+    uint64_t engineVars;   /* base + 0x251770 */
     uint64_t camera;       /* EV+0x918 degeri (pointer) */
     uint64_t me;           /* EV+0x928 */
     uint64_t player;       /* EV+0x9B4 */
     uint64_t matView;      /* EV+0xA04 */
     uint64_t matProj;      /* EV+0xA0C */
-    uint64_t viewAnchor;   /* *(base+0x271E6C) - aktif view (FAZ 6) */
+    uint64_t viewAnchor;   /* *(base+0x27FFB8) - aktif view (FAZ 6) */
     int      fields;       /* basarili okunan alan sayisi (0..5) */
     bool     verOk;        /* acknex_ver uyumlu */
     bool     ok;           /* resolve tamam + verOk */
@@ -50,3 +52,9 @@ void ctl_entities(int n);
    INSERT oyun odaliyken enjekte girdi BE tarafindan yutulabilir -
    halka bu durumda alternatif kanal. */
 bool ctl_take_menu(void);
+
+/* UI istekleri (Sistem sayfasi butonlari): ZF_REQ_RESCAN / ZF_REQ_EJECT
+   bitlerini yazar; overlay dongusu ctl_take_req(mask) ile tuketir. */
+void     ctl_req_rescan(void);
+void     ctl_req_eject(void);
+uint32_t ctl_take_req(uint32_t mask);

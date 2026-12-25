@@ -1,0 +1,180 @@
+static void fazd05f(void)
+{
+    if (g_d05fdone) return;
+    if (!g_d05aLogged || !g_d05ArtisOk) return;
+    if (!g_c2done) return;
+    const char* B = g_d05Build[0] ? g_d05Build : "?";
+    uint8_t* base = (uint8_t*)GetModuleHandleA("acknex.dll");
+    if (!base) { Note("[D05f] F1_FAIL base=NOREAD gate=GECMEDI"); g_d05fdone=true; return; }
+
+    /* ENGINE_VARS = acknex_base + 0x243578; camera +0x918, player +0x9B4 */
+    uint32_t camPtr = rd32(base + 0x243E90);
+    uint32_t plrPtr = rd32(base + 0x243F2C);
+    uint32_t viewAnchor = rd32(base + 0x271E6C);
+    uint32_t matVptr = rd32(base + 0x243F7C);
+
+    auto readPos10 = [&](uint32_t ptr, int32_t out[3])->bool {
+        out[0]=out[1]=out[2]=0;
+        if (!ptr) return false;
+        bool ok=true;
+        __try { memcpy(out, (void*)((uint8_t*)(uintptr_t)ptr + 0x10), 12); }
+        __except(EXCEPTION_EXECUTE_HANDLER) { ok=false; }
+        return ok;
+    };
+    auto isSentI = [&](int32_t v)->bool { return v == (int32_t)0x80000000; };
+    auto isSentF = [&](float v)->bool { return (!is_finite_f(v)) || (v <= -2000000.0f); };
+    auto f3 = [&](const float v[3], char* o, size_t n){ _snprintf_s(o,n,_TRUNCATE,"(%.2f,%.2f,%.2f)",(double)v[0],(double)v[1],(double)v[2]); };
+    auto i3 = [&](const int32_t v[3], char* o, size_t n){ _snprintf_s(o,n,_TRUNCATE,"(%ld,%ld,%ld)",(long)v[0],(long)v[1],(long)v[2]); };
+
+    int32_t camI[3]={0,0,0}, plrI[3]={0,0,0};
+    bool camOk=readPos10(camPtr,camI), plrOk=readPos10(plrPtr,plrI);
+    bool camSent = camOk && (isSentI(camI[0])||isSentI(camI[1])||isSentI(camI[2]));
+    bool plrSent = plrOk && (isSentI(plrI[0])||isSentI(plrI[1])||isSentI(plrI[2]));
+    float camP[3]={0,0,0}, plrP[3]={0,0,0};
+    if (camOk) for(int k=0;k<3;k++) camP[k]=(float)camI[k]/1024.f;
+    if (plrOk) for(int k=0;k<3;k++) plrP[k]=(float)plrI[k]/1024.f;
+
+    float CAM[3]={0,0,0}; const char* secim="yok";
+    if (camOk && !camSent) { memcpy(CAM,camP,12); secim="camera"; }
+    else if (plrOk && !plrSent) { memcpy(CAM,plrP,12); secim="player"; }
+
+    Mat4 V={}; bool vOk = mat4_read(matVptr,V);
+    float tvec[3]={0,0,0}, camA[3]={0,0,0};
+    if (vOk) { tvec[0]=V.m[12]; tvec[1]=V.m[13]; tvec[2]=V.m[14]; cam_from_view_row(V,camA); }
+    float kontrolDist=3.402823466e+38f; const char* kontrol="yok";
+    if (secim[0]!='y') {
+        auto dist3=[&](const float a[3],const float b[3])->float{ float dx=a[0]-b[0],dy=a[1]-b[1],dz=a[2]-b[2]; return sqrtf(dx*dx+dy*dy+dz*dz); };
+        float dt=dist3(CAM,tvec), da=dist3(CAM,camA);
+        kontrolDist = (dt<=da)?dt:da; kontrol = (dt<=da)?"t":"camA";
+        Note("[D05f][build %s] KONTROL %s dist=%.2f (t_dist=%.2f camA_dist=%.2f)", B, kontrol, kontrolDist, dt, da);
+    }
+    char sCam[64],sPlr[64],sT[64],sA[64],sC[64];
+    i3(camI,sCam,sizeof(sCam)); i3(plrI,sPlr,sizeof(sPlr)); f3(tvec,sT,sizeof(sT)); f3(camA,sA,sizeof(sA)); f3(CAM,sC,sizeof(sC));
+    Note("[D05f] F1 cam_ptr=0x%08X cam_pos=%s plr_pos=%s t=%s camA=%s secim=%s", (unsigned)camPtr, sCam, sPlr, sT, sA, secim);
+    if (secim[0]=='y') {
+        Note("[D05f] F1_FAIL camOk=%d camSent=%d plrOk=%d plrSent=%d gate=GECMEDI",(int)camOk,(int)camSent,(int)plrOk,(int)plrSent);
+        g_d05fdone=true; return;
+    }
+
+    /* ===== F2 ===== */
+    int32_t panI=0,tiltI=0; bool ptOk=false;
+    if (viewAnchor) { __try { memcpy(&panI,(void*)((uint8_t*)(uintptr_t)viewAnchor+0x34),4); memcpy(&tiltI,(void*)((uint8_t*)(uintptr_t)viewAnchor+0x38),4); ptOk=true; } __except(EXCEPTION_EXECUTE_HANDLER){ ptOk=false; } }
+    float ortYon[3]={0,0,0}; int yonN=0;
+    for (int i=0;i<g_candN && i<64;i++) {
+        FazcCand& c=g_cands[i];
+        if (isSentF(c.tx)||isSentF(c.ty)||isSentF(c.tz)) continue;
+        float dx=c.tx-CAM[0], dy=c.ty-CAM[1], dz=c.tz-CAM[2];
+        float L=sqrtf(dx*dx+dy*dy+dz*dz); if (!(L>0.01f)||!is_finite_f(L)) continue;
+        ortYon[0]+=dx/L; ortYon[1]+=dy/L; ortYon[2]+=dz/L; yonN++;
+    }
+    if (yonN>0) for(int k=0;k<3;k++) ortYon[k]/=(float)yonN;
+    float oL=sqrtf(ortYon[0]*ortYon[0]+ortYon[1]*ortYon[1]+ortYon[2]*ortYon[2]);
+    bool ortOk = (oL>0.001f)&&is_finite_f(oL);
+    if (ortOk) for(int k=0;k<3;k++) ortYon[k]/=oL;
+    else { ortYon[0]=0;ortYon[1]=1;ortYon[2]=0; }
+
+    const float D2R=0.0174532925f;
+    auto fwdFrom=[&](float p,float q,float out[3]){ float cp=cosf(p),sp=sinf(p),cq=cosf(q),sq=sinf(q); out[0]=cp*cq; out[1]=sp*cq; out[2]=sq; };
+    auto angDeg=[&](const float a[3],const float b[3])->float{
+        float d=a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
+        if(d>1.f)d=1.f; if(d<-1.f)d=-1.f; return acosf(d)*57.2957795f;
+    };
+    float radAng=3.402823466e+38f, degAng=3.402823466e+38f; int radSign=1, degSign=1;
+    float fRad[3],fDeg[3];
+    if (ptOk) {
+        float pr=(float)panI/1024.f, tr=(float)tiltI/1024.f;
+        float pd=pr*D2R, td=tr*D2R;
+        for(int sg=0;sg<2;sg++){
+            int s=(sg==0)?1:-1;
+            fwdFrom(pr, tr*(float)s, fRad); float a=angDeg(fRad,ortYon);
+            if(a<radAng){ radAng=a; radSign=s; }
+            fwdFrom(pd, td*(float)s, fDeg); float b=angDeg(fDeg,ortYon);
+            if(b<degAng){ degAng=b; degSign=s; }
+        }
+    }
+    const char* birim = (degAng<=radAng)?"deg":"rad";
+    int selSign = (degAng<=radAng)?degSign:radSign;
+    char sOrt[64]; f3(ortYon,sOrt,sizeof(sOrt));
+    Note("[D05f] F2 ort_yon=%s n=%d panTilt=(%ld,%ld) rad_ang=%.2f deg_ang=%.2f isaret=%+d secilen=%s", sOrt, yonN, (long)panI,(long)tiltI, radAng, degAng, selSign, birim);
+
+    /* ===== F3 ===== */
+    float panSel=(float)panI/1024.f, tiltSel=(float)tiltI/1024.f;
+    if (birim[0]=='d') { panSel*=D2R; tiltSel*=D2R; }
+    tiltSel *= (float)selSign;
+    float FWD[3]; fwdFrom(panSel,tiltSel,FWD);
+    float upRef[3]={0,0,1};
+    float RIGHT[3] = { upRef[1]*FWD[2]-upRef[2]*FWD[1], upRef[2]*FWD[0]-upRef[0]*FWD[2], upRef[0]*FWD[1]-upRef[1]*FWD[0] };
+    float rL=sqrtf(RIGHT[0]*RIGHT[0]+RIGHT[1]*RIGHT[1]+RIGHT[2]*RIGHT[2]);
+    if(rL>0.0001f) for(int k=0;k<3;k++) RIGHT[k]/=rL; else { RIGHT[0]=1;RIGHT[1]=0;RIGHT[2]=0; }
+    float UP[3] = { FWD[1]*RIGHT[2]-FWD[2]*RIGHT[1], FWD[2]*RIGHT[0]-FWD[0]*RIGHT[2], FWD[0]*RIGHT[1]-FWD[1]*RIGHT[0] };
+    float uL=sqrtf(UP[0]*UP[0]+UP[1]*UP[1]+UP[2]*UP[2]);
+    if(uL>0.0001f) for(int k=0;k<3;k++) UP[k]/=uL;
+
+    int32_t fovRaw=0; bool fovOk=false;
+    if (viewAnchor) { __try { memcpy(&fovRaw,(void*)((uint8_t*)(uintptr_t)viewAnchor+0x48),4); fovOk=true; } __except(EXCEPTION_EXECUTE_HANDLER){ fovOk=false; } }
+    float fovRad=1.57079632679f; const char* fovSrc="fallback90";
+    if (fovOk && !isSentI(fovRaw)) {
+        float fr=(float)fovRaw/1024.f;
+        if (fr>0.05f && fr<3.0f) { fovRad=fr; fovSrc="view+0x48/1024"; }
+    }
+    D3DVIEWPORT9 vp={}; bool vpOk=false;
+    if (g_dev9) { __try { vpOk=SUCCEEDED(g_dev9->GetViewport(&vp)); } __except(EXCEPTION_EXECUTE_HANDLER){ vpOk=false; } }
+    float W=(float)vp.Width, H=(float)vp.Height;
+    float aspect=(H>0.f)?(W/H):1.f;
+    float f=1.f/tanf(fovRad*0.5f);
+    char sFwd[64],sRight[64],sUp[64]; f3(FWD,sFwd,sizeof(sFwd)); f3(RIGHT,sRight,sizeof(sRight)); f3(UP,sUp,sizeof(sUp));
+    Note("[D05f] F3 fov_raw=%ld fov_rad=%.6f kaynak=%s W=%.0f H=%.0f aspect=%.4f f=%.4f fwd=%s right=%s up=%s", (long)fovRaw, fovRad, fovSrc, W,H,aspect,f, sFwd,sRight,sUp);
+    Note("[D05f] F3 fov_raw=%ld fov_rad=%.6f W=%.0f H=%.0f aspect=%.4f", (long)fovRaw, fovRad, W,H, aspect);
+
+    auto proj = [&](const float p[3],float* sx,float* sy,float* vz)->bool{
+        float dx=p[0]-CAM[0], dy=p[1]-CAM[1], dz=p[2]-CAM[2];
+        float vx=dx*RIGHT[0]+dy*RIGHT[1]+dz*RIGHT[2];
+        float vy=dx*UP[0]+dy*UP[1]+dz*UP[2];
+        float vz2=dx*FWD[0]+dy*FWD[1]+dz*FWD[2];
+        *vz=vz2;
+        if (!(vz2>0.1f)||!is_finite_f(vz2)) return false;
+        float ndcx=vx*f/aspect/vz2, ndcy=vy*f/vz2;
+        *sx=(ndcx*0.5f+0.5f)*W+(float)vp.X;
+        *sy=(-ndcy*0.5f+0.5f)*H+(float)vp.Y;
+        return is_finite_f(*sx)&&is_finite_f(*sy);
+    };
+    float cxp=(float)vp.X+W*0.5f, cyp=(float)vp.Y+H*0.5f;
+    float msx,msy,mvz, fsx,fsy,fvz, rsx,rsy,rvz, usx,usy,uvz;
+    bool mOk=proj(CAM,&msx,&msy,&mvz);
+    float tp[3]={CAM[0]+FWD[0]*500.f, CAM[1]+FWD[1]*500.f, CAM[2]+FWD[2]*500.f};
+    bool fOk=proj(tp,&fsx,&fsy,&fvz);
+    float rp[3]={CAM[0]+RIGHT[0]*300.f, CAM[1]+RIGHT[1]*300.f, CAM[2]+RIGHT[2]*300.f};
+    bool rOk=proj(rp,&rsx,&rsy,&rvz);
+    float up[3]={CAM[0]+UP[0]*300.f, CAM[1]+UP[1]*300.f, CAM[2]+UP[2]*300.f};
+    bool uOk=proj(up,&usx,&usy,&uvz);
+    float mdx=mOk?(msx-cxp):99999.f, mdy=mOk?(msy-cyp):99999.f;
+    float fdx=fOk?(fsx-cxp):99999.f, fdy=fOk?(fsy-cyp):99999.f;
+    bool rightOk=rOk&&mOk&&(rsx>msx+1.f), upOk=uOk&&mOk&&(usy<msy-1.f);
+    Note("[D05f][build %s] F4 dokunur merkez=(%.2f,%.2f) fwd=(%.2f,%.2f) right=(%.2f,%.2f) up=(%.2f,%.2f)", B, msx,msy,fsx,fsy,rsx,rsy,usx,usy);
+
+    /* ===== F4 adaylar ===== */
+    int gecen=0; double sumRatio=0; float avgRatio=0; int sica=0;
+    for (int i=0;i<g_candN && i<64;i++) {
+        FazcCand& c=g_cands[i];
+        if (isSentF(c.tx)||isSentF(c.ty)||isSentF(c.tz)) continue;
+        float p[3]={c.tx,c.ty,c.tz}; float sx,sy,vz;
+        if(!proj(p,&sx,&sy,&vz)) continue;
+        if (vpOk && sx>=(float)vp.X && sx<=(float)vp.X+W && sy>=(float)vp.Y && sy<=(float)vp.Y+H) gecen++;
+        if (!is_finite_f(sx)||!is_finite_f(sy)||fabsf(sx)>1000000.f||fabsf(sy)>1000000.f) sica++;
+        float dx=c.tx-CAM[0],dy=c.ty-CAM[1],dz=c.tz-CAM[2];
+        float dist=sqrtf(dx*dx+dy*dy+dz*dz);
+        if(dist>0.01f&&is_finite_f(dist)) sumRatio+=dist/vz;
+    }
+    if (gecen>0) avgRatio=(float)(sumRatio/(double)gecen);
+    bool gate = mOk&&fOk&&rightOk&&upOk && (fabsf(mdx)<5.f)&&(fabsf(mdy)<5.f)&&(fabsf(fdx)<5.f)&&(fabsf(fdy)<5.f)
+             && (gecen>0) && (avgRatio>=0.80f&&avgRatio<=1.25f) && (sica==0);
+    Note("[D05f] F4 merkez_dx=%.2f dy=%.2f fwd_dx=%.2f right_ok=%d up_ok=%d gecen=%d avg=%.4f sica=%d gate=%s", mdx,mdy,fdx,(int)rightOk,(int)upOk,gecen,avgRatio,sica,gate?"GECTI":"GECMEDI");
+
+    /* ===== F5 (bilgi) ===== */
+    void* f5ret=nullptr; int32_t f5scr[3]={0,0,0};
+    __try { Vec3* r=g_vec_to_screen((Vec3*)camI,(Vec3*)f5scr); f5ret=(void*)r; } __except(EXCEPTION_EXECUTE_HANDLER){ f5ret=nullptr; }
+    char s5[64]; i3(f5scr,s5,sizeof(s5));
+    Note("[D05f] F5 ret=%p scr=%s (F5 karara katilmaz)", f5ret, s5);
+    Note("[D05f] SONUC secim=%s kontrol=%s fov=%s gate=%s", secim, kontrol, fovSrc, gate?"GECTI":"GECMEDI");
+    g_d05fdone=true;
+}

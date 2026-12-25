@@ -228,11 +228,18 @@ oznitelikler kapali kalir.
 *** ACKNEX A8 COZUM YOLU (Asama 0+1 TAMAM, belge: docs/acknex_anchors.md) ***
 - Surum: acknex 8.4.6.1 "A8 Engine" (Gamestudio), x86/PE32 -> WOW64 ana yol.
 - Zula.exe acknex'ten yalniz `engine_open` import ediyor (Themida korumali).
-- ENGINE_VARS: acknex_base + 0x243578, boyut 0xAF4, .data icinde STATIK.
-- `camera` EV+0x918 (RVA 0x243E90), `me`(yerel oyuncu) EV+0x928,
-  `player` EV+0x9B4, `matView` EV+0xA04, `matProj` EV+0xA0C, `pd3ddev` EV+0xA9C.
-- Entity listesi (ENGINE_VARS disinda): bas `acknex_base + 0x265E6C`,
+- ENGINE_VARS: acknex_base + 0x251770, boyut 0xAF4, .data icinde STATIK (guncel 24.12.2026).
+- `camera` EV+0x918 (RVA 0x252088), `me` EV+0x928 (RVA 0x252098),
+  `you` EV+0x92C (RVA 0x25209C), `player` EV+0x9B4 (RVA 0x252124),
+  `matView` EV+0xA04 (RVA 0x252174), `matProj` EV+0xA0C (RVA 0x25217C),
+  `matViewProj` EV+0xA14 (RVA 0x252184), `pd3ddev` EV+0xA9C (RVA 0x25220C).
+- Entity listesi (ENGINE_VARS disinda): bas `acknex_base + 0x273E80` (FirstEntity),
+  arena min/max slotlari `+0x273E84` / `+0x273E88`,
   `next` = +0x04, ilk dword ust bayti = sinif (0x04/0x05 = entity).
+- Aktif VIEW anchor: `*(acknex_base + 0x27FFB8)` (slot render sirasinda dolar,
+  kare sonunda sifirlanir; kod `view_anchor()` ile render_view 0x252090 ->
+  camera 0x252088 +4 next -> cache yedegini kullanir), ProjectionMatrix `base+0x27FAA8`,
+  Viewport `base+0x27FC54`, CameraPos X/Y/Z `base+0x27FC6C/70/74`.
 - 120 alanlik ad->offset haritasi: `C:\zula\engine_vars.txt` (dump_vars.ps1).
 - 462 export: ent_next, vec_for_ent, vec_to_screen, vec_to_angle, proc_local...
 - A8'de pan/tilt RADYAN; lite-C struct alignment 1 byte (/Zp1).
@@ -296,6 +303,21 @@ SORUN COZUMU
   bak (test_inject "pencere durumu" satiri)
 - Resolver hatalı: offset seti eski -> Note("[-] offset seti eski, yapisal cozum")
 - nointegritychecks reddedilirse: kdmapper (mevcut akis: run_redeploy.bat)
+- zula_starter.exe 0xc0000409 / offset 0x0000a50b ile OLUYOR: oyun
+  klasorunde imzasiz dinput8.dll proxy'si varsa starter fail-fast olur
+  (her deneme AYNI offsette; dosya launch sirasinda gelip gitse de
+  crash degismez). COZUM: dinput8.dll -> dinput8.dll.bak (SILME, ad
+  degistir; geri don olsun). Kanit: 13.12.2026 rename -> oyun acildi.
+  Manifestte (zula_files2.xml) gecmedigi icin launcher onarimi bu dosyaya
+  dokunmaz, her zaman yerinde kalir. Gamepad gerekirse .bak'i geri al
+  (ama crash/blok mesaji geri gelir). NOT: rename SONRASI da WER'ye
+  zula_starter 0xc0000409 kaydi dusebilir (starter hala ayni offsette
+  oluyor) ama launcher devam ediyor ve oyun aciliyor - gorunur cokme
+  yoksa onemli degildir (13.12.2026 olcumu: 2 acilis, ikisi de menude).
+  Imzasiz DLL denetimi:
+  Get-ChildItem C:\Zula\Game -Filter *.dll | ForEach-Object {
+  [pscustomobject]@{F=$_.Name;S=(Get-AuthenticodeSignature
+  $_.FullName).Status} } | Where-Object S -ne Valid
 
 BILINEN RISKLER
 ---------------
@@ -333,6 +355,76 @@ TANILAMA ARACLARI
   taskkill / Stop-Process etkisiz - yeniden launcher ile acilmalidir.
 - Reboot SONRASI her seferinde redeploy gerekir (driver duser + BEDaisy geri gelir).
 
+FAZ 0-E NOTLARI (2026-12-16)
+-----------------------------
+- `loader.exe` VARSAYILAN olarak FAZ 0 durum makinesini calistirir:
+  `zula - sithra` konsol basligi -> `\\.\zuladrv2` / GLOBALROOT kontrolu
+  -> `driver not ready.` -> `game waiting.` (500 ms) -> `pid <pid>` ->
+  `overlay.exe --pid <pid>` -> `attached. bas` -> konsolu simgeye indir.
+  Oyun kapaninca `game closed. bas` -> `game waiting.`.
+  Komutlar: `status`, `detach`, `quit`. `--console` konsolu ACIK tutar.
+  Test kancalari: `--test-nodrv`, `--test-nogame`, `--test-gamepid <pid>`.
+- Veri semasi (FAZ C): sabit `me` (EV+0x928) referans DEGIL; yerel kayit
+  `viewAnchor+0x28..+0x30` kamera konumuna en yakin dugumdur. Konum onceligi
+  `+0x68..+0x7C` (iki vektor adayi: 0x68 ve 0x74), sonra `+0xC8/+0xCC/+0xD0`,
+  son care eski `+0x28`. Sinif bayti halkadaki baskin siniftan gelir
+  (`// GECICI`); hp/team offsetleri `offsets.ini`den, yoksa ilgili cizim
+  kapali. Dump/diff: `tools\dumpdiff.ps1`, `tools\fazc_diff.ps1`.
+- Kamera birimi (FAZ E): varsayilan DERECE (`aci*1024` fixed-point,
+  tilt ±92160). Ust uste 2 kare readback tutmazsa radyan (`aci*D2R*1024`)
+  denenir. KESIN BIRIM, oyun acikken `C:\zula\overlay.log` icindeki
+  `[aim] unit: ... TUTTU | derece ip=... | radyan ip=...` satirindan
+  okunup buraya yazilir. Bu oturumda oyun kapali oldugu icin satir YOK;
+  birim dogrulanmamis sayilir.
+- Katman geometrisi (FAZ G/H): overlay her karede `GetClientRect(zula) +
+  ClientToScreen(zula)` ile HEDEFIN ISTEMCI ALANINA oturur; `GetWindowRect`
+  geometri icin kullanilmaz (pencereli modda disari tasar). Dikdortgen
+  degisince `SetWindowPos(...,SWP_NOACTIVATE|SWP_SHOWWINDOW)`, degismeyince
+  cagrim yok. Menü acikken `ClipCursor(istemci)`, her kare `SetCursor(NULL)`,
+  `WM_SETCURSOR` TRUE, `WS_EX_TRANSPARENT` kaldirilir; DirectInput proxy
+  (`C:\Zula\Game\dinput8.dll`) fare tus/eksenlerini sifirlar. Kapanista
+  IDC_ARROW + `ClipCursor(NULL)` + TRANSPARENT geri. Arac:
+  `tools\fazgh_state.ps1 -Toggle -Shot C:\zula\gh.png`. Oyun kapali oldugu
+  icin G1-G7 calisma zamani kabulu GECEMEDIM; kod duzeyi G-KOD/H-KOD GECTI.
+- Diger kabul kanitlari ve GECEMEDIM maddeleri: `docs\workorder.md` bolum 10.
+
 Lisans
 ------
 Acik kaynak degildir. Kullanim sadece kendi test ortaminiz icindir.
+
+ENJEKSIYON ZAMANLAMA — KRITIK NOTLAR
+-------------------------------------
+
+### Erken enjeksiyon neden öldürüyor
+
+Zula.exe başlar başlamaz (`modul < 40`) enjekte edilirse `cheat32.dll`
+yüklendiğinde `d3d9.dll` henüz mevcut olduğu için `Direct3DCreate9` çağrısı
+DLL_PROCESS_ATTACH'tan **önce** gerçekleşmiş demektir. Bu durumda DLL init
+anında vtable boş ya da tanımsız pointer içerir ve hook girişimi 1–2 saniye
+içinde süreci öldürür. Belirti: `hk_Present` hiç loglamamaz, `g_frameCount`
+sıfırda kalır. Kanıt: `19 dk gecikmeli inject -> present 0`.
+
+### Geç enjeksiyon neden gerekli
+
+Doğru pencere: `modul >= 40 && d3d9.dll HENÜZ YOK`. Bu aralıkta
+`Direct3DCreate9` henüz çağrılmamıştır; DLL yüklendikten sonra `d3d9.dll`
+ilk kez `LoadLibrary` ile çekilir ve `cheat.cpp` bu çağrıyı hook'lar,
+`CreateDevice` → `Reset`/`Present` zincirini ele geçirir.
+`test_inject.exe` bu koşulu döngüyle bekler, koşul sağlanınca enjekte eder
+ve kendiliğinden kapanır.
+
+### dinput8.dll yerine koyma yolu neden reddedildi
+
+`dinput8.dll`'i oyun klasörüne bırakmak (proxy DLL yöntemi) `shinput.cpp`'in
+mevcut kullanım amacıdır — girdi **izolasyonu** için kullanılır, **enjeksiyon
+vektörü** olarak değil. Sebep:
+
+1. Oyun klasörüne yazma BEDEN EZGÜ / GameGuard dosya bütünlüğü taramasına girer.
+2. `dinput8.dll` yükleme zamanı `d3d9.dll`'den önce gelir; bu yüzden D3D9
+   vtable henüz geçerli değildir ve Present hook aynı erken enjeksiyon
+   sorunuyla karşılaşır.
+3. Mevcut `shinput.cpp` proxy'si yalnızca `GetDeviceState`/`GetDeviceData`'yı
+   sıfırlar, `DllMain` üzerinden D3D hook yapmaz; mimarisel ayrım korunur.
+
+Sonuç: D3D9 hook **her zaman** `cheat32.dll` üzerinden, kernel `MANUAL_MAP`
+ile yapılır; `dinput8.dll` sadece girdi izolasyonu için kalır.

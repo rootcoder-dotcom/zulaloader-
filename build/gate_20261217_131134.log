@@ -1,0 +1,5 @@
+=== GATE 20261217_131134 pid=16244 inject_wall=13:21:15 ===
+pid 16244 (dogrudan)
+pd3ddev=0x4CC38F20 -> enjekte ediliyor...
+OK mmap + thread basladi (DllMain cagriliyor)
+inject exit=0

@@ -1,0 +1,355 @@
+﻿static void fazd05c_v3(void)
+{
+    if (g_d05cv3done) return;
+    if (!g_d05aLogged || !g_d05ArtisOk) return;
+    if (!g_c2done) return;
+    const char* B = g_d05Build[0] ? g_d05Build : "?";
+    uint8_t* base = (uint8_t*)GetModuleHandleA("acknex.dll");
+    if (!base) {
+        Note("[D05cv3][build %s] base=NOREAD gate=GECMEDI", B);
+        g_d05cv3done = true; return;
+    }
+
+    /* --- BOLUM 1: matViewProj @ acknex_base + 0x246FF4 --- */
+    uint32_t vpPtr = (uint32_t)((uintptr_t)base + 0x246FF4);
+    Mat4 VP={};
+    bool vpMatOk = mat4_read(vpPtr, VP);
+
+    /* 10 kare arasi iki okuma (degisim kontrolu) - tek atim: fazlar */
+    static int s_v3frame = 0;
+    static Mat4 s_vp0 = {}; static bool s_vp0ok = false;
+    static uint32_t s_vpPtr0 = 0;
+    s_v3frame++;
+    if (s_v3frame == 1) { s_vp0 = VP; s_vp0ok = vpMatOk; s_vpPtr0 = vpPtr; return; } /* ilk ornek */
+    if (s_v3frame < 10) return; /* 10 kare bekle */
+    /* 10. kare: ikinci okuma */
+    Mat4 VP1 = VP; bool vp1Ok = vpMatOk;
+
+    auto finiteMat = [&](const Mat4& M)->bool{
+        for(int i=0;i<16;i++) if(!is_finite_f(M.m[i])) return false; return true;
+    };
+    auto matDiff = [&](const Mat4& A, const Mat4& B)->float{
+        float s=0; for(int i=0;i<16;i++){ float d=A.m[i]-B.m[i]; s+=d*d; } return sqrtf(s);
+    };
+    auto logMat16 = [&](const char* name, uint32_t ptr, bool ok, const Mat4& M){
+        if(!ok){ Note("[D05cv3][build %s] %s ptr=0x%08X NOREAD/UNMAPPED", B, name, (unsigned)ptr); return; }
+        char b1[256],b2[256],b3[256],b4[256];
+        _snprintf_s(b1,sizeof(b1),_TRUNCATE,"%.6f,%.6f,%.6f,%.6f",M.m[0],M.m[1],M.m[2],M.m[3]);
+        _snprintf_s(b2,sizeof(b2),_TRUNCATE,"%.6f,%.6f,%.6f,%.6f",M.m[4],M.m[5],M.m[6],M.m[7]);
+        _snprintf_s(b3,sizeof(b3),_TRUNCATE,"%.6f,%.6f,%.6f,%.6f",M.m[8],M.m[9],M.m[10],M.m[11]);
+        _snprintf_s(b4,sizeof(b4),_TRUNCATE,"%.6f,%.6f,%.6f,%.6f",M.m[12],M.m[13],M.m[14],M.m[15]);
+        Note("[D05cv3][build %s] %s ptr=0x%08X row0=[%s] row1=[%s] row2=[%s] row3=[%s]", B, name, (unsigned)ptr, b1,b2,b3,b4);
+    };
+
+    /* V/P da oku (bolum 2 ve rapor icin) */
+    uint32_t matVptr = rd32(base + 0x243F7C);
+    uint32_t matPptr = rd32(base + 0x243F84);
+    Mat4 V={}, P={}; bool vOk = mat4_read(matVptr,V); bool pOk = mat4_read(matPptr,P);
+    D3DVIEWPORT9 vp={}; bool vpOk=false;
+    if (g_dev9) { __try { vpOk = SUCCEEDED(g_dev9->GetViewport(&vp)); } __except(EXCEPTION_EXECUTE_HANDLER) { vpOk=false; } }
+
+    /* kameralar (bolum 2) */
+    float camA[3]={0,0,0}, camT[3]={0,0,0};
+    float r0[3]={0,0,0},r1[3]={0,0,0},r2[3]={0,0,0}, c0[3]={0,0,0},c1[3]={0,0,0},c2[3]={0,0,0};
+    if (vOk) {
+        cam_from_view_row(V, camA);
+        camT[0]=V.m[12]; camT[1]=V.m[13]; camT[2]=V.m[14];
+        r0[0]=V.m[0]; r0[1]=V.m[1]; r0[2]=V.m[2];
+        r1[0]=V.m[4]; r1[1]=V.m[5]; r1[2]=V.m[6];
+        r2[0]=V.m[8]; r2[1]=V.m[9]; r2[2]=V.m[10];
+        c0[0]=V.m[0]; c0[1]=V.m[4]; c0[2]=V.m[8];
+        c1[0]=V.m[1]; c1[1]=V.m[5]; c1[2]=V.m[9];
+        c2[0]=V.m[2]; c2[1]=V.m[6]; c2[2]=V.m[10];
+    }
+
+    /* pan/tilt ham */
+    uint32_t viewAnchor = rd32(base + 0x271E6C);
+    int32_t panI=0, tiltI=0; bool panOk=false;
+    if (viewAnchor) { __try { sread((uint8_t*)(uintptr_t)viewAnchor+0x34,&panI,4); sread((uint8_t*)(uintptr_t)viewAnchor+0x38,&tiltI,4); panOk=true; } __except(EXCEPTION_EXECUTE_HANDLER){ panOk=false; } }
+    float panRaw=(float)panI, tiltRaw=(float)tiltI;
+    const float D2R=0.0174532925f;
+
+    auto dot3 = [&](float ax,float ay,float az,float bx,float by,float bz)->float{ return ax*bx+ay*by+az*bz; };
+    auto len3 = [&](float ax,float ay,float az)->float{ return sqrtf(ax*ax+ay*ay+az*az); };
+    auto angDeg3 = [&](float ax,float ay,float az,float bx,float by,float bz)->float{
+        float la=len3(ax,ay,az), lb=len3(bx,by,bz); if(!(la>0.0001f)||!(lb>0.0001f)) return 9999.f;
+        float d=dot3(ax,ay,az,bx,by,bz)/(la*lb); if(d>1.f)d=1.f; if(d<-1.f)d=-1.f; return acosf(d)*57.2957795f;
+    };
+
+    Note("[D05cv3][build %s] === BASLA === artis_raw=%.2f base=0x%p", B, (double)g_d05ArtisRaw, (void*)base);
+    logMat16("VP0(246FF4)", vpPtr, s_vp0ok, s_vp0);
+    logMat16("VP1(246FF4,+10f)", vpPtr, vp1Ok, VP1);
+    logMat16("V(243F7C)", matVptr, vOk, V);
+    logMat16("P(243F84)", matPptr, pOk, P);
+
+    bool vp0Finite = s_vp0ok && finiteMat(s_vp0);
+    bool vp1Finite = vp1Ok && finiteMat(VP1);
+    float vpDiff = (vp0Finite && vp1Finite) ? matDiff(s_vp0, VP1) : -1.f;
+    bool vpM15Zero = vp0Finite && (fabsf(s_vp0.m[15]) < 0.001f);
+    bool vpPersp = vp0Finite && (fabsf(s_vp0.m[11]) > 0.5f || fabsf(s_vp0.m[14]) > 0.5f); /* tipik perspektif izleri */
+    Note("[D05cv3][build %s] VP finite0=%d finite1=%d m15_zero=%d persp_pattern=%d diff_10f=%.6f",
+         B,(int)vp0Finite,(int)vp1Finite,(int)vpM15Zero,(int)vpPersp, vpDiff);
+
+    /* viewport / screen center */
+    float cxp=0,cyp=0; if(vpOk){ cxp=(float)vp.X+(float)vp.Width*0.5f; cyp=(float)vp.Y+(float)vp.Height*0.5f; }
+    else { Note("[D05cv3][build %s] viewport=NOREAD", B); }
+
+    struct ProjStat { int n; int onScreen; float avgRatio; float minR; float maxR; float dev; float maxJump; };
+    auto projStat = [&](const Mat4& M, bool rowMul, float camx,float camy,float camz)->ProjStat{
+        ProjStat s{}; s.minR=999999.f; s.maxR=-999999.f; s.maxJump=0.f;
+        float sum=0,sum2=0; int n=0,on=0;
+        for(int i=0;i<g_candN && i<64;i++){
+            FazcCand& cnd=g_cands[i];
+            float dx=cnd.tx-camx, dy=cnd.ty-camy, dz=cnd.tz-camz;
+            float dist=sqrtf(dx*dx+dy*dy+dz*dz);
+            if(!(dist>0.01f)||!is_finite_f(dist)) continue;
+            float vv[4], vc[4];
+            if(rowMul){ mul_row(M,cnd.tx,cnd.ty,cnd.tz,1.f,vc); /* VP: direct world->clip */ (void)vv; }
+            else { mul_col(M,cnd.tx,cnd.ty,cnd.tz,1.f,vc); (void)vv; }
+            float w = vc[3];
+            if(!(w>0.0001f)||!is_finite_f(w)) continue;
+            float ratio = dist / w;
+            if(!is_finite_f(ratio)) continue;
+            sum+=ratio; sum2+=ratio*ratio; n++;
+            if(ratio<s.minR) s.minR=ratio; if(ratio>s.maxR) s.maxR=ratio;
+            if(vpOk){
+                float ndcx=vc[0]/w, ndcy=vc[1]/w;
+                float sx=(ndcx*0.5f+0.5f)*(float)vp.Width + (float)vp.X;
+                float sy=(-ndcy*0.5f+0.5f)*(float)vp.Height + (float)vp.Y;
+                if(is_finite_f(sx)&&is_finite_f(sy) && sx>= (float)vp.X-50 && sx <= (float)vp.X+(float)vp.Width+50 && sy >= (float)vp.Y-50 && sy <= (float)vp.Y+(float)vp.Height+50) on++;
+            }
+        }
+        s.n=n; s.onScreen=on;
+        if(n>0){ s.avgRatio=sum/n; float var=(sum2/n)-(s.avgRatio*s.avgRatio); s.dev=(var>0)?sqrtf(var):0.f; }
+        if(s.minR==999999.f){ s.minR=0; s.maxR=0; }
+        return s;
+    };
+
+    /* BOLUM 1 degerlendirme */
+    bool v1pass = false; float v1avg=0; int v1gecen=0; const char* v1best="none";
+    if (vp0Finite && vpOk) {
+        ProjStat rowA = projStat(s_vp0,true,  camA[0],camA[1],camA[2]);
+        ProjStat colA = projStat(s_vp0,false, camA[0],camA[1],camA[2]);
+        ProjStat rowT = projStat(s_vp0,true,  camT[0],camT[1],camT[2]);
+        ProjStat colT = projStat(s_vp0,false, camT[0],camT[1],camT[2]);
+        Note("[D05cv3][build %s] V1 rowMul camA: n=%d on=%d avgRatio=%.4f dev=%.4f minR=%.4f maxR=%.4f", B, rowA.n,rowA.onScreen,rowA.avgRatio,rowA.dev,rowA.minR,rowA.maxR);
+        Note("[D05cv3][build %s] V1 colMul camA: n=%d on=%d avgRatio=%.4f dev=%.4f minR=%.4f maxR=%.4f", B, colA.n,colA.onScreen,colA.avgRatio,colA.dev,colA.minR,colA.maxR);
+        Note("[D05cv3][build %s] V1 rowMul camT: n=%d on=%d avgRatio=%.4f dev=%.4f minR=%.4f maxR=%.4f", B, rowT.n,rowT.onScreen,rowT.avgRatio,rowT.dev,rowT.minR,rowT.maxR);
+        Note("[D05cv3][build %s] V1 colMul camT: n=%d on=%d avgRatio=%.4f dev=%.4f minR=%.4f maxR=%.4f", B, colT.n,colT.onScreen,colT.avgRatio,colT.dev,colT.minR,colT.maxR);
+        /* hareket/sicrama: iki VP ornegi ile ayni adaylarin ekran farki */
+        auto jumpCheck = [&](const Mat4& M0,const Mat4& M1,bool rowMul)->float{
+            float maxJ=0; if(!vp0Finite||!vp1Finite||!vpOk) return -1.f;
+            for(int i=0;i<g_candN && i<64;i++){
+                FazcCand& cnd=g_cands[i]; float vc0[4],vc1[4];
+                if(rowMul){ mul_row(M0,cnd.tx,cnd.ty,cnd.tz,1.f,vc0); mul_row(M1,cnd.tx,cnd.ty,cnd.tz,1.f,vc1); }
+                else { mul_col(M0,cnd.tx,cnd.ty,cnd.tz,1.f,vc0); mul_col(M1,cnd.tx,cnd.ty,cnd.tz,1.f,vc1); }
+                if(!(vc0[3]>0.0001f)||!(vc1[3]>0.0001f)) continue;
+                float sx0=(vc0[0]/vc0[3]*0.5f+0.5f)*(float)vp.Width+(float)vp.X;
+                float sy0=(-vc0[1]/vc0[3]*0.5f+0.5f)*(float)vp.Height+(float)vp.Y;
+                float sx1=(vc1[0]/vc1[3]*0.5f+0.5f)*(float)vp.Width+(float)vp.X;
+                float sy1=(-vc1[1]/vc1[3]*0.5f+0.5f)*(float)vp.Height+(float)vp.Y;
+                float j=sqrtf((sx1-sx0)*(sx1-sx0)+(sy1-sy0)*(sy1-sy0)); if(j>maxJ) maxJ=j;
+            }
+            return maxJ;
+        };
+        float jumpRow = jumpCheck(s_vp0,VP1,true);
+        float jumpCol = jumpCheck(s_vp0,VP1,false);
+        Note("[D05cv3][build %s] V1 jump rowMul=%.2fpx colMul=%.2fpx (10f arasi)", B, jumpRow, jumpCol);
+
+        /* secim */
+        struct Cand { const char* name; ProjStat s; float jump; };
+        Cand cands[4] = { {"rowMul",rowA,jumpRow}, {"colMul",colA,jumpCol}, {"rowMul(camT)",rowT,jumpRow}, {"colMul(camT)",colT,jumpCol} };
+        for(int i=0;i<4;i++){
+            bool pass = (cands[i].s.n>0 && cands[i].s.avgRatio>=0.80f && cands[i].s.avgRatio<=1.25f && cands[i].s.onScreen>5 && cands[i].jump>=0.f && cands[i].jump < 80.f);
+            if(pass){ v1pass=true; v1avg=cands[i].s.avgRatio; v1gecen=cands[i].s.onScreen; v1best=cands[i].name; break; }
+        }
+        if(!v1pass){
+            /* rapor icin en iyi (avgRatio 1.0'a en yakin, n>0) */
+            float bestD=1e9; for(int i=0;i<4;i++){ if(cands[i].s.n>0){ float d=fabsf(cands[i].s.avgRatio-1.0f); if(d<bestD){bestD=d; v1avg=cands[i].s.avgRatio; v1gecen=cands[i].s.onScreen; v1best=cands[i].name;} } }
+        }
+        Note("[D05cv3][build %s] V1 secim=%s pass=%d avgRatio=%.4f gecen=%d", B, v1best, (int)v1pass, v1avg, v1gecen);
+    } else {
+        Note("[D05cv3][build %s] V1 atlandi vp0Finite=%d vpOk=%d", B,(int)vp0Finite,(int)vpOk);
+    }
+    /* BOLUM 2 — eksen permutasyonu (yalniz BOLUM 1 gecmezse) */
+    struct CombRes { const char* permName; const char* camName; int sign; float avgRatio; float dev; float minR; float maxR; int n; int onScreen; float cam[3]; float e0[3]; float e1[3]; float e2[3]; };
+    CombRes best[3]; for(int i=0;i<3;i++){ best[i].avgRatio=9999; best[i].dev=0; best[i].n=0; best[i].onScreen=0; best[i].permName="none"; best[i].camName="none"; best[i].sign=1; best[i].minR=0; best[i].maxR=0; best[i].cam[0]=best[i].cam[1]=best[i].cam[2]=0; best[i].e0[0]=best[i].e0[1]=best[i].e0[2]=0; best[i].e1[0]=best[i].e1[1]=best[i].e1[2]=0; best[i].e2[0]=best[i].e2[1]=best[i].e2[2]=0; }
+    bool v2pass = false; float v2avg=0; int v2gecen=0; const char* v2bestName="none"; const char* v2camName="none"; const char* v2perm="none"; int v2sign=1;
+    float v2selCam[3]={0,0,0}; float v2selFwd[3]={0,0,0}; float v2selE0[3]={0,0,0}; float v2selE1[3]={0,0,0}; float v2selE2[3]={0,0,0};
+
+    if (!v1pass && vOk && pOk) {
+        /* eksenler: a=r0,b=r1,c=r2 (row vektorleri). Ayrica ca,cb,cc log icin */
+        const float* A=r0; const float* C1=r1; const float* C2=r2;
+        const float* perms[6][3] = { {A,C1,C2},{A,C2,C1},{C1,A,C2},{C1,C2,A},{C2,A,C1},{C2,C1,A} };
+        const char* permNames[6] = { "r0,r1,r2","r0,r2,r1","r1,r0,r2","r1,r2,r0","r2,r0,r1","r2,r1,r0" };
+        struct CamDef { const char* name; float p[3]; };
+        CamDef cams[2] = { {"camA",{camA[0],camA[1],camA[2]}}, {"t",{camT[0],camT[1],camT[2]}} };
+        int signs[2] = {1, -1};
+
+        /* tum 24'u degerlendir, en iyi 3'u tut */
+        for(int pi=0; pi<6; pi++){
+            for(int ci=0; ci<2; ci++){
+                for(int si=0; si<2; si++){
+                    const float* e0=perms[pi][0]; const float* e1=perms[pi][1]; const float* e2=perms[pi][2];
+                    float camx=cams[ci].p[0], camy=cams[ci].p[1], camz=cams[ci].p[2];
+                    int sg = signs[si];
+                    float sum=0,sum2=0; int n=0,on=0; float minR=999999.f,maxR=-999999.f;
+                    for(int i=0;i<g_candN && i<64;i++){
+                        FazcCand& cnd=g_cands[i];
+                        float dx=cnd.tx-camx, dy=cnd.ty-camy, dz=cnd.tz-camz;
+                        float dist=sqrtf(dx*dx+dy*dy+dz*dz);
+                        if(!(dist>0.01f)||!is_finite_f(dist)) continue;
+                        float vx = dx*e0[0]+dy*e0[1]+dz*e0[2];
+                        float vy = dx*e1[0]+dy*e1[1]+dz*e1[2];
+                        float vz = (float)sg * (dx*e2[0]+dy*e2[1]+dz*e2[2]);
+                        float w = vz; /* w = v_view.z */
+                        if(!(w>0.0001f)||!is_finite_f(w)) continue;
+                        float vc[4]; mul_row(P, vx,vy,vz,1.f, vc);
+                        if(!(vc[3]>0.0001f)||!is_finite_f(vc[3])) continue;
+                        float ratio = dist / w;
+                        if(!is_finite_f(ratio)) continue;
+                        sum+=ratio; sum2+=ratio*ratio; n++;
+                        if(ratio<minR) minR=ratio; if(ratio>maxR) maxR=ratio;
+                        if(vpOk){
+                            float ndcx=vc[0]/vc[3], ndcy=vc[1]/vc[3];
+                            float sx=(ndcx*0.5f+0.5f)*(float)vp.Width+(float)vp.X;
+                            float sy=(-ndcy*0.5f+0.5f)*(float)vp.Height+(float)vp.Y;
+                            if(is_finite_f(sx)&&is_finite_f(sy) && sx>= (float)vp.X-50 && sx <= (float)vp.X+(float)vp.Width+50 && sy >= (float)vp.Y-50 && sy <= (float)vp.Y+(float)vp.Height+50) on++;
+                        }
+                    }
+                    CombRes cr{};
+                    cr.permName=permNames[pi]; cr.camName=cams[ci].name; cr.sign=sg;
+                    cr.n=n; cr.onScreen=on; cr.minR=(minR==999999.f?0:minR); cr.maxR=(maxR==-999999.f?0:maxR);
+                    cr.cam[0]=camx; cr.cam[1]=camy; cr.cam[2]=camz;
+                    cr.e0[0]=e0[0];cr.e0[1]=e0[1];cr.e0[2]=e0[2];
+                    cr.e1[0]=e1[0];cr.e1[1]=e1[1];cr.e1[2]=e1[2];
+                    cr.e2[0]=e2[0];cr.e2[1]=e2[1];cr.e2[2]=e2[2];
+                    if(n>0){ cr.avgRatio=sum/n; float var=(sum2/n)-(cr.avgRatio*cr.avgRatio); cr.dev=(var>0)?sqrtf(var):0.f; }
+                    else { cr.avgRatio=9999; cr.dev=0; }
+                    /* score: avgRatio 1.0'a yakinlik, sonra onScreen */
+                    float score = (n>0) ? fabsf(cr.avgRatio - 1.0f) : 9999.f;
+                    /* insert into top3 if better */
+                    for(int k=0;k<3;k++){
+                        float bk = (best[k].n>0)?fabsf(best[k].avgRatio-1.0f):9999.f;
+                        bool better = (score < bk) || (fabsf(score-bk)<0.0001f && cr.onScreen > best[k].onScreen);
+                        if(better){
+                            for(int m=2;m>k;m--) best[m]=best[m-1];
+                            best[k]=cr; break;
+                        }
+                    }
+                }
+            }
+        }
+
+        /* log top3 */
+        for(int k=0;k<3;k++){
+            CombRes& b = best[k];
+            Note("[D05cv3][build %s] V2 top%d perm=%s cam=%s sign=%+d n=%d on=%d avgRatio=%.4f dev=%.4f minR=%.4f maxR=%.4f cam=(%.2f,%.2f,%.2f) e2=(%.4f,%.4f,%.4f)",
+                 B, k+1, b.permName, b.camName, b.sign, b.n, b.onScreen, b.avgRatio, b.dev, b.minR, b.maxR, b.cam[0],b.cam[1],b.cam[2], b.e2[0],b.e2[1],b.e2[2]);
+        }
+
+        /* en iyi kabul */
+        CombRes& b0 = best[0];
+        if (b0.n>0 && b0.avgRatio>=0.80f && b0.avgRatio<=1.25f && b0.onScreen>5) {
+            v2pass = true; v2avg=b0.avgRatio; v2gecen=b0.onScreen; v2bestName="ok"; v2camName=b0.camName; v2perm=b0.permName; v2sign=b0.sign;
+            v2selCam[0]=b0.cam[0]; v2selCam[1]=b0.cam[1]; v2selCam[2]=b0.cam[2];
+            /* forward = e2 * sign (derinlik ekseni) */
+            v2selE0[0]=b0.e0[0]; v2selE0[1]=b0.e0[1]; v2selE0[2]=b0.e0[2];
+            v2selE1[0]=b0.e1[0]; v2selE1[1]=b0.e1[1]; v2selE1[2]=b0.e1[2];
+            v2selE2[0]=(float)b0.sign*b0.e2[0]; v2selE2[1]=(float)b0.sign*b0.e2[1]; v2selE2[2]=(float)b0.sign*b0.e2[2];
+            v2selFwd[0]=v2selE2[0]; v2selFwd[1]=v2selE2[1]; v2selFwd[2]=v2selE2[2];
+        } else {
+            v2avg = (b0.n>0)?b0.avgRatio:0; v2gecen=b0.onScreen; v2bestName="yok"; v2camName=b0.camName; v2perm=b0.permName; v2sign=b0.sign;
+        }
+        Note("[D05cv3][build %s] V2 secim pass=%d avg=%.4f gecen=%d cam=%s perm=%s sign=%+d", B,(int)v2pass,v2avg,v2gecen,v2camName,v2perm,v2sign);
+    } else if (v1pass) {
+        Note("[D05cv3][build %s] V2 atlandi (V1 gecti)", B);
+    } else {
+        Note("[D05cv3][build %s] V2 atlandi vOk=%d pOk=%d", B,(int)vOk,(int)pOk);
+    }
+
+    /* BOLUM 3 — pan/tilt birimi */
+    const char* panBirim = "NOREAD";
+    float panRadAng=9999.f, panDegAng=9999.f;
+    float panAsRad = panRaw / 1024.f;  /* yorum 1: /1024 radyan */
+    float tiltAsRad = tiltRaw / 1024.f;
+    float panAsDeg = panRaw / 1024.f;  /* yorum 2: /1024 derece -> radyana cevir */
+    float tiltAsDeg = tiltRaw / 1024.f;
+    float panRad_rad = panAsRad;
+    float tiltRad_rad = tiltAsRad;
+    float panDeg_rad = panAsDeg * D2R;
+    float tiltDeg_rad = tiltAsDeg * D2R;
+
+    /* kazanan ileri eksen */
+    float winFwd[3] = {0,0,0}; bool hasWinFwd=false; const char* winFwdName="yok";
+    if (v2pass) { winFwd[0]=v2selFwd[0]; winFwd[1]=v2selFwd[1]; winFwd[2]=v2selFwd[2]; hasWinFwd=true; winFwdName="v2_e2"; }
+    else if (vOk) { winFwd[0]=r2[0]; winFwd[1]=r2[1]; winFwd[2]=r2[2]; hasWinFwd=true; winFwdName="r2(fallback)"; }
+
+    auto minAngForInterp = [&](float pr,float tr, float fwdx,float fwdy,float fwdz)->float{
+        float cp=cosf(pr), sp=sinf(pr), ct=cosf(tr), st=sinf(tr);
+        float v[4][3] = { {sp*ct,cp*ct,st}, {sp*ct,cp*ct,-st}, {sp*(-ct),cp*(-ct),st}, {sp*(-ct),cp*(-ct),-st} };
+        float best=9999.f; for(int k=0;k<4;k++){ float a=angDeg3(v[k][0],v[k][1],v[k][2],fwdx,fwdy,fwdz); if(a<best) best=a; } return best;
+    };
+
+    if (panOk && hasWinFwd) {
+        panRadAng = minAngForInterp(panRad_rad, tiltRad_rad, winFwd[0],winFwd[1],winFwd[2]);
+        panDegAng = minAngForInterp(panDeg_rad, tiltDeg_rad, winFwd[0],winFwd[1],winFwd[2]);
+        panBirim = (panDegAng <= panRadAng) ? "deg" : "rad";
+        Note("[D05cv3][build %s] panTilt ham=(%ld,%ld) /1024=(%.4f,%.4f)", B, (long)panI,(long)tiltI, panRaw/1024.f, tiltRaw/1024.f);
+        Note("[D05cv3][build %s] yorumRAD(/1024 rad): pan=%.4f rad tilt=%.4f rad minAng=%.2fdeg (fwd=%s)", B, panRad_rad, tiltRad_rad, panRadAng, winFwdName);
+        Note("[D05cv3][build %s] yorumDEG(/1024 deg->rad): pan=%.4f rad tilt=%.4f rad minAng=%.2fdeg (fwd=%s)", B, panDeg_rad, tiltDeg_rad, panDegAng, winFwdName);
+        Note("[D05cv3][build %s] pan_birim=%s (kucuk olan)", B, panBirim);
+    } else {
+        Note("[D05cv3][build %s] panTilt ham=NOREAD panOk=%d hasWinFwd=%d", B,(int)panOk,(int)hasWinFwd);
+        panBirim = "NOREAD";
+    }
+
+    /* Merkez testi (kazanan yol) */
+    float merkezDx=99999.f, merkezDy=99999.f; bool merkezOk=false;
+    if (v1pass && vp0Finite && vpOk) {
+        /* V1 kazandi: VP matrisi ile merkez testi. Kamera pozisyonu olarak camA kullan (dist referansi) */
+        float cxp2=(float)vp.X+(float)vp.Width*0.5f; float cyp2=(float)vp.Y+(float)vp.Height*0.5f;
+        /* "cam'i boru hattindan gecir" -> cam + forward*200 projekte et. Forward'u V'den al (r2) */
+        float fwdx=r2[0], fwdy=r2[1], fwdz=r2[2];
+        float tx=camA[0]+fwdx*200.f, ty=camA[1]+fwdy*200.f, tz=camA[2]+fwdz*200.f;
+        float vc[4]; mul_row(s_vp0, tx,ty,tz,1.f, vc);
+        if(vc[3]>0.0001f && is_finite_f(vc[3])){
+            float sx=(vc[0]/vc[3]*0.5f+0.5f)*(float)vp.Width+(float)vp.X;
+            float sy=(-vc[1]/vc[3]*0.5f+0.5f)*(float)vp.Height+(float)vp.Y;
+            if(is_finite_f(sx)&&is_finite_f(sy)){ merkezDx=sx-cxp2; merkezDy=sy-cyp2; merkezOk=true; }
+        }
+        Note("[D05cv3][build %s] V1 merkez (rowMul,camA+r2*200) sx-sy merkezDx=%.2f merkezDy=%.2f ok=%d", B, merkezDx, merkezDy, (int)merkezOk);
+    } else if (v2pass && vpOk && pOk) {
+        float cxp2=(float)vp.X+(float)vp.Width*0.5f; float cyp2=(float)vp.Y+(float)vp.Height*0.5f;
+        float tx=v2selCam[0]+v2selFwd[0]*200.f, ty=v2selCam[1]+v2selFwd[1]*200.f, tz=v2selCam[2]+v2selFwd[2]*200.f;
+        float dxv=tx-v2selCam[0], dyv=ty-v2selCam[1], dzv=tz-v2selCam[2];
+        float vvx=dxv*v2selE0[0]+dyv*v2selE0[1]+dzv*v2selE0[2];
+        float vvy=dxv*v2selE1[0]+dyv*v2selE1[1]+dzv*v2selE1[2];
+        float vvz=dxv*v2selE2[0]+dyv*v2selE2[1]+dzv*v2selE2[2];
+        float vc[4]; mul_row(P, vvx,vvy,vvz,1.f, vc);
+        if(vc[3]>0.0001f && is_finite_f(vc[3])){
+            float sx=(vc[0]/vc[3]*0.5f+0.5f)*(float)vp.Width+(float)vp.X;
+            float sy=(-vc[1]/vc[3]*0.5f+0.5f)*(float)vp.Height+(float)vp.Y;
+            if(is_finite_f(sx)&&is_finite_f(sy)){ merkezDx=sx-cxp2; merkezDy=sy-cyp2; merkezOk=true; }
+        }
+        Note("[D05cv3][build %s] V2 merkez (sel) merkezDx=%.2f merkezDy=%.2f ok=%d", B, merkezDx, merkezDy, (int)merkezOk);
+    }
+
+    bool gate = (v1pass || v2pass) && merkezOk && (fabsf(merkezDx) < 20.f) && (fabsf(merkezDy) < 20.f);
+    /* BOLUM 1 gecti ama merkez gecmedi -> gate yine GECMEDI (spec: merkez <20px) */
+    if ((v1pass || v2pass) && (!merkezOk || fabsf(merkezDx)>=20.f || fabsf(merkezDy)>=20.f)) {
+        Note("[D05cv3][build %s] UYARI: projeksiyon gecti ama merkez testi gecmedi dx=%.2f dy=%.2f", B, merkezDx, merkezDy);
+    }
+
+    /* KANIT SATIRI */
+    char mdx[32], mdy[32];
+    if(merkezOk){ _snprintf_s(mdx,sizeof(mdx),_TRUNCATE,"%.2f",merkezDx); _snprintf_s(mdy,sizeof(mdy),_TRUNCATE,"%.2f",merkezDy); }
+    else { _snprintf_s(mdx,sizeof(mdx),_TRUNCATE,"NOREAD"); _snprintf_s(mdy,sizeof(mdy),_TRUNCATE,"NOREAD"); }
+
+    Note("[D05cv3] v1_gate=%s v1_avg=%.4f v1_gecen=%d v2_en_iyi=%s v2_avg=%.4f v2_gecen=%d v2_kamera=%s v2_perm=%s v2_isaret=%+d merkez_dx=%s dy=%s pan_birim=%s gate=%s",
+         v1pass?"GECTI":"GECMEDI", v1avg, v1gecen,
+         v2bestName, v2avg, v2gecen, v2camName, v2perm, v2sign,
+         mdx, mdy, panBirim, gate?"GECTI":"GECMEDI");
+
+    g_d05cv3done = true;
+}

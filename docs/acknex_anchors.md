@@ -1,5 +1,52 @@
 # ACKNEX A8 statik analiz - anchor'lar (Asama 0 + Asama 1)
 
+## GUNCEL OFSETLER (24.12.2026 - ofset.txt, acknex.dll 8.4.6.1 / SizeOfImage 0x00A4C000)
+
+> Asagidaki tarihsel bolumlerdeki RVA'lar ESKI build'e aittir. Aktif kod ve bu
+> bolum guncel `ofset.txt` degerlerini kullanir (VA = 0x10000000 + RVA):
+
+| ad | RVA | not |
+|---|---|---|
+| EngineVarsBase | 0x251770 | ENGINE_VARS, 0xAF4 bayt |
+| camera / DefaultCamera | 0x252088 | EV+0x918 |
+| light_view | 0x25208C | EV+0x91C |
+| render_view | 0x252090 | EV+0x920 |
+| watched | 0x252094 | EV+0x924 |
+| me / my | 0x252098 | EV+0x928 |
+| you / your | 0x25209C | EV+0x92C |
+| player | 0x252124 | EV+0x9B4 |
+| level_ent | 0x252138 | EV+0x9C8 |
+| matView | 0x252174 | EV+0xA04 |
+| matViewInv | 0x252178 | EV+0xA08 |
+| matProj | 0x25217C | EV+0xA0C |
+| matWorld | 0x252180 | EV+0xA10 |
+| matViewProj | 0x252184 | EV+0xA14 (pointer slotu) |
+| matProjInv | 0x252188 | EV+0xA18 |
+| pd3d | 0x252208 | EV+0xA98 |
+| pd3ddev | 0x25220C | EV+0xA9C |
+| hWnd | 0x252210 | EV+0xAA0 |
+| FirstEntity | 0x273E80 | entity liste basi |
+| EntityHeapMin / Max | 0x273E84 / 0x273E88 | arena sinir slotlari |
+| ActiveView | 0x27FFB8 | aktif VIEW* global slotu (render sirasinda dolar, kare sonunda sifirlanir) |
+| ProjectionMatrix | 0x27FAA8 | 4x4 projeksiyon matrisi |
+| Viewport | 0x27FC54 | X, Y, Width, Height |
+| CameraPosX/Y/Z | 0x27FC6C / 0x27FC70 / 0x27FC74 | float |
+| D3DGraphicsManager | 0x26EC2C | D3DDeviceOffset = +0x208 |
+| LevelNamePtr | 0x268DA4 | |
+| LevelMarkPrimary/Secondary | 0x24712C / 0x247130 | |
+| TraceHitDistance | 0x26D8AC | |
+| EngineScriptContext | 0x2516DC | |
+| EngineVarFlags | 0x2706E0 | |
+| KeyStateArray | 0x26D600 | mouse_left/right/middle = 0x26D800/04/08 |
+
+> `ActiveView` slotu kare sonunda sifirlandigi icin dogrudan okundugunda cogu
+> zaman 0 gorunur. Kod `view_anchor()` ile sirasiyla ActiveView (0x27FFB8) ->
+> render_view (0x252090) -> camera (0x252088) +4 next -> son gecerli VIEW
+> (hdr>>24 == 0x16) cozer. Canli ornekte camera->next her zaman gecerli view
+> objesini (3AAD8015) verdi.
+
+---
+
 Tarih: 30.11.2026. Kaynak: `C:\zula\Game\acknex.dll` (acknex 8.4.6.1, "A8 Engine",
 Gamestudio/Conitec, x86 / machine 0x14C / PE32), tam disasm `C:\zula\acknex_disasm.txt`
 (VA = image base `10000000` + RVA), export'lar `C:\zula\acknex_exports.txt` (462 adet).
@@ -53,9 +100,9 @@ script `dump_vars.ps1`). Onemli alanlar (EV+ = ENGINE_VARS icindeki offset):
 | `light_view` | 0x91C | 0x243E94 | camera ile ikiz pointer |
 | `render_view` | 0x920 | 0x243E98 | |
 | `watched` | 0x924 | 0x243E9C | |
-| `me` / `my` | 0x928 | 0x243EA0 | **YEREL OYUNCU ptr** (self-elleme buradan) |
+| `me` / `my` | 0x928 | 0x243EA0 | **BAGLAM DEGISKENI**: calisan script'in entity'si - motor her script baglaminda yeniden atar, kare bazinda degisir. **REFERANS DEGIL** (2026-12: macta saniyede onlarca farkli deger gozlemlendi) |
 | `you` / `your` | 0x92C | 0x243EA4 | bakilan hedef |
-| `player` | 0x9B4 | 0x243F2C | player entity |
+| `player` | 0x9B4 | 0x243F2C | player entity - **macta bile hep 0** (2026-12: `ok=1 deger=0x0`) -> **REFERANS DEGIL** |
 | `level_ent` | 0x9C8 | 0x243F40 | |
 | `matEffect` | 0xA00 | 0x243F78 | 4'er bayt aralikli = MATRIX* (64 bayt'lik 4x4) |
 | `matView` | 0xA04 | 0x243F7C | view matrisi pointer'i |
@@ -117,6 +164,11 @@ ent_next(e):
   `1006E1A0` (Euler->matris) `*101B3A60 = 0.0174532923847437 = PI/180` + sin/cos.
   Yani uretici derece aliyor, radyana ceviriyor. Aimbot `atan2/asin` sonucunu
   **derece** olarak yazacak.
+- **IKI TABLO AYRI KULLANILIR (2026-12):** Bu tablo VIEW (0x16) objelerine
+  aittir. ENTITY struct'i FARKLIDIR: entity'de `+0x28..+0x30` **pozisyon
+  degildir** (8704 node dump: x==y==z, |v|<=10 -> olcek/parametre).
+  VIEW tablosunu entity'ye, entity tablosunu view'a **KARISTIRMA**
+  (ENTITY tablosu bkm. 4g).
 
 ### 4c) Evrensel obje listesi + aktif view (Asama 2, statik kanit)
 
@@ -252,6 +304,25 @@ Zincir halkalari birebir survey indisleri -> **`+0x04` sadece listeyi tasir.**
 node cls=0x16). VIEW sadece kamera: poz, acI, arc. **VIEW'de health/type/skill
 YOK.** ESP'in ihtiyaci ENTITY listesi: **ayri ring, ayri sinif bayti.**
 
+**ENTITY tablosu (2026-12 durumu; VIEW tablosu ile KARISTIRILMAZ):**
+
+| alan | offset | durum |
+|---|---|---|
+| sinif bayti | `+0x00` ilk dword >> 24 | **DOGRULANDI** (ent_next 0x04/0x05'i entity kabul ediyor) |
+| next | `+0x04` | **DOGRULANDI** |
+| arena min/max | `base+0x265E70` / `+0x265E74` | **DOGRULANDI** |
+| flags adayi | `+0x1C` | gozlemlendi (dump `fl=`), anlam asamasinda |
+| x, y, z | **BILINMIYOR** | **diferansiyel aranacak** (Asama 2): oncelik `+0x68..+0x7C` (6 bitisik sutun, +-843k, 286-309 farkli deger -> iki vektor gibi), sonra `+0xC8/+0xCC` |
+| `+0x28..+0x30` | - | **POZISYON DEGIL**: 8704/8704 node'da x==y==z, |v|<=10 (olcek/parametre; VIEW'da ise pozisyon) |
+| type | **BILINMIYOR** | Asama 3: oyuncu/prop ayrimi (oyuncuda sabit kucuk tamsayi) |
+| health | **BILINMIYOR** | Asama 3: hp > 0 ikinci filtre |
+| ceset bayragi | **BILINMIYOR** | Asama 3: ayni geciste |
+
+Not: `me`/`player` **referans degil** (bkz. EV tablosu notlari). Sinif su an
+ring'in **baskin sinifi** ile (GECICI); kalici ayrim type/flags ile olacak.
+Ayni anda 512 node'un buyuk kismi ayni sinif cikiyor (same=511) -> sinif
+filtresi tek basina yetersiz, **Asama 3 zorunludur**.
+
 **Yol (player globali dolunca):**
 1. `player = *(base + 0x243F2C)` -> elde ayni anda **sinif bayti** ve **ring cipasi**.
 2. `+0x00/+0x04` link alanlari VIEW'larda oldugu gibi -> `player`'dan `+0x04`
@@ -367,3 +438,62 @@ menu acikken `WM_INPUT/WM_MOUSEMOVE/LBUTTONDOWN/UP/RBUTTONDOWN/UP` yutulur.
 - `dump_cam.ps1` - kamera offset'lerini ureten script (repo icinde)
 - `C:\zula\cheat.log` - Asama 2 canli kanit (entity addr/type/flags/health/skill,
   AKTIF VIEW satirlari, kamera degisim log'u)
+
+---
+
+## Asama 3 — ENTITY Struct (VIEW'dan ayrı tablo, 2026-12)
+
+> **UYARI:** `+0x28/+0x2C/+0x30` **ENTITY'de pozisyon DEĞİLDİR** (8704 node
+> dump: x==y==z, |v|<=10 → ölçek/parametre). Aynı offsetler VIEW'da pozisyon
+> anlamına gelir. İki tabloyu karıştırma.
+
+### ENTITY struct alanları (doğrulanmış)
+
+| alan | offset | durum | kaynak |
+|---|---|---|---|
+| sınıf baytı | `hdr >> 24` (`hdr = *(u32*)node`) | **DOĞRULANDI** | `ent_next` 0x04/0x05 kabul |
+| next | `+0x04` | **DOĞRULANDI** | `ent_next` gövdesi |
+| flags adayı | `+0x1C` | gözlemlendi | dump `fl=` değerleri |
+| pozisyon (öncelik 1) | `+0x68 / +0x6C / +0x70` | **aday** (esp.cpp `pos_try`) | 6 bitişik sütun; ±843k, 286-309 farklı değer |
+| pozisyon (öncelik 2) | `+0x74 / +0x78 / +0x7C` | **aday** | aynı blok, ikinci vektör |
+| pozisyon (öncelik 3) | `+0xC8 / +0xCC / +0xD0` | **aday** | esp.cpp |
+| hp adayı | `+0x74` (int32) | **güçlü aday** | 15 oyuncuda tam 200; prop'larda 0 |
+| hp adayı (yedek) | `+0x24` (int32) | zayıf aday | esp.cpp otomatik keşif |
+| `+0x64` | pointer hedefi | araştırılıyor | `[pp]` log satırları |
+| type | **bilinmiyor** | Asama 3 diferansiyel | oyuncu/prop ayırımı |
+| team | **bilinmiyor** | Asama 3 diferansiyel | taraflar |
+| ölü/ceset bayrağı | **bilinmiyor** | Asama 3 | flags içi bit |
+
+### Diferansiyel yöntem (tip/hp/team için)
+
+Diferansiyel, aynı anda oynanabilir oyuncu sayısının az olduğu bilgisinden
+yararlanır (tipik: 10–16 oyuncu, yüzlerce prop/dekor node'u).
+
+**Adımlar:**
+
+1. `esp_dump.on` dosyasını oluştur → `esp.cpp` her 10 saniyede bir
+   `esp_dump.txt`'e tüm node'ların `+0x00..+0xFF` bloğunu yazar.
+2. **Statik dur:** Harita başındayken (kimse hareket etmez) iki dump al.
+   Sabit kalan sütunlar → kimlik/bayrak alanları (tip, team, ölü bayrağı adayları).
+3. **Yürü:** Kameraya en yakın node `g_local` ile doğrula. Pozisyon vektörü
+   kamera ile korelasyon göstermeli: `|Δdump[k] - Δkamera| < eşik`.
+4. **Sağa zıpla:** `g_local` bloğunda `+0x10..+0x1C` aralığındaki en yüksek
+   değişen sütun → pozisyon (esp.cpp'nin `s_posOff = 0x10` kararı bu yoldan çıktı).
+5. **type ayırımı:** 10 node'da `+0x00..+0x100`, 4 bayt adım; oyuncuları
+   prop'lardan ayıran sabit küçük tamsayı → `type` offset.
+6. **hp doğrulama:** Oyuncu node'larında `+0x74` = 200 (tam can); ölürken
+   düşen değer → hp offset kesinleşir. `offsets.ini`'ye `hp=74` yaz.
+7. **team:** Oyuncu bloğunda iki takım arası sabit fark → `team` offset.
+   `offsets.ini`'ye `team=<offset>` yaz.
+8. **Ceset bayrağı:** `hp==0` anında `+0x1C` veya başka flags sütunundaki bit
+   değişimi → ölü filtresi.
+
+### arena sınırları
+
+```
+min = *(u32*)(base + 0x265E70)
+max = *(u32*)(base + 0x265E74)
+```
+
+`min <= node_ptr < max` koşulu dışındaki pointer'lar geçersiz; `ent_next`
+bunları zaten reddeder, `walk()` da ek kontrol olarak kullanır.

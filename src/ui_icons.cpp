@@ -131,6 +131,30 @@ void icon(Icon id, ImVec2 c, float sz, ImU32 col, float th)
                    { R - h * 0.14f, B - h * 0.14f }, col, th);
         break;
     }
+    case IC_BULL: {
+        /* monokrom boga basi: boynuzlar + kafa silueti */
+        const float k = sz / 28.f;
+        ImVec2 pts[10] = {
+            { c.x - 13.f * k, c.y - 13.f * k },
+            { c.x - 5.f * k, c.y - 9.f * k },
+            { c.x,             c.y - 8.f * k },
+            { c.x + 5.f * k,  c.y - 9.f * k },
+            { c.x + 13.f * k, c.y - 13.f * k },
+            { c.x + 9.f * k,  c.y - 3.f * k },
+            { c.x + 6.f * k,  c.y + 5.f * k },
+            { c.x + 3.f * k,  c.y + 10.f * k },
+            { c.x - 3.f * k,  c.y + 10.f * k },
+            { c.x - 6.f * k,  c.y + 5.f * k },
+        };
+        d->AddPolyline(pts, 10, col, th, ImDrawFlags_Closed);
+        d->AddLine({ c.x - 9.f * k, c.y - 3.f * k },
+                   { c.x - 5.f * k, c.y + 5.f * k }, col, th);
+        d->AddLine({ c.x + 9.f * k, c.y - 3.f * k },
+                   { c.x + 5.f * k, c.y + 5.f * k }, col, th);
+        d->AddCircleFilled({ c.x - 3.f * k, c.y + 1.f * k }, 1.1f * k, col, 8);
+        d->AddCircleFilled({ c.x + 3.f * k, c.y + 1.f * k }, 1.1f * k, col, 8);
+        break;
+    }
     default:
         break;
     }

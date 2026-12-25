@@ -1,0 +1,2 @@
+test_inject.cpp
+[OK] build\test_inject.exe

@@ -1,0 +1,174 @@
+====================================================================================================
+  ZULA TUM GUNCEL OFSETLER (ofset.txt)
+  dc : selda0911  |  by AhmetBanka
+====================================================================================================
+Tarih           : 2026-12-25 02:02:51
+Zula Klasoru    : C:\Program Files (x86)\Steam\steamapps\common\Zula Online
+acknex.dll Base : 0x10000000 (Boyut: 0x00A4C000)
+zula.exe Base   : 0x00400000 (EntryPoint RVA: 0x001ED600)
+Toplam Ofset    : 144 (Hardcoded yok, hepsi makine kodundan dinamik cozumlenmistir)
+
+[1] TEMEL MOTOR, MATRIS, KAMERA VE DIRECT3D9 OFSETLERI (25 adet)
+EngineVarsBase                 = 0x00251770 (VA: 0x10251770)      // Acknex ENGINE_VARS ana motor degiskenleri yapisinin baslangic adresi
+FirstEntity                    = 0x00273E80 (VA: 0x10273E80)      // Oyundaki ilk ENTITY nesnesinin bagli liste baslangic pointeri (oyuncu/obje dongusu baslangici)
+EntityNextPtrOffset            = 0x4                              // Bir ENTITY yapisindan sonraki ENTITY'ye gecis ofseti (entity + ofset -> next)
+EntityNamePtrOffset            = 0x8                              // ENTITY icindeki nesne ismi (char*) pointer ofseti
+EntityModelPtrOffset           = 0x260                            // ENTITY icindeki 3D model/karakter veri yapisi pointer ofseti
+ModelFileNameOffset            = 0x10                             // Model yapisi icindeki dosya adi (.mdl/.wmb) string ofseti
+EntityHeapMin                  = 0x00273E84 (VA: 0x10273E84)      // Gecerli ENTITY bellek havuzunun alt sinir adresi (pointer dogrulama icin)
+EntityHeapMax                  = 0x00273E88 (VA: 0x10273E88)      // Gecerli ENTITY bellek havuzunun ust sinir adresi (pointer dogrulama icin)
+CurrentEntity                  = BULUNAMADI                       // Motorun o an islem yaptigi aktif ENTITY pointeri
+CurrentModel                   = 0x00244180 (VA: 0x10244180)      // Motorun o an islem yaptigi aktif model verisi pointeri
+DefaultCamera                  = 0x00252088 (VA: 0x10252088)      // Varsayilan ana oyun kamerasi (VIEW*) pointeri
+ActiveView                     = 0x0027FFB8 (VA: 0x1027FFB8)      // Su anda sahneyi cizen aktif VIEW* gorunum pointeri
+ViewMatrix                     = BULUNAMADI                       // 3D dunyayi kamera uzayina ceviren 4x4 View Matrisi (ESP / W2S icin)
+ProjectionMatrix               = 0x0027FAA8 (VA: 0x1027FAA8)      // 2D ekrana izdusum yapan 4x4 Projection Matrisi (ESP / W2S icin)
+Viewport                       = 0x0027FC54 (VA: 0x1027FC54)      // Ekran cozunurlugu ve D3D9 Viewport yapisi (X, Y, Width, Height)
+CameraPosX                     = 0x0027FC6C (VA: 0x1027FC6C)      // Kameranin dunya uzerindeki X koordinati (float)
+CameraPosY                     = 0x0027FC70 (VA: 0x1027FC70)      // Kameranin dunya uzerindeki Y koordinati (float)
+CameraPosZ                     = 0x0027FC74 (VA: 0x1027FC74)      // Kameranin dunya uzerindeki Z koordinati (float)
+D3DGraphicsManager             = 0x0026EC2C (VA: 0x1026EC2C)      // Acknex Direct3D9 grafik yoneticisi ana nesne pointeri
+D3DDeviceOffset                = 0x208                            // D3DGraphicsManager icindeki IDirect3DDevice9* pointer ofseti (EndScene/Present hook icin)
+KeyStateArray                  = 0x0026D600 (VA: 0x1026D600)      // Klavye/fare tus durumlarini tutan ana dizi baslangic adresi
+EventCallbackArray             = BULUNAMADI                       // on_* tus olay callback pointer dizisi baslangic adresi
+LevelNamePtr                   = 0x00268DA4 (VA: 0x10268DA4)      // Yuklu olan mevcut haritanin/bolumun dosya adi pointeri
+LevelMarkPrimary               = 0x0024712C (VA: 0x1024712C)      // Harita bellek isaretleyicisi 1 (level degisimi/temizligi kontrolu)
+LevelMarkSecondary             = 0x00247130 (VA: 0x10247130)      // Harita bellek isaretleyicisi 2 (level degisimi/temizligi kontrolu)
+TraceHitDistance               = 0x0026D8AC (VA: 0x1026D8AC)      // c_trace isin taramasi (raycast) sonucunda carpan mesafe degeri
+TraceTargetEntity              = BULUNAMADI                       // c_trace isininin carptigi hedef ENTITY pointeri (gorunurluk / trigger kontrolu)
+EngineScriptContext            = 0x002516DC (VA: 0x102516DC)      // Lite-C / motor script calisma baglami pointeri
+EngineVarType                  = BULUNAMADI                       // engine_getvar ile okunan son motor degiskeninin tipi
+EngineVarFlags                 = 0x002706E0 (VA: 0x102706E0)      // Motor degisken tablosu durum bayraklari
+
+[2] GLOBAL MOTOR NESNE, MATRIS VE CIHAZ POINTER OFSETLERI (acknex.dll RVA) (94 adet)
+mouse_left                     = 0x0026D800 (VA: 0x1026D800)      // Sol fare tusu basili durumu
+mouse_right                    = 0x0026D804 (VA: 0x1026D804)      // Sag fare tusu basili durumu
+mouse_middle                   = 0x0026D808 (VA: 0x1026D808)      // Orta fare tusu basili durumu
+render_sky                     = 0x00246488 (VA: 0x10246488)      // Acknex motor global degiskeni / pointeri ('render_sky')
+render_world                   = 0x0024648C (VA: 0x1024648C)      // Acknex motor global degiskeni / pointeri ('render_world')
+render_entities                = 0x00246490 (VA: 0x10246490)      // Acknex motor global degiskeni / pointeri ('render_entities')
+render_solid                   = 0x00246494 (VA: 0x10246494)      // Acknex motor global degiskeni / pointeri ('render_solid')
+render_layer                   = 0x00246498 (VA: 0x10246498)      // Acknex motor global degiskeni / pointeri ('render_layer')
+camera                         = 0x00252088 (VA: 0x10252088)      // Varsayilan ana oyun kamerasi (VIEW*) pointeri (kamera konumu, aci ve FOV burada)
+light_view                     = 0x0025208C (VA: 0x1025208C)      // Golge / isik haritasi render islemi icin kullanilan VIEW* pointeri
+render_view                    = 0x00252090 (VA: 0x10252090)      // O an sahneyi render eden aktif VIEW* gorunum pointeri
+watched                        = 0x00252094 (VA: 0x10252094)      // Motor hata ayiklayicisinda izlenen aktif nesne pointeri
+me                             = 0x00252098 (VA: 0x10252098)      // Aktif script/aksiyon icindeki kendi ENTITY* pointeri (my ile ayni adres)
+you                            = 0x0025209C (VA: 0x1025209C)      // Etkilesime girilen veya c_trace/carpisma ile secilen hedef ENTITY* pointeri (your ile ayni)
+my                             = 0x00252098 (VA: 0x10252098)      // Aktif script/aksiyon icindeki kendi ENTITY* pointeri (me ile ayni adres)
+your                           = 0x0025209C (VA: 0x1025209C)      // Etkilesime girilen veya c_trace/carpisma ile secilen hedef ENTITY* pointeri (you ile ayni)
+sky_cube_level                 = 0x002520A0 (VA: 0x102520A0)      // Gokyuzu kupu (sky cube) katman seviyesi veya pointeri
+sky_dome_level                 = 0x002520A4 (VA: 0x102520A4)      // Gokyuzu kubbesi (sky dome) katman seviyesi veya pointeri
+mouse_ent                      = 0x002520A8 (VA: 0x102520A8)      // Fare imlecinin dunya uzerinde isaret ettigi ENTITY* pointeri
+mouse_map                      = 0x002520AC (VA: 0x102520AC)      // Fare imleci icin kullanilan BMAP* gorsel pointeri
+render_map                     = 0x002520B0 (VA: 0x102520B0)      // O an render edilen harita/yuzey BMAP* pointeri
+render_mesh                    = 0x002520C0 (VA: 0x102520C0)      // O an cizilen 3D mesh (LPD3DXMESH) pointeri
+mtl                            = 0x002520C4 (VA: 0x102520C4)      // Su an islenen aktif MATERIAL* pointeri
+mtl_flat                       = 0x002520C8 (VA: 0x102520C8)      // Motorun yerlesik 'mtl_flat' varsayilan MATERIAL* pointeri
+mtl_shaded                     = 0x002520CC (VA: 0x102520CC)      // Motorun yerlesik 'mtl_shaded' varsayilan MATERIAL* pointeri
+mtl_model                      = 0x002520D0 (VA: 0x102520D0)      // Motorun yerlesik 'mtl_model' varsayilan MATERIAL* pointeri
+mtl_terrain                    = 0x002520D4 (VA: 0x102520D4)      // Motorun yerlesik 'mtl_terrain' varsayilan MATERIAL* pointeri
+mtl_sprite                     = 0x002520D8 (VA: 0x102520D8)      // Motorun yerlesik 'mtl_sprite' varsayilan MATERIAL* pointeri
+mtl_particle                   = 0x002520DC (VA: 0x102520DC)      // Motorun yerlesik 'mtl_particle' varsayilan MATERIAL* pointeri
+mtl_metal                      = 0x002520E0 (VA: 0x102520E0)      // Motorun yerlesik 'mtl_metal' varsayilan MATERIAL* pointeri
+mtl_sky                        = 0x002520E4 (VA: 0x102520E4)      // Motorun yerlesik 'mtl_sky' varsayilan MATERIAL* pointeri
+mtl_shadow                     = 0x002520E8 (VA: 0x102520E8)      // Motorun yerlesik 'mtl_shadow' varsayilan MATERIAL* pointeri
+mtl_unlit                      = 0x002520EC (VA: 0x102520EC)      // Motorun yerlesik 'mtl_unlit' varsayilan MATERIAL* pointeri
+debug_str                      = 0x002520F0 (VA: 0x102520F0)      // Debug konsolu cikti metni
+watch_str                      = 0x002520F4 (VA: 0x102520F4)      // Debugger izleme metni
+delimit_str                    = 0x002520F8 (VA: 0x102520F8)      // Metin ayirma islemlerinde kullanilan ayrac karakteri
+tex_name                       = 0x002520FC (VA: 0x102520FC)      // Son islenen doku (texture) adi
+app_name                       = 0x00252100 (VA: 0x10252100)      // Calisan uygulamanin veya ana scriptin adi
+level_name                     = 0x00252104 (VA: 0x10252104)      // Yuklu olan mevcut haritanin (.wmb) dosya adi pointeri
+player_name                    = 0x00252108 (VA: 0x10252108)      // Acknex motor global degiskeni / pointeri ('player_name')
+session_name                   = 0x0025210C (VA: 0x1025210C)      // Acknex motor global degiskeni / pointeri ('session_name')
+server_name                    = 0x00252110 (VA: 0x10252110)      // Acknex motor global degiskeni / pointeri ('server_name')
+server_ip                      = 0x00252114 (VA: 0x10252114)      // Acknex motor global degiskeni / pointeri ('server_ip')
+work_dir                       = 0x00252118 (VA: 0x10252118)      // Acknex motor global degiskeni / pointeri ('work_dir')
+save_dir                       = 0x0025211C (VA: 0x1025211C)      // Acknex motor global degiskeni / pointeri ('save_dir')
+exe_dir                        = 0x00252120 (VA: 0x10252120)      // Acknex motor global degiskeni / pointeri ('exe_dir')
+player                         = 0x00252124 (VA: 0x10252124)      // Yerel oyuncu karakterinin (LocalPlayer) ENTITY* pointeri
+user_name                      = 0x00252128 (VA: 0x10252128)      // Acknex motor global degiskeni / pointeri ('user_name')
+passable_ent                   = 0x0025212C (VA: 0x1025212C)      // Acknex motor global degiskeni / pointeri ('passable_ent')
+path_name                      = 0x00252130 (VA: 0x10252130)      // Acknex motor global degiskeni / pointeri ('path_name')
+command_str                    = 0x00252134 (VA: 0x10252134)      // Acknex motor global degiskeni / pointeri ('command_str')
+level_ent                      = 0x00252138 (VA: 0x10252138)      // Yuklu haritanin (level .wmb) ana ENTITY* pointeri
+mouse_panel                    = 0x0025213C (VA: 0x1025213C)      // Fare veya oyun kumandasi girdi/hassasiyet degiskeni ('mouse_panel')
+render_d3dmaterial             = 0x00252144 (VA: 0x10252144)      // Acknex motor global degiskeni / pointeri ('render_d3dmaterial')
+render_d3dxeffect              = 0x00252148 (VA: 0x10252148)      // Acknex motor global degiskeni / pointeri ('render_d3dxeffect')
+render_material                = 0x0025214C (VA: 0x1025214C)      // Acknex motor global degiskeni / pointeri ('render_material')
+render_target                  = 0x00252150 (VA: 0x10252150)      // Acknex motor global degiskeni / pointeri ('render_target')
+render_stencil                 = 0x00252154 (VA: 0x10252154)      // Acknex motor global degiskeni / pointeri ('render_stencil')
+render_zbuffer                 = 0x00252158 (VA: 0x10252158)      // Acknex motor global degiskeni / pointeri ('render_zbuffer')
+video_overlay                  = 0x0025215C (VA: 0x1025215C)      // Goruntu, ekran veya oyun penceresi ayari ('video_overlay')
+hit                            = 0x00252168 (VA: 0x10252168)      // Son carpisma / c_trace vurus bilgisi yapisi (HIT*)
+matTexture                     = 0x0025216C (VA: 0x1025216C)      // Motor/Shader islemlerinde kullanilan 'matTexture' donusum matrisi
+matEffect                      = 0x00252170 (VA: 0x10252170)      // Shader/efekt sirasinda kullanilan aktif donusum matrisi
+matView                        = 0x00252174 (VA: 0x10252174)      // 3D dunyayi kamera uzayina ceviren 4x4 View Matrisi (W2S / ESP)
+matViewInv                     = 0x00252178 (VA: 0x10252178)      // Ters View Matrisi (kameranin dunya pozisyonu ve yon vektorleri)
+matProj                        = 0x0025217C (VA: 0x1025217C)      // 2D ekrana izdusum yapan 4x4 Projection Matrisi (W2S / ESP)
+matProjInv                     = 0x00252188 (VA: 0x10252188)      // Motor/Shader islemlerinde kullanilan 'matProjInv' donusum matrisi
+matWorld                       = 0x00252180 (VA: 0x10252180)      // Aktif cizilen nesnenin 4x4 World (Dunya) donusum matrisi
+matViewProj                    = 0x00252184 (VA: 0x10252184)      // Motor/Shader islemlerinde kullanilan 'matViewProj' donusum matrisi
+pdi                            = 0x002521E0 (VA: 0x102521E0)      // Acknex motor global degiskeni / pointeri ('pdi')
+pdimouse                       = 0x002521E4 (VA: 0x102521E4)      // Acknex motor global degiskeni / pointeri ('pdimouse')
+pds                            = 0x00252200 (VA: 0x10252200)      // Acknex motor global degiskeni / pointeri ('pds')
+pdsb                           = 0x00252204 (VA: 0x10252204)      // Acknex motor global degiskeni / pointeri ('pdsb')
+pd3d                           = 0x00252208 (VA: 0x10252208)      // Direct3D9 ana arayuz nesnesi pointeri (LPDIRECT3D9)
+pd3ddev                        = 0x0025220C (VA: 0x1025220C)      // Direct3D9 ana cihaz pointeri (LPDIRECT3DDEVICE9 - EndScene/Present/DIP hook)
+hWnd                           = 0x00252210 (VA: 0x10252210)      // Oyun penceresinin Windows pencere tutamaci (HWND)
+pd3dcaps                       = 0x00252214 (VA: 0x10252214)      // Direct3D9 ekran karti yetenek (D3DCAPS9) yapisi pointeri
+pbody                          = 0x002521F0 (VA: 0x102521F0)      // Acknex motor global degiskeni / pointeri ('pbody')
+pvertexdecl                    = 0x002521F4 (VA: 0x102521F4)      // Acknex motor global degiskeni / pointeri ('pvertexdecl')
+hInstance                      = 0x00252218 (VA: 0x10252218)      // Oyun uygulamasinin Windows modul tutamaci (HINSTANCE)
+hWndTarget                     = 0x0025221C (VA: 0x1025221C)      // Acknex motor global degiskeni / pointeri ('hWndTarget')
+pRectTarget                    = 0x00252220 (VA: 0x10252220)      // Acknex motor global degiskeni / pointeri ('pRectTarget')
+pPaths                         = 0x00252224 (VA: 0x10252224)      // Acknex motor global degiskeni / pointeri ('pPaths')
+pVars                          = 0x00252228 (VA: 0x10252228)      // Acknex motor global degiskeni / pointeri ('pVars')
+hWndParent                     = 0x0025222C (VA: 0x1025222C)      // Acknex motor global degiskeni / pointeri ('hWndParent')
+pdsbs                          = 0x0025223C (VA: 0x1025223C)      // Acknex motor global degiskeni / pointeri ('pdsbs')
+mat_effect1                    = 0x00252240 (VA: 0x10252240)      // Motor/Shader islemlerinde kullanilan 'mat_effect1' donusum matrisi
+mat_effect2                    = 0x00252244 (VA: 0x10252244)      // Motor/Shader islemlerinde kullanilan 'mat_effect2' donusum matrisi
+mat_effect3                    = 0x00252248 (VA: 0x10252248)      // Motor/Shader islemlerinde kullanilan 'mat_effect3' donusum matrisi
+mat_effect4                    = 0x0025224C (VA: 0x1025224C)      // Motor/Shader islemlerinde kullanilan 'mat_effect4' donusum matrisi
+mat_effect5                    = 0x00252250 (VA: 0x10252250)      // Motor/Shader islemlerinde kullanilan 'mat_effect5' donusum matrisi
+mat_effect6                    = 0x00252254 (VA: 0x10252254)      // Motor/Shader islemlerinde kullanilan 'mat_effect6' donusum matrisi
+mat_effect7                    = 0x00252258 (VA: 0x10252258)      // Motor/Shader islemlerinde kullanilan 'mat_effect7' donusum matrisi
+mat_effect8                    = 0x0025225C (VA: 0x1025225C)      // Motor/Shader islemlerinde kullanilan 'mat_effect8' donusum matrisi
+
+[3] GLOBAL OYUN VE MOTOR DEGISKEN OFSETLERI - ENGINE_VARS (acknex.dll RVA) (0 adet)
+
+[4] OYUN YAPISI (STRUCT) ALAN VE BAYRAK OFSETLERI (0 adet)
+
+[5] KLAVYE / FARE TUS DURUMU (key_*) OFSETLERI (acknex.dll RVA) (0 adet)
+
+[6] MOTOR VE TUS OLAY CALLBACK (on_*) OFSETLERI (acknex.dll RVA) (25 adet)
+on_mouse_left                  = 0x002466F4 (VA: 0x102466F4)      // Fare 'mouse_left' olayi tetiklendiginde cagrilan callback pointeri
+on_mouse_right                 = 0x002466FC (VA: 0x102466FC)      // Fare 'mouse_right' olayi tetiklendiginde cagrilan callback pointeri
+on_mouse_middle                = 0x002466F8 (VA: 0x102466F8)      // Fare 'mouse_middle' olayi tetiklendiginde cagrilan callback pointeri
+on_anykey                      = 0x00246760 (VA: 0x10246760)      // Herhangi bir klavye/fare tusuna basildiginda cagrilan callback pointeri
+on_click                       = 0x00246764 (VA: 0x10246764)      // Panel/ekran tiklamalarinda cagrilan callback pointeri
+on_mouse_stop                  = 0x00246768 (VA: 0x10246768)      // Fare 'mouse_stop' olayi tetiklendiginde cagrilan callback pointeri
+on_close                       = 0x0024676C (VA: 0x1024676C)      // Pencere kapatma isteginde cagrilan callback pointeri
+on_load                        = 0x00246770 (VA: 0x10246770)      // 'load' tusu veya motor olayi tetiklendiginde cagrilan callback fonksiyon pointeri
+on_level                       = 0x00246774 (VA: 0x10246774)      // Yeni harita yuklendiginde cagrilan callback pointeri
+on_frame                       = 0x002467A4 (VA: 0x102467A4)      // Her oyun karesinde (frame) cagrilan ana callback fonksiyon pointeri
+on_exit                        = 0x002467A0 (VA: 0x102467A0)      // Oyun kapanirken cagrilan callback pointeri
+on_message                     = 0x002467A8 (VA: 0x102467A8)      // Windows pencere mesaji (WndProc) yakalama callback pointeri
+on_server                      = 0x00246798 (VA: 0x10246798)      // Sunucu ag olaylarinda cagrilan callback pointeri
+on_client                      = 0x0024679C (VA: 0x1024679C)      // Istemci ag olaylarinda cagrilan callback pointeri
+on_d3d_lost                    = 0x002467AC (VA: 0x102467AC)      // Direct3D9 cihaz kaybinda (Alt+Tab vb.) cagrilan callback pointeri
+on_d3d_reset                   = 0x002467B0 (VA: 0x102467B0)      // Direct3D9 cihazi sifirlandiginda cagrilan callback pointeri
+on_sendpacket                  = 0x00252190 (VA: 0x10252190)      // 'sendpacket' tusu veya motor olayi tetiklendiginde cagrilan callback fonksiyon pointeri
+on_receivepacket               = 0x00252194 (VA: 0x10252194)      // 'receivepacket' tusu veya motor olayi tetiklendiginde cagrilan callback fonksiyon pointeri
+on_scanmessage                 = 0x00252198 (VA: 0x10252198)      // Klavye tarama kodu mesaji callback pointeri
+on_maximize                    = 0x00246784 (VA: 0x10246784)      // 'maximize' tusu veya motor olayi tetiklendiginde cagrilan callback fonksiyon pointeri
+on_minimize                    = 0x00246788 (VA: 0x10246788)      // 'minimize' tusu veya motor olayi tetiklendiginde cagrilan callback fonksiyon pointeri
+on_resize                      = 0x0024678C (VA: 0x1024678C)      // 'resize' tusu veya motor olayi tetiklendiginde cagrilan callback fonksiyon pointeri
+on_level_load                  = 0x00246790 (VA: 0x10246790)      // Harita yukleme olayinda cagrilan callback pointeri
+on_ent_remove                  = 0x00246794 (VA: 0x10246794)      // Bir ENTITY silinmeden hemen once cagrilan callback pointeri
+on_safe_logoff                 = 0x002467B4 (VA: 0x102467B4)      // 'safe_logoff' tusu veya motor olayi tetiklendiginde cagrilan callback fonksiyon pointeri
+
+====================================================================================================
+  Imza: ahmetbanka  |  dc : selda0911  |  by AhmetBanka
+====================================================================================================

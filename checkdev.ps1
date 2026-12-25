@@ -23,13 +23,31 @@ foreach ($dn in @('zuladrv', 'zuladrv2')) {
     }
 }
 
+# FileStream device'lerde calismaz; gercek CreateFileW kullan.
+$cfSrc = @'
+using System;
+using System.Runtime.InteropServices;
+public static class CF3 {
+  [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+  public static extern IntPtr CreateFileW(string name, uint access, uint share,
+      IntPtr sec, uint disp, uint flags, IntPtr tmpl);
+  [DllImport("kernel32.dll")]
+  public static extern bool CloseHandle(IntPtr h);
+}
+'@
+if (-not ('CF3' -as [type])) { Add-Type -TypeDefinition $cfSrc -ErrorAction Stop }
+
+# PS 5.1 0xC0000000'i negatif int yapar; UInt32 olarak ver.
+$access = [uint32]3221225472
 foreach ($dn in @('zuladrv', 'zuladrv2')) {
-    try {
-        $fs = [IO.File]::Open(('\\.\' + $dn), 'Open', 'Read', 'None')
-        $fs.Close()
+    $h = [CF3]::CreateFileW(('\\.\' + $dn), $access, 0,
+                            [IntPtr]::Zero, 3, 0, [IntPtr]::Zero)
+    if ($h -ne [IntPtr](-1) -and $h -ne [IntPtr]::Zero) {
+        [CF3]::CloseHandle($h) | Out-Null
         Write-Output ("CIHAZ ACILDI [" + $dn + "]")
-    } catch {
-        Write-Output ("CIHAZ ACILAMADI [" + $dn + "]: " + $_.Exception.InnerException.Message)
+    } else {
+        Write-Output ("CIHAZ ACILAMADI [" + $dn + "] err=" +
+                      [Runtime.InteropServices.Marshal]::GetLastWin32Error())
     }
 }
 

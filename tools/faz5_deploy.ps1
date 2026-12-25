@@ -5,6 +5,7 @@ Start-Sleep -Milliseconds 800
 Copy-Item 'C:\Users\Baran\Desktop\zula\build\ZulaHelper.exe' 'C:\zula\ZulaHelper.exe' -Force
 Copy-Item 'C:\Users\Baran\Desktop\zula\build\loader.exe' 'C:\zula\loader.exe' -Force
 Remove-Item 'C:\zula\overlay.log' -Force
+Remove-Item 'C:\zula\watch.log' -Force
 
 # --- overlay baslat ---
 $z = Get-Process zula | Select-Object -First 1

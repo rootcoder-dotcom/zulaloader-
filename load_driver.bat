@@ -1,70 +1,58 @@
 @echo off
 setlocal
-rem Kendini log dosyasina yeniden cagir; cikti load_log.txt'e yazilsin
-if not "%~1"=="log" (
-  >"%~dp0load_log.txt" echo load_driver basladi: %date% %time%
-  "%~f0" log >> "%~dp0load_log.txt" 2>&1
-  exit /b %errorlevel%
+echo ===== zuladrv yukleyici =====
+echo.
+
+rem [1] surucu yuklu mu?
+echo [1] device kontrol...
+powershell -NoProfile -ExecutionPolicy Bypass -Command ^
+  "$h = [System.IO.File]::Open('\\.\zuladrv2', 'Open', 'ReadWrite', 'None'); $h.Close(); Write-Host 'YUKLU'" ^
+  2>nul && goto already_loaded
+
+echo    surucu yok - kdmapper baslaniyor...
+echo.
+
+rem [2] zuladrv.sys yolu
+set SYSFILE=C:\zula\zuladrv.sys
+if not exist "%SYSFILE%" (
+  echo HATA: %SYSFILE% bulunamadi
+  echo C:\zula\ dizinine zuladrv.sys kopyalayin.
+  pause & exit /b 1
 )
 
-set SYS=%~dp0build\zuladrv.sys
-set SVC=zuladrv
-set CER=%~dp0certs\zula.cer
-
-echo ============================================
-echo  load_driver - %date% %time%
-echo ============================================
-
-if not exist "%SYS%" (
-  echo [HATA] %SYS% bulunamadi - once build_and_sign.bat calistirin
-  exit /b 1
+rem [3] kdmapper yolu
+set KDM=C:\Users\Baran\Desktop\zula\deps\kdmapper\kdmapper\kdmapper.exe
+if not exist "%KDM%" (
+  echo HATA: kdmapper.exe bulunamadi: %KDM%
+  pause & exit /b 1
 )
 
+echo [2] kdmapper: %KDM%
+echo [3] sys:      %SYSFILE%
 echo.
-echo [1/4] Sertifika machine store'a kuruluyor...
-if exist "%CER%" (
-  certutil -addstore -f Root "%CER%"
-  certutil -addstore -f TrustedPublisher "%CER%"
-) else (
-  echo [UYARI] %CER% yok, atlandi
-)
+
+rem [4] calistir
+"%KDM%" "%SYSFILE%"
+set KDEXIT=%ERRORLEVEL%
+echo.
+echo kdmapper exit=%KDEXIT%
+
+rem [5] 2 saniye bekle
+timeout /t 2 /nobreak >nul
+
+rem [6] device kontrol
+echo.
+echo [5] device kontrol...
+powershell -NoProfile -ExecutionPolicy Bypass -Command ^
+  "try { $h = [System.IO.File]::Open('\\.\zuladrv2','Open','ReadWrite','None'); $h.Close(); Write-Host 'OK: \\.\zuladrv2 acildi' } catch { try { $h2 = [System.IO.File]::Open('\\.\GLOBALROOT\Device\zuladrv2','Open','ReadWrite','None'); $h2.Close(); Write-Host 'OK: GLOBALROOT yolu acildi' } catch { Write-Host 'HATA: device acilamadi (admin gerekebilir)' } }"
 
 echo.
-echo [2/4] Servis guncelleniyor (%SVC%)...
-sc stop %SVC% >nul 2>&1
-sc delete %SVC% >nul 2>&1
-sc create %SVC% type= kernel start= demand binPath= "\??\%SYS%" DisplayName= "zuladrv"
-if errorlevel 1 (
-  echo [HATA] sc create basarisiz
-  exit /b 1
-)
+echo Tamam.
+pause
+exit /b 0
 
+:already_loaded
+echo    OK: surucu zaten yuklu (\Device\zuladrv2 acik)
 echo.
-echo [3/4] Driver baslatiliyor...
-sc start %SVC%
-if not errorlevel 1 goto loaded
-
-echo.
-echo [4/4] Baslatma basarisiz - imza denetimi engeli olabilir:
-sc query %SVC%
-echo.
-echo Test signing deneniyor...
-bcdedit /set testsigning on
-if errorlevel 1 (
-  echo [HATA] bcdedit basarisiz - Secure Boot acik olabilir
-  echo Alternatif: install_driver.bat'i yonetici olarak calistirin
-  exit /b 1
-)
-echo [OK] testsigning ACILDI
-echo [!] YENIDEN BASLATMA GEREKIYOR - restart sonrasi bu scripti tekrar calistirin
-exit /b 2
-
-:loaded
-echo.
-echo ============================================
-echo  [OK] DRIVER KERNEL SEVIYESINDE YUKLENDI
-echo ============================================
-sc query %SVC%
-echo.
-echo Cihaz: \\.\zuladrv  (Device: \Device\zuladrv)
+pause
 exit /b 0

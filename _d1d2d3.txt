@@ -1,0 +1,312 @@
+/* ================= D1+D2+D3: kutu geometrisi / cizim / suzge =================
+   Projeksiyon DONMUS: D0.5g G3 karari degistirilmez.
+   cam = view matrisinin t'si, forward = (cos p, sin p, -sin q),
+   fov = raw/65536, right = norm(cross((0,0,1),forward)), up = cross(forward,right).
+   Salt okuma: tum ent/vektor okumalari sread/rd32/rdflt veya __try/__except. */
+
+static bool  g_d1done   = false;
+static bool  g_d1yedek  = false;
+static int   g_d1offs   = -1;
+static int   g_d1tutan  = 0;
+static int   g_d1duzen  = -1;          /* 0 = [minx,miny,minz,maxx,maxy,maxz], 1 = [minx,maxx,...] */
+static int   g_d1mono   = 0;
+static float g_d1hNear  = 0.f;
+static float g_d1hFar   = 0.f;
+static float g_d1unitH[64] = {};
+static float g_d1lo[64][3] = {};
+static float g_d1hi[64][3] = {};
+static bool  g_d1bOk[64] = {};
+static int   g_d1n = 0;
+static int   g_d2drawn = 0;
+
+struct D1Proj
+{
+    float cam[3], fwd[3], right[3], up[3];
+    float f, W, H, aspect, vx, vy;
+    D3DVIEWPORT9 vp;
+};
+
+static bool d1_read_pos(void* ent, float p[3])
+{
+    p[0]=p[1]=p[2]=0.f;
+    if (!ent) return false;
+    int32_t a[3] = {0,0,0};
+    bool ok = true;
+    __try { memcpy(a, (uint8_t*)ent + 0x10, 12); }
+    __except(EXCEPTION_EXECUTE_HANDLER) { ok = false; }
+    if (!ok) return false;
+    if (a[0] == (int32_t)0x80000000 || a[1] == (int32_t)0x80000000 || a[2] == (int32_t)0x80000000) return false;
+    if (a[0]==0 && a[1]==0 && a[2]==0) return false;
+    p[0]=(float)a[0]/1024.f; p[1]=(float)a[1]/1024.f; p[2]=(float)a[2]/1024.f;
+    for (int k=0;k<3;k++) if (!is_finite_f(p[k]) || fabsf(p[k])>100000.f) return false;
+    return true;
+}
+
+static bool d1_setup(D1Proj& o)
+{
+    uint8_t* base = (uint8_t*)GetModuleHandleA("acknex.dll");
+    if (!base) return false;
+    Mat4 V{};
+    if (!mat4_read(rd32(base + 0x243F7C), V)) return false;
+    for (int k=0;k<3;k++) o.cam[k] = V.m[12+k];
+
+    uint32_t viewAnchor = rd32(base + 0x271E6C);
+    int32_t panI=0, tiltI=0, fovRaw=0;
+    bool pt=false, fok=false;
+    if (viewAnchor) {
+        __try {
+            memcpy(&panI, (void*)((uint8_t*)(uintptr_t)viewAnchor + 0x34), 4);
+            memcpy(&tiltI,(void*)((uint8_t*)(uintptr_t)viewAnchor + 0x38), 4);
+            pt = true;
+        } __except(EXCEPTION_EXECUTE_HANDLER) { pt = false; }
+        __try { memcpy(&fovRaw, (void*)((uint8_t*)(uintptr_t)viewAnchor + 0x48), 4); fok = true; }
+        __except(EXCEPTION_EXECUTE_HANDLER) { fok = false; }
+    }
+    float pan  = (pt && panI  != (int32_t)0x80000000) ? ((float)panI /65536.f)  : 0.f;
+    float tilt = (pt && tiltI != (int32_t)0x80000000) ? ((float)tiltI/65536.f)  : 0.f;
+    float cp=cosf(pan), sp=sinf(pan), cq=cosf(tilt), sq=sinf(tilt);
+    float fx=cp*cq, fy=sp*cq, fz=-sq;      /* tilt -1 (DONMUS) */
+    float L=sqrtf(fx*fx+fy*fy+fz*fz);
+    if (L>0.0001f) { fx/=L; fy/=L; fz/=L; } else { fx=0.f; fy=1.f; fz=0.f; }
+    o.fwd[0]=fx; o.fwd[1]=fy; o.fwd[2]=fz;
+    float rx=-fy, ry=fx, rz=0.f;            /* cross((0,0,1), fwd) */
+    float rL=sqrtf(rx*rx+ry*ry+rz*rz);
+    if (rL>0.0001f) { rx/=rL; ry/=rL; } else { rx=1.f; ry=0.f; }
+    o.right[0]=rx; o.right[1]=ry; o.right[2]=0.f;
+    float ux=fy*rz-fz*ry, uy=fz*rx-fx*rz, uz=fx*ry-fy*rx;
+    float uL=sqrtf(ux*ux+uy*uy+uz*uz);
+    if (uL>0.0001f) { ux/=uL; uy/=uL; uz/=uL; } else { ux=0.f; uy=0.f; uz=1.f; }
+    o.up[0]=ux; o.up[1]=uy; o.up[2]=uz;
+
+    float fov = 1.5708f;
+    if (fok && fovRaw != (int32_t)0x80000000) {
+        float r=(float)fovRaw/65536.f;
+        if (r>=0.2f && r<=2.6f) fov=r;
+    }
+    o.f = 1.f/tanf(fov*0.5f);
+    o.vp = D3DVIEWPORT9{}; o.vp.X=0; o.vp.Y=0; o.vp.Width=2560; o.vp.Height=1440;
+    if (g_dev9) { __try { D3DVIEWPORT9 q{}; if (SUCCEEDED(g_dev9->GetViewport(&q))) o.vp=q; } __except(EXCEPTION_EXECUTE_HANDLER) {} }
+    o.W=(float)o.vp.Width; o.H=(float)o.vp.Height;
+    if (!(o.W>1.f)) o.W=2560.f;
+    if (!(o.H>1.f)) o.H=1440.f;
+    o.vx=(float)o.vp.X; o.vy=(float)o.vp.Y;
+    o.aspect=(o.H>0.f)?(o.W/o.H):1.f;
+    return true;
+}
+
+static bool d1_project(const D1Proj& o, const float p[3], float* sx, float* sy, float* z)
+{
+    *sx=0.f; *sy=0.f; *z=0.f;
+    float dx=p[0]-o.cam[0], dy=p[1]-o.cam[1], dz=p[2]-o.cam[2];
+    float vx=dx*o.right[0]+dy*o.right[1]+dz*o.right[2];
+    float vy=dx*o.up[0]+dy*o.up[1]+dz*o.up[2];
+    float zz=dx*o.fwd[0]+dy*o.fwd[1]+dz*o.fwd[2];
+    *z=zz;
+    if (!(zz>0.1f) || !is_finite_f(zz)) return false;
+    float nx=vx*o.f/o.aspect/zz, ny=vy*o.f/zz;
+    *sx=(nx*0.5f+0.5f)*o.W+o.vx;
+    *sy=(-ny*0.5f+0.5f)*o.H+o.vy;
+    return is_finite_f(*sx)&&is_finite_f(*sy);
+}
+
+static void fazd1_measure(void)
+{
+    if (g_d1done) return;
+    if (!g_c2done) return;
+    if (!g_d05aLogged || !g_d05ArtisOk) return;
+    D1Proj pr;
+    if (!d1_setup(pr)) return;
+
+    struct VC { int idx; void* ent; float p[3]; };
+    VC vc[64]; int vn=0;
+    for (int i=0; i<g_candN && i<64; i++) {
+        float p[3];
+        if (!d1_read_pos(g_cands[i].ent, p)) continue;
+        VC v; v.idx=i; v.ent=g_cands[i].ent; memcpy(v.p,p,12);
+        vc[vn++]=v;
+    }
+    if (vn==0) return;
+
+    /* 1) ilk 8 adayin 0x00..0x40 hexdump'i (bir kez) */
+    for (int k=0; k<vn && k<8; k++) {
+        unsigned char buf[64]; memset(buf,0,sizeof(buf));
+        bool ok=true;
+        __try { memcpy(buf, (uint8_t*)vc[k].ent, 64); }
+        __except(EXCEPTION_EXECUTE_HANDLER) { ok=false; }
+        char hx[256]; hx[0]=0; int hp=0;
+        if (ok) for (int row=0; row<4; row++) {
+            char one[80]; int n=_snprintf_s(one,sizeof(one),_TRUNCATE,"%02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X",
+                buf[row*16],buf[row*16+1],buf[row*16+2],buf[row*16+3],buf[row*16+4],buf[row*16+5],buf[row*16+6],buf[row*16+7],
+                buf[row*16+8],buf[row*16+9],buf[row*16+10],buf[row*16+11],buf[row*16+12],buf[row*16+13],buf[row*16+14],buf[row*16+15]);
+            if (n>0) hp+=_snprintf_s(hx+hp,sizeof(hx)-hp,_TRUNCATE,"%s|",one);
+        }
+        Note("[D1] hex%d ent=0x%08X %s", k, (unsigned)(uintptr_t)vc[k].ent, ok?hx:"NOREAD");
+    }
+
+    /* 2) 0x00..0x400 arasinda 6 ardIsik float: MIN/MAX araligi taramasi */
+    int bestT=0; uint32_t bestOff=0; int bestDug=0;
+    for (uint32_t off=0; off+24<=0x400; off+=4) {
+        for (int dug=0; dug<2; dug++) {
+            int tutan=0;
+            for (int k=0;k<vn;k++) {
+                float f[6];
+                bool ok=true;
+                __try { memcpy(f,(uint8_t*)vc[k].ent+off,24); }
+                __except(EXCEPTION_EXECUTE_HANDLER) { ok=false; }
+                if (!ok) continue;
+                bool good=true;
+                for (int a=0;a<3;a++) {
+                    float mn = (dug==0)?f[a]   :f[a*2];
+                    float mx = (dug==0)?f[a+3] :f[a*2+1];
+                    float sp = mx-mn;
+                    if (!is_finite_f(mn)||!is_finite_f(mx)||!(mn<mx)||sp<5.f||sp>400.f) { good=false; break; }
+                }
+                if (good) tutan++;
+            }
+            if (tutan>=8 && tutan>bestT) { bestT=tutan; bestOff=off; bestDug=dug; }
+        }
+    }
+
+    for (int i=0;i<64;i++) { g_d1bOk[i]=false; g_d1lo[i][0]=g_d1lo[i][1]=g_d1lo[i][2]=0.f; g_d1hi[i][0]=g_d1hi[i][1]=g_d1hi[i][2]=0.f; g_d1unitH[i]=180.f; }
+    if (bestT>=8) {
+        g_d1yedek=false; g_d1offs=(int)bestOff; g_d1tutan=bestT; g_d1duzen=bestDug;
+        for (int k=0;k<vn;k++) {
+            float f[6]; bool ok=true;
+            __try { memcpy(f,(uint8_t*)vc[k].ent+bestOff,24); }
+            __except(EXCEPTION_EXECUTE_HANDLER) { ok=false; }
+            if (!ok) continue;
+            for (int a=0;a<3;a++) {
+                g_d1lo[vc[k].idx][a] = (bestDug==0)?f[a]   :f[a*2];
+                g_d1hi[vc[k].idx][a] = (bestDug==0)?f[a+3] :f[a*2+1];
+            }
+            g_d1bOk[vc[k].idx]=true;
+            g_d1unitH[vc[k].idx]=g_d1hi[vc[k].idx][2]-g_d1lo[vc[k].idx][2];
+        }
+    } else {
+        g_d1yedek=true; g_d1offs=-1; g_d1tutan=0; g_d1duzen=-1;
+        for (int k=0;k<vn;k++) { g_d1bOk[vc[k].idx]=true; g_d1unitH[vc[k].idx]=180.f; }
+    }
+    g_d1n=vn;
+
+    /* 4) dogrulama tablosu: en yakin 3 / en uzak 3 */
+    struct HH { float d,h; }; HH hh[64]; int hn=0;
+    for (int k=0;k<vn;k++) {
+        float sx,sy,z;
+        if (!d1_project(pr,vc[k].p,&sx,&sy,&z)) continue;
+        float dx=vc[k].p[0]-pr.cam[0], dy=vc[k].p[1]-pr.cam[1], dz=vc[k].p[2]-pr.cam[2];
+        float d=sqrtf(dx*dx+dy*dy+dz*dz);
+        float span=g_d1unitH[vc[k].idx];
+        float hp=span*pr.f/z*pr.H*0.5f;
+        if (!is_finite_f(hp)) continue;
+        hh[hn].d=d; hh[hn].h=hp; hn++;
+    }
+    for (int i=0;i<hn;i++) for (int j=i+1;j<hn;j++)
+        if (hh[j].d<hh[i].d) { HH t=hh[i]; hh[i]=hh[j]; hh[j]=t; }
+    g_d1hNear = (hn>0)?hh[0].h:0.f;
+    g_d1hFar  = (hn>0)?hh[hn-1].h:0.f;
+    bool okRange = (hn>=6);
+    if (okRange) for (int i=0;i<hn;i++) if (hh[i].h<8.f||hh[i].h>1400.f) { okRange=false; break; }
+    bool okMono = okRange && (hh[0].h>hh[hn-1].h);
+    if (okMono) for (int i=1;i<hn;i++) if (hh[i].h>hh[i-1].h+0.05f) { okMono=false; break; }
+    g_d1mono = okMono?1:0;
+
+    char nearS[160],farS[160]; nearS[0]=farS[0]=0; int a=0,b=0;
+    for (int i=0;i<3&&i<hn;i++) a+=_snprintf_s(nearS+a,sizeof(nearS)-a,_TRUNCATE,"%s%.1f",i?",":"",hh[i].h);
+    for (int i=0;i<3&&i<hn;i++) { int q=hn-1-i; b+=_snprintf_s(farS+b,sizeof(farS)-b,_TRUNCATE,"%s%.1f",i?",":"",hh[q].h); }
+    Note("[D1] yakin3=[%s] uzak3=[%s] h_yakin=%.2f h_uzak=%.2f mono=%d n=%d", nearS,farS,g_d1hNear,g_d1hFar,g_d1mono,hn);
+    Note("[D1] %s MINMAX=0x%X|%s tutan=%d duzen=%d h_yakin=%.2f h_uzak=%.2f mono=%d birim_y=%.2f",
+         g_d1yedek?"YEDEK":"", g_d1yedek?0u:(unsigned)g_d1offs, g_d1yedek?"YEDEK":"", g_d1tutan, g_d1duzen,
+         g_d1hNear,g_d1hFar,g_d1mono, g_d1yedek?180.f:g_d1unitH[0]);
+    Note("[D1] konum=taban taban=p ust=p+(0,0,y) merkez_alt=p-(0,0,y/2) merkez_ust=p+(0,0,y/2) (D4 karar verir)");
+    g_d1done=true;
+}
+
+static void d1d2d3_draw(void)
+{
+    LARGE_INTEGER q0{},q1{},freq{};
+    static LARGE_INTEGER s_freq{};
+    if (s_freq.QuadPart==0) QueryPerformanceFrequency(&s_freq);
+    freq=s_freq;
+    QueryPerformanceCounter(&q0);
+
+    if (!g_d1done) return;
+    static bool s_fWas=false;
+    bool fDown=(GetAsyncKeyState('F')&0x8000)!=0;
+    if (!fDown) { s_fWas=false; return; }
+    if (!s_fWas) { s_fWas=true; Note("[D2] F=basili (menu bagimsiz)"); }
+
+    D1Proj pr;
+    if (!d1_setup(pr)) return;
+    uint8_t* base=(uint8_t*)GetModuleHandleA("acknex.dll");
+    if (!base) return;
+    uint32_t camPtr=rd32(base+0x243E90), plrPtr=rd32(base+0x243F2C);
+
+    struct Box { float bx,by,top,w,dist; uint32_t addr; };
+    Box boxes[64]; int bn=0;
+    int aday=0, gecen=0, arka=0, dup=0, kendi=0, ekran=0, mesafe=0;
+
+    for (int i=0;i<g_candN && i<64;i++) {
+        void* ent=g_cands[i].ent;
+        float p[3];
+        if (!d1_read_pos(ent,p)) continue;
+        aday++;
+        uint32_t addr=(uint32_t)(uintptr_t)ent;
+        if (ent==(void*)(uintptr_t)camPtr || ent==(void*)(uintptr_t)plrPtr) { kendi++; continue; }
+
+        float sx,sy,z;
+        if (!d1_project(pr,p,&sx,&sy,&z)) { arka++; continue; }
+        float dx=p[0]-pr.cam[0], dy=p[1]-pr.cam[1], dz=p[2]-pr.cam[2];
+        float dist=sqrtf(dx*dx+dy*dy+dz*dz);
+        if (!is_finite_f(dist)||dist<0.5f||dist>20000.f) { mesafe++; continue; }
+
+        float hUnit = g_d1yedek?180.f:g_d1unitH[i];
+        float tp[3]={p[0],p[1],p[2]+hUnit};
+        float tx,ty,tz;
+        if (!d1_project(pr,tp,&tx,&ty,&tz)) { arka++; continue; }
+        float hpx=fabsf(sy-ty);
+        float wpx=hpx*0.45f;
+        float half=wpx*0.5f;
+        float L=sx-half, R=sx+half, T=ty, B=sy;
+        if (R<pr.vx || L>pr.vx+pr.W || B<pr.vy || T>pr.vy+pr.H) { ekran++; continue; }
+
+        bool isDup=false;
+        for (int k=0;k<bn;k++) {
+            float ddx=boxes[k].bx-sx, ddy=boxes[k].by-sy;
+            if (boxes[k].addr==addr || sqrtf(ddx*ddx+ddy*ddy)<3.f) { isDup=true; break; }
+        }
+        if (isDup) { dup++; continue; }
+        if (bn<64) { Box o{sx,sy,ty,wpx,dist,addr}; boxes[bn++]=o; }
+        else dup++;
+    }
+    gecen=bn;
+
+    QueryPerformanceCounter(&q1);
+    double hookMs = (freq.QuadPart>0)?(1000.0*(double)(q1.QuadPart-q0.QuadPart)/(double)freq.QuadPart):0.0;
+
+    ImDrawList* dl=ImGui::GetForegroundDrawList();
+    if (dl) {
+        const ImU32 col=IM_COL32(0,255,180,255);
+        const ImU32 dim=IM_COL32(0,255,180,110);
+        for (int k=0;k<bn;k++) {
+            Box& o=boxes[k];
+            dl->AddRect(ImVec2(o.bx-o.w*0.5f,o.top), ImVec2(o.bx+o.w*0.5f,o.by), col, 0.f, 0, 1.f);
+            dl->AddLine(ImVec2(pr.vx+pr.W*0.5f,pr.vy+pr.H), ImVec2(o.bx,o.by), dim, 1.f);
+            char distTxt[24]; _snprintf_s(distTxt,sizeof(distTxt),_TRUNCATE,"%dm",(int)(o.dist/100.f));
+            dl->AddText(ImVec2(o.bx-o.w*0.5f,o.by+2.f), col, distTxt);
+            char nm[16]; _snprintf_s(nm,sizeof(nm),_TRUNCATE,"%04X",(o.addr&0xFFFFu));
+            dl->AddText(ImVec2(o.bx-o.w*0.5f,o.top-12.f), col, nm);
+        }
+        char hud[160];
+        _snprintf_s(hud,sizeof(hud),_TRUNCATE,"aday=%d cizilen=%d elenen_dup=%d hook=%.3fms",aday,bn,dup,hookMs);
+        dl->AddText(ImVec2(pr.vx+6.f,pr.vy+6.f), col, hud);
+    }
+    g_d2drawn=bn;
+
+    static bool s_ev=false;
+    if (!s_ev) {
+        s_ev=true;
+        Note("[D2] cizilen=%d hud=ok hook=%.3fms", bn, hookMs);
+        Note("[D3] aday=%d gecen=%d elenen_arka=%d elenen_dup=%d elenen_kendi=%d elenen_ekran=%d elenen_mesafe=%d",
+             aday,gecen,arka,dup,kendi,ekran,mesafe);
+    }
+}

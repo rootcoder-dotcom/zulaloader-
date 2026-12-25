@@ -1,5 +1,5 @@
 #pragma once
-/* ZULA UI Tasarim Sistemi v1 - paylasilan durum + tokenlar.
+/* ZULA UI Tasarim Sistemi v2 - paylasilan durum + tokenlar.
    Tum yorumlar ASCII-only (c/g/i/o/s/u). */
 
 #include <Windows.h>
@@ -7,113 +7,207 @@
 #include <vector>
 #include <initializer_list>
 #include <cstdint>
+#include <mutex>
 #include "imgui.h"
 
 /* ================= cheat.cpp'den tasinan veri ================= */
-/* 1 sinif / 5 alan / 1 liste (spec) */
 struct Offs {
     uintptr_t speed = 0, recoil = 0, ammo = 0, team = 0, health = 0, list = 0;
-    void* cls = nullptr;        /* cozulen tek aday */
-    void* listField = nullptr;  /* liste alaninin field objesi (static okuma) */
+    void* cls = nullptr;
+    void* listField = nullptr;
     bool fromIni = false;
 };
 
 struct Cfg {
-    /* --- mevcut anahtarlar (config kaydet/yukle bunlari korur) --- */
-    bool esp = false, teamOnly = false, aim = false, noRecoil = false, ammo = false, speed = false;
-    int key = VK_RBUTTON;
+    /* --- temel / eski anahtarlar (cheat.cpp cfg_save/load bunlari korur) --- */
+    bool esp = false;              /* VISUAL ana anahtar: varsayilan KAPALI */
+    bool teamOnly = false;
+    bool aim = false;              /* AIM ana anahtar: varsayilan KAPALI */
+    bool noRecoil = false, ammo = false, speed = false;
     float fov = 8.f, speedVal = 2.5f;
 
-    /* --- Gorsel modulu (Asem 3 cizim baglaninca etkili; simdi ayar) --- */
-    bool box = true, nm = true, dist = true, hpBar = true, teamColor = true;
-    bool snapline = false, headDot = false, espKey = false;
-    float espDist = 150.f;         /* cizim mesafesi (birim) */
-    float circleFov = 8.f;         /* FOV cemberi (aim FOV'undan AYRI) */
+    /* --- VISUAL --- */
+    bool box = true, nm = true, dist = true, hpBar = true, teamColor = false;
+    bool snapline = false, headDot = false;
+    float espDist = 300000.f;      /* eski mm alani: 300 m ile esit tutulur */
+    float circleFov = 8.f;
     bool  circle = false;
-    float fillA = 0.35f;           /* dolgu saydamligi */
+    float fillA = 0.08f;
+    bool  fill = false;            /* dolgu: varsayilan KAPALI */
+    bool  chamfer = false;         /* kose kirpma: varsayilan KAPALI */
+    int   snapPos = 0;             /* 0 alt, 1 ust */
+    bool  weaponName = false;      /* silah adi: varsayilan KAPALI */
+    bool  visFade = false;         /* gorunurluk solmasi: varsayilan KAPALI */
+    bool  filtEnemy = true, filtTeam = false, filtSelf = false;
+    float maxDistM = 300.f;        /* 50..500 m */
+    float fontScale = 100.f;       /* yuzde 80..160 */
+    float thick = 2.f;             /* kenar kalinligi 1..6 px */
+    /* --- G2: kutu oturmasi --- */
+    float boxH = 210.f;            /* 120..400 birim, varsayilan 210 */
+    float boxRatio = 0.42f;        /* 0.30..0.60, varsayilan 0.42 */
+    bool  boxAuto = false;         /* acikken H_tahmin = 1.08*(cam_z-pos_z) */
+    /* --- K3: kafa ustu avatar --- */
+    bool  avatar = false;          /* avatar anahtari: varsayilan KAPALI */
+    char  avatarPath[260] = "C:\\zula\\avatar.png";
+    float avatarSize = 28.f;       /* 16..64 px, varsayilan 28 */
+    bool  offscreenArrow = false;
+    bool  behindWall = false;
+    int   colBox = 0, colName = 0, colSnap = 0, colHp = 0; /* palet indeksi */
+    bool  flags = true;            /* gorunurluk bayragi stili */
 
-    /* --- Nisan modulu --- */
-    bool aimSmooth = false, aimHead = true, aimTeam = false, aimHold = false;
-    int  aimTarget = 0;             /* 0 = en yakin, 1 = en az can */
-    int  aimKey = VK_RBUTTON;
-    float aimRange = 300.f;         /* menzil siniri (birim) */
-    float aimTilt = 80.f;           /* dikey sinirlama (tilt clamp, derece) */
+    /* --- AIM --- */
+    int   aimKeyMode = 0;          /* 0 basili tut, 1 ackapa */
+    int   aimPoint = 0;            /* 0 kafa, 1 gogus, 2 en yakin */
+    float aimFovPx = 120.f;        /* 20..400 px */
+    bool  aimFovCircle = true;
+    float aimSmoothVal = 35.f;     /* 0..100 */
+    float aimMaxDist = 200.f;      /* metre */
+    int   aimTarget = 0;           /* 0 nisangah en yakin, 1 en yakin, 2 en az can */
+    bool  aimVis = false;
+    float aimShake = 2.f;          /* 0..10 */
+    bool  aimCurve = true;
+    int   aimKey = VK_RBUTTON;
+    bool  aimHead = true;
+    bool  aimSmooth = false, aimTeam = false, aimHold = false, aimPredict = false;
+    float aimSmoothAmt = 0.30f;
+    float aimRange = 40000.f;
+    float aimTilt = 80.f;
 
-    /* --- Oyuncu modulu --- */
-    bool hpLock = false;           /* can sabitleme */
-    bool posMem = false;           /* pozisyon hatirlaniyor mu */
+    /* --- MISC --- */
+    bool fpsHud = true;
+    bool crosshair = false;
+    int  crossStyle = 0;           /* 0 nokta, 1 arti */
+    bool recoilPatch = false;      /* imza yok: hazir degil */
+    bool spreadPatch = false;      /* imza yok: hazir degil */
+    bool menuAnim = true;
+    bool hideEspMenu = false;
+    float crossLen = 10.f;
+    float crossGap = 4.f;
+
+    /* --- SKIN (offset yok: salt okunur hazir degil) --- */
+    bool skinModel = false, skinKnife = false, skinWeapon = false;
+    int  skinModelIdx = 0, skinKnifeIdx = 0, skinWeaponIdx = 0;
+
+    /* --- SILAH / OYUNCU (eski alanlar korunur) --- */
+    bool rapidFire = false, trigger = false;
+    bool hpLock = false;
+    float hpValue = 100.f;
+    bool posMem = false;
     float posX = 0.f, posY = 0.f, posZ = 0.f;
+    float saveX = 0.f, saveY = 0.f, saveZ = 0.f;
+    bool  hasSaved = false;
+    bool fullbright = false, thirdPerson = false;
 
-    /* --- Sistem --- */
-    int  menuKey = VK_INSERT;
-    /* wmOn (watermark) KALDIRILDI: UI v1'de watermark yok, kalinti alan silindi.
-       Eski cfg dosyalarindaki wmOn= satiri cfg_load tarafindan yok sayilir. */
-    int  theme = 0;                /* 0 normal, 1 sikik, 2 ferah */
-    float mx = 24.f, my = 96.f;    /* menu konumu (hatirlanir) */
+    /* --- SISTEM / ARAYUZ --- */
+    int   menuKey = VK_INSERT;
+    int   theme = 0;
+    float mx = 24.f, my = 96.f;
+    int   maxTargets = 40;
+    bool  textShadow = true;
+    bool  statusBar = true;
+    bool  keyHints = true;
+    float dimBg = 0.35f;
+    float dpiScale = 100.f;        /* yuzde 80..150 */
+    int   lang = 0;                /* 0 TR, 1 EN */
 };
 
 extern Cfg  cfg;
-extern Offs g_off;
+extern Offs g_uioff;
 extern std::string g_log;
+extern std::mutex  g_logMtx;
 extern DWORD g_pid;
 extern volatile bool g_open;
 
-/* ---- loader baglantisi (shared_ctl.h halkasi; cheat.cpp ctl thread'i) ----
-   Alan sahipligi shared_ctl.h'de: status/pid/acknexBase/viewAnchor/flags
-   alt bitleri LOADER yazar; log/logHead/entityCount/resolvedFields DLL yazar.
-   Bu struct sadece UI goruntusudur (100 ms'de bir kopyalanir). */
+struct LogGuard {
+    LogGuard()  { g_logMtx.lock(); }
+    ~LogGuard() { g_logMtx.unlock(); }
+};
+
 struct CtlSnap {
-    bool     ok = false;                  /* mapping + surum gecerli */
+    bool     ok = false;
     uint32_t flags = 0, pid = 0, entity = 0, fields = 0, logHead = 0;
     uint64_t ackBase = 0, viewAnchor = 0;
     char     status[128] = {};
 };
-void ctl_snapshot(CtlSnap* out);          /* render thread: goruntuyu al */
-void ctl_req_rescan();                    /* Yeniden coz: ZF_REQ_RESCAN */
-void ctl_req_eject();                     /* Cikar: ZF_REQ_EJECT */
+void ctl_snapshot(CtlSnap* out);
+void ctl_req_rescan();void ctl_req_eject();
 
 void cfg_save();
 void cfg_load();
 bool off_ok(const char* alan);
 int  mod_ready_count();
 void Note(const char* fmt, ...);
+void aim_feed_revert();
 
 /* ================= UI ================= */
 namespace ui {
-void ui_init();     /* CreateContext'ten hemen sonra, bir kez */
-void ui_show();     /* her karede */
-void frame_style(); /* S + olcekle bagimli stil (ui_show icinde cagrilir) */
+void ui_init();
+void ui_show();
+void frame_style();
 
-    /* renk tokenlari (spec: tek vurgu #8B5CF6) */
+/* UI'ye ozgu ayarlarin kalici dosyasi (cheat.cpp KORU alanlari degismez) */
+void ui_cfg_save();
+void ui_cfg_load();
+void ui_reset_defaults();
+
+/* sabit palet renk secici (0..6) */
+const ImVec4& palette_color(int idx);
+const char* palette_color_name(int idx, int lang);
+
     namespace col {
-        extern const ImVec4 bg, rail, card, sunken, hover;
-        extern const ImVec4 border, highlight;
-        extern const ImVec4 text, label, muted;
-        extern const ImVec4 accent, accentSoft, accentHi;
-        extern const ImVec4 ok, warn;
-        /* asagidakiler spec token listesinde YOK; tutarlilik icin tokenlastirildi
-           (ham {0,0,0,0}/{1,1,1,x} literalleri kaldirildi - denetim madde 9):
-             clear  = saydam zemin (ChildBg/ScrollbarBg/ResizeGrip)
-             scroll = beyaz %14 / %24 (scrollbar tutamac - beyaz+alfa ailesi)
-             dim    = modal karartma */
+        extern const ImVec4 bg, panel, card, border, text, muted;
+        extern const ImVec4 accent, accentDim, ok, warn;
+        extern const ImVec4 rail, sunken, hover, highlight, label;
+        extern const ImVec4 accentSoft, accentHi;
         extern const ImVec4 clear, scroll, scrollH, dim;
     }
 
-    /* olcek: S = clamp(round(ekranY/1080), 0.85, 1.5) */
     extern float S;
-    extern float A;                 /* sayfa gecis alfa (rail/header/status = 1) */
-    float px(float n);              /* n * S */
+    extern float A;
+    float px(float n);
 
-    ImU32 u32(const ImVec4& c);     /* A ile carpip IM_COL32 */
-    ImU32 u32a(const ImVec4& c, float m);  /* A*m alfa */
+    ImU32 u32(const ImVec4& c);
+    ImU32 u32a(const ImVec4& c, float m);
 
-    /* fontlar: base boyutla yuklenir, global olcek FontScaleMain ile uygulanir */
-    extern ImFont* f20;    /* segoeuib 20 - sayfa basligi */
-    extern ImFont* f14;    /* segoeui  14 - govde / varsayilan (Fonts[0]) */
-    extern ImFont* f14b;   /* segoeuib 14 - kart basligi */
-    extern ImFont* f13;    /* segoeui  13 - satir etiketi */
-    extern ImFont* f13b;   /* segoeuib 13 - logo / kullanici */
-    extern ImFont* f11;    /* segoeui  11 - sessiz metin */
-    extern ImFont* f11b;   /* segoeuib 11 - bolum etiketi / durum */
+    extern ImFont* f20;
+    extern ImFont* f14;
+    extern ImFont* f14b;
+    extern ImFont* f13;
+    extern ImFont* f13b;
+    extern ImFont* f11;
+    extern ImFont* f11b;
 }
 
+/* esp_e15.cpp durum cubugu telemetrisi + denetim olcumleri */
+extern float g_e15_last_ms;
+extern int   g_e15_nodes;
+extern int   g_e15_drawn;
+extern int   g_e15_reads_s;
+extern int   g_e15_stat_proj, g_e15_stat_box, g_e15_stat_fill, g_e15_stat_snap;
+extern int   g_e15_stat_name, g_e15_stat_dist, g_e15_stat_hp, g_e15_stat_hp_valid;
+extern int   g_e15_stat_dot, g_e15_stat_head, g_e15_stat_shadow, g_e15_stat_dash;
+extern int   g_e15_stat_team, g_e15_stat_enemy, g_e15_stat_unk, g_e15_stat_noviz;
+extern int   g_e15_stat_circle, g_e15_stat_cross, g_e15_stat_mono;
+extern int   g_e15_stat_weapon, g_e15_stat_arrow, g_e15_stat_aim;
+extern int   g_e15_stat_aim_circle, g_e15_stat_filt_enemy, g_e15_stat_filt_team;
+extern int   g_e15_stat_filt_self, g_e15_stat_visfade, g_e15_stat_behind;
+extern int   g_e15_stat_hud, g_e15_stat_hidemenu;
+extern float g_e15_stat_thick, g_e15_stat_font, g_e15_stat_namew;
+extern float g_e15_stat_circle_r, g_e15_stat_cross_len, g_e15_stat_cross_gap;
+extern float g_e15_stat_h_near, g_e15_stat_h_far;
+extern float g_e15_stat_aim_r;
+extern int   g_e15_aim_target_ok;
+
+/* UI denetim / arayuz olcumleri */
+namespace ui {
+extern int   g_ui_stat_status, g_ui_stat_hints, g_ui_stat_dim, g_ui_stat_slide;
+extern int   g_ui_stat_logo, g_ui_stat_watermark, g_ui_stat_fill, g_ui_stat_empty;
+extern int   g_ui_stat_lang, g_ui_stat_dpi, g_ui_stat_anim;
+extern int   g_ui_act_rescan, g_ui_act_proof, g_ui_act_cal, g_ui_act_clear;
+extern int   g_ui_act_save, g_ui_act_load, g_ui_act_reset, g_ui_act_pos;
+extern int   g_ui_act_audit, g_ui_act_reload;
+extern int   g_ui_audit_total, g_ui_audit_ok, g_ui_audit_fail, g_ui_audit_del;
+void ui_run_audit(void);
+}
+
+void esp_e15_force_calib_log(void);

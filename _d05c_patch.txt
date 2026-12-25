@@ -1,0 +1,252 @@
+﻿static void fazd05c(void)
+{
+    if (g_d0c5done || g_d05cLogged) return;
+    /* artis_raw 1.00 dogrulanmadan olcme baslama */
+    if (!g_d05aLogged || !g_d05ArtisOk) return;
+    const char* B = g_d05Build[0] ? g_d05Build : "?";
+    uint8_t* base = (uint8_t*)GetModuleHandleA("acknex.dll");
+    if (!base) {
+        Note("[D05c][build %s] gate=GECMEDI reason=acknex_base_NOREAD", B);
+        g_d0c5done = true; g_d05cLogged = true; return;
+    }
+
+    /* --- ayni karede tum okumalar --- */
+    uint32_t matVptr = rd32(base + 0x243F7C);
+    uint32_t matPptr = rd32(base + 0x243F84);
+    Mat4 V={}, P={};
+    bool vOk = mat4_read(matVptr, V);
+    bool pOk = mat4_read(matPptr, P);
+    D3DVIEWPORT9 vp={}; bool vpOk=false;
+    if (g_dev9) { __try { vpOk = SUCCEEDED(g_dev9->GetViewport(&vp)); } __except(EXCEPTION_EXECUTE_HANDLER) { vpOk=false; } }
+
+    /* raw M/P 16 float log helper (failure path) */
+    auto logRawMP = [&]() {
+        if (!vOk) { Note("[D05c][build %s] M16=NOREAD(UNMAPPED) ptr=%08X", B, (unsigned)matVptr); }
+        else {
+            char b1[256], b2[256], b3[256], b4[256];
+            _snprintf_s(b1,sizeof(b1),_TRUNCATE,"%.4f,%.4f,%.4f,%.4f", V.m[0],V.m[1],V.m[2],V.m[3]);
+            _snprintf_s(b2,sizeof(b2),_TRUNCATE,"%.4f,%.4f,%.4f,%.4f", V.m[4],V.m[5],V.m[6],V.m[7]);
+            _snprintf_s(b3,sizeof(b3),_TRUNCATE,"%.4f,%.4f,%.4f,%.4f", V.m[8],V.m[9],V.m[10],V.m[11]);
+            _snprintf_s(b4,sizeof(b4),_TRUNCATE,"%.4f,%.4f,%.4f,%.4f", V.m[12],V.m[13],V.m[14],V.m[15]);
+            Note("[D05c][build %s] M16 row0=[%s] row1=[%s] row2=[%s] row3=[%s]", B, b1,b2,b3,b4);
+        }
+        if (!pOk) { Note("[D05c][build %s] P16=NOREAD(UNMAPPED) ptr=%08X", B, (unsigned)matPptr); }
+        else {
+            char b1[256], b2[256], b3[256], b4[256];
+            _snprintf_s(b1,sizeof(b1),_TRUNCATE,"%.4f,%.4f,%.4f,%.4f", P.m[0],P.m[1],P.m[2],P.m[3]);
+            _snprintf_s(b2,sizeof(b2),_TRUNCATE,"%.4f,%.4f,%.4f,%.4f", P.m[4],P.m[5],P.m[6],P.m[7]);
+            _snprintf_s(b3,sizeof(b3),_TRUNCATE,"%.4f,%.4f,%.4f,%.4f", P.m[8],P.m[9],P.m[10],P.m[11]);
+            _snprintf_s(b4,sizeof(b4),_TRUNCATE,"%.4f,%.4f,%.4f,%.4f", P.m[12],P.m[13],P.m[14],P.m[15]);
+            Note("[D05c][build %s] P16 row0=[%s] row1=[%s] row2=[%s] row3=[%s]", B, b1,b2,b3,b4);
+        }
+    };
+
+    if (!vOk || !pOk) {
+        logRawMP();
+        Note("[D05c][build %s] A_wtv=NOREAD B_wtv=NOREAD C_wtv=NOREAD A_ctw=NOREAD B_ctw=NOREAD C_ctw=NOREAD sec_mod=yok secilen_konum=NOREAD merkez_dx=NOREAD dy=NOREAD gate=GECMEDI", B);
+        g_d0c5done = true; g_d05cLogged = true; return;
+    }
+
+    /* kamera adaylari */
+    float camA[3]; cam_from_view_row(V, camA); /* -(t.r0,t.r1,t.r2) */
+    float camT[3] = { V.m[12], V.m[13], V.m[14] }; /* t (row3 / translation) */
+    float r0[3] = { V.m[0], V.m[1], V.m[2] };
+    float r1[3] = { V.m[4], V.m[5], V.m[6] };
+    float r2[3] = { V.m[8], V.m[9], V.m[10] };
+    float c0[3] = { V.m[0], V.m[4], V.m[8] };
+    float c1[3] = { V.m[1], V.m[5], V.m[9] };
+    float c2[3] = { V.m[2], V.m[6], V.m[10] };
+
+    /* pan/tilt: viewAnchor +0x34/+0x38, 1024'e bol => radyan */
+    uint32_t viewAnchor = rd32(base + 0x271E6C);
+    float pan=0.f, tilt=0.f; bool panOk=false;
+    if (viewAnchor) {
+        int32_t panI=0, tiltI=0;
+        __try { sread((uint8_t*)(uintptr_t)viewAnchor+0x34,&panI,4); sread((uint8_t*)(uintptr_t)viewAnchor+0x38,&tiltI,4); panOk=true; } __except(EXCEPTION_EXECUTE_HANDLER){ panOk=false; }
+        pan = (float)panI / 1024.f; tilt = (float)tiltI / 1024.f;
+    }
+    const float D2R = 0.0174532925f;
+    float pr = pan*D2R, tr = tilt*D2R;
+    float cp=cosf(pr), sp=sinf(pr), ct=cosf(tr), st=sinf(tr);
+
+    /* 4 ileri vektor varyanti: yatay ±cos, z ±sin(tilt) */
+    float fwdV[4][3] = {
+        { sp*ct,  cp*ct,  st },
+        { sp*ct,  cp*ct, -st },
+        { sp*(-ct), cp*(-ct), st },
+        { sp*(-ct), cp*(-ct), -st }
+    };
+
+    auto dot3 = [&](float ax,float ay,float az, float bx,float by,float bz)->float{ return ax*bx+ay*by+az*bz; };
+    auto len3 = [&](float ax,float ay,float az)->float{ return sqrtf(ax*ax+ay*ay+az*az); };
+    auto angDeg = [&](float ax,float ay,float az, float bx,float by,float bz)->float{
+        float la=len3(ax,ay,az), lb=len3(bx,by,bz);
+        if(!(la>0.0001f) || !(lb>0.0001f)) return 9999.f;
+        float d=dot3(ax,ay,az,bx,by,bz)/(la*lb); if(d>1.f)d=1.f; if(d<-1.f)d=-1.f; return acosf(d)*57.2957795f;
+    };
+
+    struct ModeRes { float avgRatio; float minRatio; float maxRatio; float dev; float minDist; int n; bool passA; bool passC; float minAng; bool passB; const char* name; float cam[3]; float fwd[3]; };
+    auto evalMode = [&](const char* name, float camx,float camy,float camz, bool useRowDots, float fwdx,float fwdy,float fwdz)->ModeRes{
+        ModeRes r{}; r.name=name; r.cam[0]=camx; r.cam[1]=camy; r.cam[2]=camz; r.fwd[0]=fwdx; r.fwd[1]=fwdy; r.fwd[2]=fwdz;
+        r.minDist=999999.f; r.minRatio=999999.f; r.maxRatio=-999999.f; r.minAng=9999.f;
+        float sum=0,sum2=0; int n=0;
+        for(int i=0;i<g_candN && i<64;i++){
+            FazcCand& cnd = g_cands[i];
+            float dx=cnd.tx-camx, dy=cnd.ty-camy, dz=cnd.tz-camz;
+            float dist = sqrtf(dx*dx+dy*dy+dz*dz);
+            if(!(dist>0.01f) || !is_finite_f(dist)) continue;
+            if(dist < r.minDist) r.minDist = dist;
+            float vz;
+            if(useRowDots){ /* world_to_view: v_view.i = (v-cam).r_i */
+                vz = dx*r2[0] + dy*r2[1] + dz*r2[2];
+            } else { /* camera_to_world: v_view.i = (v-t).c_i */
+                vz = dx*c2[0] + dy*c2[1] + dz*c2[2];
+            }
+            float w = vz; /* w = v_view.z */
+            if(!(w > 0.0001f) || !is_finite_f(w)) continue;
+            float ratio = dist / w;
+            if(!is_finite_f(ratio)) continue;
+            sum += ratio; sum2 += ratio*ratio; n++;
+            if(ratio < r.minRatio) r.minRatio = ratio;
+            if(ratio > r.maxRatio) r.maxRatio = ratio;
+        }
+        r.n = n;
+        if(n>0){ r.avgRatio = sum/n; float var=(sum2/n)-(r.avgRatio*r.avgRatio); r.dev=(var>0)?sqrtf(var):0.f; }
+        else { r.avgRatio = 0.f; r.dev = 0.f; r.minRatio = 0.f; r.maxRatio = 0.f; }
+        r.passA = (n>0 && r.avgRatio>=0.80f && r.avgRatio<=1.25f);
+        r.passC = (r.minDist < 300.f);
+        /* B: 4 forward variants vs mode forward */
+        if (panOk) {
+            for(int k=0;k<4;k++){
+                float a = angDeg(fwdV[k][0],fwdV[k][1],fwdV[k][2], fwdx,fwdy,fwdz);
+                if(a < r.minAng) r.minAng = a;
+            }
+            r.passB = (r.minAng < 5.0f);
+        } else {
+            r.minAng = -1.f; /* NOREAD marker */
+            r.passB = false;
+        }
+        return r;
+    };
+
+    ModeRes wtv = evalMode("world_to_view", camA[0],camA[1],camA[2], true,  r2[0],r2[1],r2[2]);
+    ModeRes ctw = evalMode("camera_to_world", camT[0],camT[1],camT[2], false, c2[0],c2[1],c2[2]);
+
+    auto passCount = [&](const ModeRes& r)->int{ return (r.passA?1:0) + (r.passB?1:0) + (r.passC?1:0); };
+    int pcW = passCount(wtv);
+    int pcC = passCount(ctw);
+
+    ModeRes* sel = NULL;
+    const char* secMod = "yok";
+    if (pcW >= 2) { sel = &wtv; secMod = "world_to_view"; }
+    else if (pcC >= 2) { sel = &ctw; secMod = "camera_to_world"; }
+    /* if both >=2 prefer wtv (first) - deterministic */
+
+    /* D0 merkez testi secilen modun boru hattiyla */
+    float merkezDx = 99999.f, merkezDy = 99999.f; bool merkezOk = false;
+    if (sel && vpOk && vp.Width>0 && vp.Height>0) {
+        float cxp=(float)vp.X + (float)vp.Width*0.5f;
+        float cyp=(float)vp.Y + (float)vp.Height*0.5f;
+        float tx = sel->cam[0] + sel->fwd[0]*200.f;
+        float ty = sel->cam[1] + sel->fwd[1]*200.f;
+        float tz = sel->cam[2] + sel->fwd[2]*200.f;
+        float dxv = tx - sel->cam[0];
+        float dyv = ty - sel->cam[1];
+        float dzv = tz - sel->cam[2];
+        float vvz;
+        float vvx,vvy;
+        if (sel == &wtv) { vvx=dxv*r0[0]+dyv*r0[1]+dzv*r0[2]; vvy=dxv*r1[0]+dyv*r1[1]+dzv*r1[2]; vvz=dxv*r2[0]+dyv*r2[1]+dzv*r2[2]; }
+        else             { vvx=dxv*c0[0]+dyv*c0[1]+dzv*c0[2]; vvy=dxv*c1[0]+dyv*c1[1]+dzv*c1[2]; vvz=dxv*c2[0]+dyv*c2[1]+dzv*c2[2]; }
+        /* v_clip = v_view * P (satir vektoru), v_view=(vvx,vvy,vvz,1) */
+        float vc[4]; mul_row(P, vvx, vvy, vvz, 1.f, vc);
+        if (vc[3] > 0.0001f && is_finite_f(vc[3])) {
+            float ndcx = vc[0]/vc[3]; float ndcy = vc[1]/vc[3];
+            float sx = (ndcx*0.5f+0.5f)*(float)vp.Width + (float)vp.X;
+            float sy = (-ndcy*0.5f+0.5f)*(float)vp.Height + (float)vp.Y;
+            if (is_finite_f(sx) && is_finite_f(sy)) { merkezDx = sx-cxp; merkezDy = sy-cyp; merkezOk = true; }
+        } else {
+            merkezDx = 99999.f; merkezDy = 99999.f; /* arka/clip */
+        }
+    } else if (!sel) {
+        /* secim yok -> merkez testi yapilmaz */
+        merkezDx = 99999.f; merkezDy = 99999.f;
+    } else {
+        merkezDx = 99999.f; merkezDy = 99999.f; /* viewport NOREAD */
+    }
+
+    bool gate = (sel != NULL) && merkezOk && (fabsf(merkezDx) < 20.f) && (fabsf(merkezDy) < 20.f);
+
+    /* detay loglar (her mod ayri) */
+    auto fmtB = [&](const ModeRes& r, char* out, size_t os){
+        if(!panOk) _snprintf_s(out,os,_TRUNCATE,"NOREAD(panTilt)");
+        else _snprintf_s(out,os,_TRUNCATE,"%s(minAng=%.2fdeg)", r.passB?"GECTI":"GECMEDI", r.minAng);
+    };
+    char bW[64], bC[64]; fmtB(wtv,bW,sizeof(bW)); fmtB(ctw,bC,sizeof(bC));
+
+    Note("[D05c][build %s] artis_raw=%.2f (gate)", B, (double)g_d05ArtisRaw);
+    logRawMP();
+    Note("[D05c][build %s] camA=(%.2f,%.2f,%.2f) camT=(%.2f,%.2f,%.2f) panTilt=(%.2f,%.2f)%s",
+         B, camA[0],camA[1],camA[2], camT[0],camT[1],camT[2], pan, tilt, panOk?"":" NOREAD");
+    if (panOk) {
+        Note("[D05c][build %s] fwdVar0=(%.3f,%.3f,%.3f) fwdVar1=(%.3f,%.3f,%.3f) fwdVar2=(%.3f,%.3f,%.3f) fwdVar3=(%.3f,%.3f,%.3f)",
+             B, fwdV[0][0],fwdV[0][1],fwdV[0][2], fwdV[1][0],fwdV[1][1],fwdV[1][2], fwdV[2][0],fwdV[2][1],fwdV[2][2], fwdV[3][0],fwdV[3][1],fwdV[3][2]);
+    }
+    auto logMode = [&](const ModeRes& r){
+        Note("[D05c][build %s] mode=%s cam=(%.2f,%.2f,%.2f) fwd=(%.3f,%.3f,%.3f) A: n=%d avgRatio=%.4f dev=%.4f minR=%.4f maxR=%.4f passA=%d | B: %s | C: minDist=%.2f passC=%d | pass=%d/3",
+             B, r.name, r.cam[0],r.cam[1],r.cam[2], r.fwd[0],r.fwd[1],r.fwd[2],
+             r.n, r.avgRatio, r.dev, r.minRatio, r.maxRatio, (int)r.passA,
+             panOk?(r.passB?"GECTI":"GECMEDI"):"NOREAD",
+             r.minDist, (int)r.passC, (r.passA?1:0)+(r.passB?1:0)+(r.passC?1:0));
+        if (panOk) {
+            /* her varyant acisi */
+            float a0=angDeg(fwdV[0][0],fwdV[0][1],fwdV[0][2], r.fwd[0],r.fwd[1],r.fwd[2]);
+            float a1=angDeg(fwdV[1][0],fwdV[1][1],fwdV[1][2], r.fwd[0],r.fwd[1],r.fwd[2]);
+            float a2=angDeg(fwdV[2][0],fwdV[2][1],fwdV[2][2], r.fwd[0],r.fwd[1],r.fwd[2]);
+            float a3=angDeg(fwdV[3][0],fwdV[3][1],fwdV[3][2], r.fwd[0],r.fwd[1],r.fwd[2]);
+            Note("[D05c][build %s] mode=%s B_angles v0=%.2f v1=%.2f v2=%.2f v3=%.2f min=%.2f",
+                 B, r.name, a0,a1,a2,a3, r.minAng);
+        }
+    };
+    logMode(wtv);
+    logMode(ctw);
+
+    /* karar / fail-safe log */
+    if (!sel) {
+        logRawMP();
+        Note("[D05c][build %s] FAIL no-mode-2pass -> D1 GECILMEZ. camA=(%.2f,%.2f,%.2f) camT=(%.2f,%.2f,%.2f) panTilt=(%.2f,%.2f)%s",
+             B, camA[0],camA[1],camA[2], camT[0],camT[1],camT[2], pan, tilt, panOk?"":" NOREAD");
+    }
+
+    /* KANIT SATIRI (zorunlu) */
+    char aW[96], cW[96], aC[96], cC[96];
+    _snprintf_s(aW,sizeof(aW),_TRUNCATE,"%s(avgRatio=%.4f,n=%d)", wtv.passA?"GECTI":"GECMEDI", wtv.avgRatio, wtv.n);
+    _snprintf_s(cW,sizeof(cW),_TRUNCATE,"%s(minDist=%.1f)", wtv.passC?"GECTI":"GECMEDI", wtv.minDist);
+    _snprintf_s(aC,sizeof(aC),_TRUNCATE,"%s(avgRatio=%.4f,n=%d)", ctw.passA?"GECTI":"GECMEDI", ctw.avgRatio, ctw.n);
+    _snprintf_s(cC,sizeof(cC),_TRUNCATE,"%s(minDist=%.1f)", ctw.passC?"GECTI":"GECMEDI", ctw.minDist);
+    char bW2[80], bC2[80];
+    if(panOk){ _snprintf_s(bW2,sizeof(bW2),_TRUNCATE,"%s(minAng=%.2f)", wtv.passB?"GECTI":"GECMEDI", wtv.minAng); }
+    else { _snprintf_s(bW2,sizeof(bW2),_TRUNCATE,"NOREAD"); }
+    if(panOk){ _snprintf_s(bC2,sizeof(bC2),_TRUNCATE,"%s(minAng=%.2f)", ctw.passB?"GECTI":"GECMEDI", ctw.minAng); }
+    else { _snprintf_s(bC2,sizeof(bC2),_TRUNCATE,"NOREAD"); }
+
+    const char* secCamStr = "NOREAD";
+    char secCamBuf[64];
+    if (sel) { _snprintf_s(secCamBuf,sizeof(secCamBuf),_TRUNCATE,"(%.2f,%.2f,%.2f)", sel->cam[0], sel->cam[1], sel->cam[2]); secCamStr = secCamBuf; }
+    else { _snprintf_s(secCamBuf,sizeof(secCamBuf),_TRUNCATE,"(%.2f,%.2f,%.2f)", camA[0],camA[1],camA[2]); secCamStr = secCamBuf; }
+
+    char mdx[32], mdy[32];
+    if (sel && merkezOk) { _snprintf_s(mdx,sizeof(mdx),_TRUNCATE,"%.2f", merkezDx); _snprintf_s(mdy,sizeof(mdy),_TRUNCATE,"%.2f", merkezDy); }
+    else { _snprintf_s(mdx,sizeof(mdx),_TRUNCATE,"NOREAD"); _snprintf_s(mdy,sizeof(mdy),_TRUNCATE,"NOREAD"); }
+
+    Note("[D05c] A_wtv=%s B_wtv=%s C_wtv=%s A_ctw=%s B_ctw=%s C_ctw=%s sec_mod=%s secilen_konum=%s merkez_dx=%s dy=%s gate=%s",
+         aW, bW2, cW, aC, bC2, cC, secMod, secCamStr, mdx, mdy, gate?"GECTI":"GECMEDI");
+
+    /* secim kilidi (global) - D0 sonraki adimlar icin */
+    if (sel && gate) {
+        g_d05_meRefOk = g_d05_meRefOk; /* no-op, sadece durum korunur */
+        /* Not: secilen mod/cam globali mevcut kodda yok; D05c logu kanit. */
+    }
+
+    g_d0c5done = true;
+    g_d05cLogged = true;
+}

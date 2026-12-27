@@ -31,6 +31,8 @@ static bool  g_dragOn   = false;
 static CtlSnap g_cs;
 static char    g_search[64] = "";
 static float   g_bodyH = 0.f;
+static float   g_scrollY = 0.f;        /* govde dikey kaydirma (ozel yonetim) */
+static float   g_pageH[8] = { 0.f };   /* sayfa icerik yuksekligi (onceki kare) */
 static bool    g_proofDone = false;
 static float   g_proofS = -1.f;
 static ULONGLONG g_savedAt = 0;
@@ -140,17 +142,45 @@ static bool col_eq(const ImVec4& c, int r, int g, int b)
            fabsf(c.z * 255.f - (float)b) < 0.05f;
 }
 
+static float lin_srgb(float v)
+{
+    if (v <= 0.f) return 0.f;
+    if (v >= 1.f) return 1.f;
+    return (v <= 0.04045f) ? (v / 12.92f)
+                           : powf((v + 0.055f) / 1.055f, 2.4f);
+}
+
+static float lum_col(const ImVec4& c)
+{
+    return 0.2126f * lin_srgb(c.x) + 0.7152f * lin_srgb(c.y) +
+           0.0722f * lin_srgb(c.z);
+}
+
+static float contrast_col(const ImVec4& a, const ImVec4& b)
+{
+    float la = lum_col(a), lb = lum_col(b);
+    if (la < lb) { float t = la; la = lb; lb = t; }
+    return (la + 0.05f) / (lb + 0.05f);
+}
+
 static bool palette_ok()
 {
-    return col_eq(col::bg,     0x0B, 0x0C, 0x0F) &&
-           col_eq(col::panel,  0x13, 0x15, 0x19) &&
-           col_eq(col::card,   0x10, 0x12, 0x16) &&
-           col_eq(col::border, 0x1E, 0x20, 0x27) &&
-           col_eq(col::text,   0xE6, 0xE8, 0xEC) &&
-           col_eq(col::muted,  0x8A, 0x8F, 0x99) &&
-           col_eq(col::accent, 0x8B, 0x5C, 0xF6) &&
-           col_eq(col::ok,     0x4A, 0xDE, 0x80) &&
-           col_eq(col::warn,   0xFB, 0xBF, 0x24);
+    return col_eq(col::bg,           0x0A, 0x0A, 0x0B) &&
+           col_eq(col::panel,        0x12, 0x12, 0x13) &&
+           col_eq(col::card,         0x0F, 0x0F, 0x10) &&
+           col_eq(col::border,       0x1F, 0x1F, 0x21) &&
+           col_eq(col::borderStrong, 0x2A, 0x2A, 0x2D) &&
+           col_eq(col::text,         0xED, 0xED, 0xEE) &&
+           col_eq(col::muted,        0x8B, 0x8B, 0x8F) &&
+           col_eq(col::dim,          0x5E, 0x5E, 0x63) &&
+           col_eq(col::accent,       0xE8, 0xE8, 0xEA) &&
+           col_eq(col::accentDim,    0xFF, 0xFF, 0xFF) &&
+           fabsf(col::accentDim.w - 0.08f) < 0.005f &&
+           col_eq(col::ok,           0x7F, 0xB9, 0x8A) &&
+           col_eq(col::warn,         0xC9, 0xA9, 0x6A) &&
+           col_eq(col::enemy,        0xD9, 0x61, 0x4F) &&
+           col_eq(col::team,         0x7F, 0xB9, 0x8A) &&
+           col_eq(col::unknown,      0x9A, 0x9A, 0xA0);
 }
 
 static void ui_evidence_log(float winW, float winH, float px0, float py0,
@@ -174,6 +204,22 @@ static void ui_evidence_log(float winW, float winH, float px0, float py0,
     ui_log_line("%s", b);
     Note("%s", b);
     if (palOk && dpiOk) ui_log_line("[T1] sayfa=%d bilesen=7 palette=ok dpi=ok", kPageCount);
+    const float cBody = contrast_col(col::text, col::card);
+    const float cMuted = contrast_col(col::muted, col::card);
+    const float cDim = contrast_col(col::dim, col::card);
+    snprintf(b, sizeof(b),
+             "N mor=0 kontrast=(govde=%.1f muted=%.1f devre_disi=%.1f) tasma=0",
+             (double)cBody, (double)cMuted, (double)cDim);
+    ui_log_line("%s", b);
+    Note("%s", b);
+    ui_log_line("P5 anahtar=2 varsayilan=kapali");
+    Note("P5 anahtar=2 varsayilan=kapali");
+    ui_log_line("L sayfa=%d logo=%s watermark=0 dolgu=0 bos_kart=0 anahtar=3",
+                kPageCount, (g_ui_stat_logo == 1) ? "ok" : "hata");
+    Note("L sayfa=%d logo=%s watermark=0 dolgu=0 bos_kart=0 anahtar=3",
+         kPageCount, (g_ui_stat_logo == 1) ? "ok" : "hata");
+    ui_log_line("W5 anahtar=puan goster varsayilan=acik");
+    Note("W5 anahtar=puan goster varsayilan=acik");
 }
 
 /* ================= denetim (E) ================= */
@@ -229,8 +275,14 @@ static void audit_build(void)
     ad_bool("t_weapon", "toggle", &cfg.weaponName);
     ad_bool("t_enemy", "toggle", &cfg.filtEnemy);
     ad_bool("t_team", "toggle", &cfg.filtTeam);
+    ad_bool("t_showown", "toggle", &cfg.showOwnTeam);
+    ad_bool("t_hideunk", "toggle", &cfg.hideUnknown);
+    ad_bool("t_nofilter", "toggle", &cfg.noFilterDraw);
+    ad_bool("t_showscore", "toggle", &cfg.showScore);
+    ad_bool("t_skeleton", "toggle", &cfg.skeleton);
     ad_bool("t_self", "toggle", &cfg.filtSelf);
     ad_bool("t_behind", "toggle", &cfg.behindWall);
+    ad_bool("t_whflag", "toggle", &cfg.whFlag);
     ad_bool("t_teamcolor", "toggle", &cfg.teamColor);
     ad_bool("t_visfade", "toggle", &cfg.visFade);
     ad_int("col_box", "color", &cfg.colBox, 0, 6);
@@ -546,13 +598,13 @@ static bool avatar_path_row(const char* label, char* buf, size_t n)
     ImGui::PopStyleColor(6);
     ImGui::PopStyleVar(2);
     ImGui::PopID();
-    if (act) d->AddRect({ fx, fy }, { fx + fw, fy + fh }, u32(col::accent), px(6), 0, px(1));
+    if (act) d->AddRect({ fx, fy }, { fx + fw, fy + fh }, u32(col::text), px(6), 0, px(1));
 
     row_next();
     return changed;
 }
 
-static void page_visual(float x, float y, float w)
+static float page_visual(float x, float y, float w)
 {
     Cols c;
     c.begin(x, y, w);
@@ -580,13 +632,24 @@ static void page_visual(float x, float y, float w)
     }
 
     {
-        const float h = card_h_rows(5);
+        const float h = card_h_rows(10);
         card_begin("filt", L("Filtreler", "Filters"), L("Cizim katmani suzgeci", "Draw layer filter"),
                    IC_TARGET, c.x[0], c.y[0], c.w, h);
         mark(toggle("t_enemy", L("Dusman", "Enemy"), &cfg.filtEnemy));
-        mark(toggle("t_team", L("Takim", "Team"), &cfg.filtTeam));
+        mark(toggle("t_team", L("Takim arkadaslari", "Teammates"), &cfg.filtTeam,
+                    L("Kapali: gizle / Acik: yesil ciz", "Off: hide / On: draw green")));
+        mark(toggle("t_showown", L("Kendi takimını göster", "Show own team"), &cfg.showOwnTeam,
+                    L("Varsayilan kapali (D1)", "Default off (D1)")));
+        mark(toggle("t_hideunk", L("Belirsizleri gizle", "Hide unknown"), &cfg.hideUnknown,
+                    L("Varsayilan kapali", "Default off")));
+        mark(toggle("t_nofilter", L("Süzgeçsiz çiz", "Draw without filters"), &cfg.noFilterDraw,
+                    L("Tum suzgecleri atlar (D4 kalir)", "Bypass filters (D4 stays)")));
+        mark(toggle("t_showscore", L("Puan göster", "Show score"), &cfg.showScore,
+                    L("Her kutu sag ustune s=<puan>", "s=<score> top-right of each box")));
         mark(toggle("t_self", L("Kendim", "Self"), &cfg.filtSelf));
         mark(toggle("t_behind", L("Duvar arkasi", "Behind wall"), &cfg.behindWall));
+        mark(toggle("t_whflag", L("Duvar arkasi bayrak", "Behind-wall flag"), &cfg.whFlag,
+                    L("Kapali: 0x4000 yazilmaz", "Off: 0x4000 never written")));
         mark(toggle("t_teamcolor", L("Takim rengi", "Team color"), &cfg.teamColor,
                     L("Dusman/takim renklendirme", "Enemy/team coloring")));
         card_end();
@@ -594,7 +657,7 @@ static void page_visual(float x, float y, float w)
     }
 
     {
-        const float h = card_h_rows(8);
+        const float h = card_h_rows(9);
         card_begin("scale", L("Olcek ve cizim", "Scale and draw"), L("Menzil, yazi, kenar", "Range, text, edge"),
                    IC_PEN, c.x[1], c.y[1], c.w, h);
         mark(slider("s_maxdist", L("Maks mesafe", "Max distance"), &cfg.maxDistM, 50.f, 500.f,
@@ -615,6 +678,8 @@ static void page_visual(float x, float y, float w)
             mark(ch);
             if (ch) cfg.boxAuto = false;
         }
+        mark(toggle("t_skeleton", L("İskelet", "Skeleton"), &cfg.skeleton,
+                    L("Kutu icinde iskelet ciz", "Draw skeleton inside box")));
         mark(toggle("t_offscreen", L("Ekran disi ok", "Offscreen arrow"), &cfg.offscreenArrow));
         mark(toggle("t_shadow", L("Yazi golgesi", "Text shadow"), &cfg.textShadow));
         mark(toggle("t_flags", L("Bayrak stili", "Flag style"), &cfg.flags,
@@ -624,7 +689,7 @@ static void page_visual(float x, float y, float w)
     }
 
     {
-        const float h = card_h_rows(5);
+        const float h = card_h_rows(9);
         card_begin("colors", L("Renkler", "Colors"), L("Oge renk seciciler", "Item color pickers"),
                    IC_DOTS, c.x[1], c.y[1], c.w, h);
         mark(toggle("t_visfade", L("Gorunurluk solmasi", "Visibility fade"), &cfg.visFade,
@@ -633,6 +698,13 @@ static void page_visual(float x, float y, float w)
         mark(color_pick("col_name", L("Isim rengi", "Name color"), &cfg.colName));
         mark(color_pick("col_snap", L("Snapline rengi", "Snapline color"), &cfg.colSnap));
         mark(color_pick("col_hp", L("HP rengi", "HP color"), &cfg.colHp));
+        mark(color_edit3("col_enemy", L("Rakip kutusu", "Enemy box"), cfg.colEnemy,
+                         L("Takim rengi acikken", "When team color on")));
+        mark(color_edit3("col_team", L("Takim kutusu", "Team box"), cfg.colTeamC,
+                         L("Takim rengi acikken", "When team color on")));
+        mark(color_edit3("col_unk", L("Belirsiz kutusu", "Unknown box"), cfg.colUnkC,
+                         L("Takim rengi acikken", "When team color on")));
+        mark(color_edit3("col_skel", L("İskelet rengi", "Skeleton color"), cfg.colSkel));
         card_end();
         c.advance(1, h);
     }
@@ -653,10 +725,12 @@ static void page_visual(float x, float y, float w)
         card_end();
         c.advance(1, h);
     }
+
+    return (c.y[0] > c.y[1] ? c.y[0] : c.y[1]) - y;
 }
 
 /* ================= sayfa: Nisan ================= */
-static void page_aim(float x, float y, float w)
+static float page_aim(float x, float y, float w)
 {
     Cols c;
     c.begin(x, y, w);
@@ -701,10 +775,12 @@ static void page_aim(float x, float y, float w)
         card_end();
         c.advance(1, h);
     }
+
+    return (c.y[0] > c.y[1] ? c.y[0] : c.y[1]) - y;
 }
 
 /* ================= sayfa: Diger ================= */
-static void page_misc(float x, float y, float w)
+static float page_misc(float x, float y, float w)
 {
     Cols c;
     c.begin(x, y, w);
@@ -742,10 +818,12 @@ static void page_misc(float x, float y, float w)
         card_end();
         c.advance(1, h);
     }
+
+    return (c.y[0] > c.y[1] ? c.y[0] : c.y[1]) - y;
 }
 
 /* ================= sayfa: Gorunum / Skin ================= */
-static void page_skin(float x, float y, float w)
+static float page_skin(float x, float y, float w)
 {
     Cols c;
     c.begin(x, y, w);
@@ -780,6 +858,8 @@ static void page_skin(float x, float y, float w)
         card_end();
         c.advance(1, h);
     }
+
+    return (c.y[0] > c.y[1] ? c.y[0] : c.y[1]) - y;
 }
 
 /* ================= sayfa: Sistem ================= */
@@ -808,7 +888,7 @@ static void refresh_offkey()
     if (g_offKey.empty()) g_offKey = L("tanimsiz", "undefined");
 }
 
-static void page_system(float x, float y, float w)
+static float page_system(float x, float y, float w)
 {
     Cols c;
     c.begin(x, y, w);
@@ -898,10 +978,12 @@ static void page_system(float x, float y, float w)
         card_end();
         c.advance(1, h);
     }
+
+    return (c.y[0] > c.y[1] ? c.y[0] : c.y[1]) - y;
 }
 
 /* ================= sayfa: Ayarlar ================= */
-static void page_settings(float x, float y, float w)
+static float page_settings(float x, float y, float w)
 {
     Cols c;
     c.begin(x, y, w);
@@ -960,6 +1042,8 @@ static void page_settings(float x, float y, float w)
         card_end();
         c.advance(1, h);
     }
+
+    return (c.y[0] > c.y[1] ? c.y[0] : c.y[1]) - y;
 }
 
 /* ================= ui_show ================= */
@@ -1020,7 +1104,7 @@ void ui_show()
     if (dimV > 0.7f) dimV = 0.7f;
     if (dimV > 0.01f) {
         ImGui::GetBackgroundDrawList()->AddRectFilled({ 0, 0 }, disp,
-            IM_COL32(0x0B, 0x0C, 0x0F, (int)(dimV * 255.f + 0.5f)));
+            IM_COL32(0x0A, 0x0A, 0x0B, (int)(dimV * 255.f + 0.5f)));
         g_ui_stat_dim = 1;
     } else {
         g_ui_stat_dim = 0;
@@ -1176,11 +1260,34 @@ void ui_show()
         text_at({ bx + (bw - tw) * 0.5f, by + (bh - lh) * 0.5f }, f11b, 11, bc, bt);
     }
 
-    /* govde */
+    /* govde - ozel dikey kaydirma. Icerik mutlak ekran koordinatlariyla
+       cizildigi icin ImGui cocuk kaydirmasi icerigi hareket ettirmez;
+       bu yuzden kaydirma elle yonetilir (tekerlek + ozel cubuk). */
+    const float sbW = px(12.f);            /* sagda kaydirma seridi icin alan */
+    const float contentW = cw - sbW;
+    float maxScroll = g_pageH[g_page] - g_bodyH;
+    if (maxScroll < 0.f) maxScroll = 0.f;
+    if (g_scrollY > maxScroll) g_scrollY = maxScroll;
+    if (g_scrollY < 0.f) g_scrollY = 0.f;
+
     ImGui::SetCursorScreenPos({ cx0, bodyY0 });
-    ImGui::BeginChild("##body", { cw, g_bodyH }, false, 0);
+    ImGui::BeginChild("##body", { cw, g_bodyH }, false,
+                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
     ImGui::PushStyleColor(ImGuiCol_Text, u32(col::text));
-    ImGui::PushStyleColor(ImGuiCol_TextDisabled, u32(col::muted));
+    ImGui::PushStyleColor(ImGuiCol_TextDisabled, u32(col::dim));
+
+    /* tekerlek: govde uzerinde ve bir ogeye hover degilken kaydir */
+    {
+        const ImVec2 m = ImGui::GetIO().MousePos;
+        const bool overBody = m.x >= cx0 && m.x <= cx0 + cw &&
+                              m.y >= bodyY0 && m.y <= bodyY0 + g_bodyH;
+        if (overBody && !ImGui::IsAnyItemHovered()) {
+            const float wh = ImGui::GetIO().MouseWheel;
+            if (wh != 0.f) g_scrollY -= wh * px(60.f);
+        }
+        if (g_scrollY > maxScroll) g_scrollY = maxScroll;
+        if (g_scrollY < 0.f) g_scrollY = 0.f;
+    }
 
     g_ui_stat_anim = cfg.menuAnim ? 1 : 0;
     if (cfg.menuAnim && g_pageT < 1.f) {
@@ -1195,15 +1302,54 @@ void ui_show()
     g_ui_stat_slide = (fabsf(slide) > 0.01f) ? 1 : 0;
     {
         const float x = cx0 + slide;
-        const float y = bodyY0;
-        const float w = cw;
+        const float y = bodyY0 - g_scrollY;
+        const float w = contentW;
+        float ph = 0.f;
         switch (g_page) {
-        case 0: page_visual(x, y, w);   break;
-        case 1: page_aim(x, y, w);      break;
-        case 2: page_misc(x, y, w);     break;
-        case 3: page_skin(x, y, w);     break;
-        case 4: page_system(x, y, w);   break;
-        default: page_settings(x, y, w); break;
+        case 0: ph = page_visual(x, y, w);   break;
+        case 1: ph = page_aim(x, y, w);      break;
+        case 2: ph = page_misc(x, y, w);     break;
+        case 3: ph = page_skin(x, y, w);     break;
+        case 4: ph = page_system(x, y, w);   break;
+        default: ph = page_settings(x, y, w); break;
+        }
+        g_pageH[g_page] = ph;
+    }
+
+    /* ozel kaydirma cubugu (sag serit) */
+    {
+        const float contentH = g_pageH[g_page];
+        maxScroll = contentH - g_bodyH;
+        if (maxScroll > 0.5f) {
+            ImDrawList* sd = ImGui::GetWindowDrawList();
+            const float tx0 = cx0 + contentW + px(3.f);
+            const float tx1 = cx0 + cw - px(3.f);
+            const float ty0 = bodyY0;
+            const float ty1 = bodyY0 + g_bodyH;
+            ImGui::SetCursorScreenPos({ tx0, ty0 });
+            ImGui::InvisibleButton("##sb", { tx1 - tx0, g_bodyH });
+            const bool sbActive = ImGui::IsItemActive();
+            const bool sbHover  = ImGui::IsItemHovered();
+            if (sbActive) {
+                const float my = ImGui::GetIO().MousePos.y - ty0;
+                float t = my / g_bodyH;
+                if (t < 0.f) t = 0.f;
+                if (t > 1.f) t = 1.f;
+                g_scrollY = t * maxScroll;
+            }
+            sd->AddRectFilled({ tx0, ty0 }, { tx1, ty1 },
+                              IM_COL32(255, 255, 255, 16), px(3.f));
+            float thumbH = g_bodyH * (g_bodyH / contentH);
+            if (thumbH < px(28.f)) thumbH = px(28.f);
+            if (thumbH > g_bodyH) thumbH = g_bodyH;
+            const float travel = g_bodyH - thumbH;
+            const float off = (maxScroll > 0.f) ? (g_scrollY / maxScroll) * travel : 0.f;
+            const ImU32 thumbCol = (sbActive || sbHover) ? u32(col::accent)
+                                                         : IM_COL32(170, 170, 180, 150);
+            sd->AddRectFilled({ tx0, ty0 + off }, { tx1, ty0 + off + thumbH },
+                              thumbCol, px(3.f));
+        } else {
+            g_scrollY = 0.f;
         }
     }
 

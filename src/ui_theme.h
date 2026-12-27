@@ -27,17 +27,17 @@ struct Cfg {
     float fov = 8.f, speedVal = 2.5f;
 
     /* --- VISUAL --- */
-    bool box = true, nm = true, dist = true, hpBar = true, teamColor = false;
+    bool box = true, nm = true, dist = true, hpBar = true, teamColor = true;
     bool snapline = false, headDot = false;
     float espDist = 300000.f;      /* eski mm alani: 300 m ile esit tutulur */
     float circleFov = 8.f;
     bool  circle = false;
     float fillA = 0.08f;
     bool  fill = false;            /* dolgu: varsayilan KAPALI */
-    bool  chamfer = false;         /* kose kirpma: varsayilan KAPALI */
+    bool  chamfer = true;          /* kose kirpma */
     int   snapPos = 0;             /* 0 alt, 1 ust */
-    bool  weaponName = false;      /* silah adi: varsayilan KAPALI */
-    bool  visFade = false;         /* gorunurluk solmasi: varsayilan KAPALI */
+    bool  weaponName = false;      /* silah adi */
+    bool  visFade = true;          /* gorunurluk solmasi */
     bool  filtEnemy = true, filtTeam = false, filtSelf = false;
     float maxDistM = 300.f;        /* 50..500 m */
     float fontScale = 100.f;       /* yuzde 80..160 */
@@ -52,7 +52,17 @@ struct Cfg {
     float avatarSize = 28.f;       /* 16..64 px, varsayilan 28 */
     bool  offscreenArrow = false;
     bool  behindWall = false;
+    bool  whFlag = false;          /* M1: duvar arkasi bayrak biti (0x4000), varsayilan KAPALI */
+    bool  showOwnTeam = false;     /* P5: kendi takimini goster (varsayilan KAPALI) */
+    bool  hideUnknown = false;     /* P5: belirsizleri gizle (varsayilan KAPALI) */
+    bool  noFilterDraw = false;    /* A/L: suzgecsiz ciz (varsayilan KAPALI) */
+    bool  showScore = true;        /* W5: puan goster (varsayilan ACIK) */
     int   colBox = 0, colName = 0, colSnap = 0, colHp = 0; /* palet indeksi */
+    float colEnemy[3] = { 217.f/255.f, 97.f/255.f, 79.f/255.f };  /* #D9614F */
+    float colTeamC[3] = { 127.f/255.f, 185.f/255.f, 138.f/255.f };/* #7FB98A */
+    float colUnkC[3]  = { 154.f/255.f, 154.f/255.f, 160.f/255.f };/* #9A9AA0 */
+    float colSkel[3]  = { 60.f/255.f, 200.f/255.f, 90.f/255.f };  /* #3CC85A iskelet yesili */
+    bool  skeleton = true;         /* iskelet cizimi (varsayilan ACIK) */
     bool  flags = true;            /* gorunurluk bayragi stili */
 
     /* --- AIM --- */
@@ -155,11 +165,13 @@ const ImVec4& palette_color(int idx);
 const char* palette_color_name(int idx, int lang);
 
     namespace col {
-        extern const ImVec4 bg, panel, card, border, text, muted;
+        extern const ImVec4 bg, panel, card, border, borderStrong;
+        extern const ImVec4 text, muted, dim;
         extern const ImVec4 accent, accentDim, ok, warn;
+        extern const ImVec4 enemy, team, unknown;
         extern const ImVec4 rail, sunken, hover, highlight, label;
         extern const ImVec4 accentSoft, accentHi;
-        extern const ImVec4 clear, scroll, scrollH, dim;
+        extern const ImVec4 clear, scroll, scrollH;
     }
 
     extern float S;

@@ -25,7 +25,9 @@ static std::map<ImGuiID, Anim> g_anim;
 static float step(Anim& a, int i, bool target, float dur)
 {
     if (dur < 0.001f) dur = 0.001f;
-    const float dt = ImGui::GetIO().DeltaTime;
+    float dt = ImGui::GetIO().DeltaTime;
+    if (!(dt > 0.f)) dt = 0.f;              /* negatif/NaN savunma */
+    if (dt > 0.05f) dt = 0.05f;             /* kare hitch'i animasyonu sicratmasin */
     const float k = dt / dur;
     if (target) { a.v[i] += k; if (a.v[i] > 1.f) a.v[i] = 1.f; }
     else        { a.v[i] -= k; if (a.v[i] < 0.f) a.v[i] = 0.f; }
@@ -134,7 +136,7 @@ void card_begin(const char* id, const char* title, const char* subtitle,
     const float ix = x + pad + isz * 0.5f;
     const float icy = y + hdr * 0.5f;
     icon(ico, { ix, icy }, isz,
-         u32a(disabled ? col::muted : col::accent, disabled ? 0.4f : 1.f), px(1.5f));
+         u32(disabled ? col::dim : col::accent), px(1.5f));
 
     /* baslik 15 yari kalin + alt aciklama 11 muted */
     const float tx = x + pad + isz + px(12);
@@ -143,10 +145,10 @@ void card_begin(const char* id, const char* title, const char* subtitle,
     const float blockH = th + (sh > 0.f ? px(4) + sh : 0.f);
     const float ty = y + (hdr - blockH) * 0.5f;
     text_at({ tx, ty }, f14b, 15,
-            disabled ? col::muted : col::text, title, disabled ? 0.4f : 1.f);
+            disabled ? col::dim : col::text, title, 1.f);
     if (sh > 0.f)
         text_at({ tx, ty + th + px(4) }, f11, 11,
-                col::muted, subtitle, disabled ? 0.4f : 1.f);
+                disabled ? col::dim : col::muted, subtitle, 1.f);
 
     /* opsiyonel rozet (sag ust) */
     if (badge && *badge) {
@@ -157,9 +159,9 @@ void card_begin(const char* id, const char* title, const char* subtitle,
         const float bx = x + w - pad - bw;
         const float by = y + (hdr - bh) * 0.5f;
         d->AddRectFilled({ bx, by }, { bx + bw, by + bh },
-                         u32a(col::accentDim, disabled ? 0.4f : 1.f), px(10));
+                         u32(col::accentDim), px(10));
         text_at({ bx + (bw - bs.x) * 0.5f, by + (bh - bs.y) * 0.5f },
-                f11b, 11, badgeCol, badge, disabled ? 0.4f : 1.f);
+                f11b, 11, disabled ? col::dim : badgeCol, badge, 1.f);
     }
 
     g_cx = x + pad;
@@ -190,10 +192,10 @@ static void row_text(float x, float y, float rowH, const char* label,
     const float total = lh + gap + dh;
     const float y0 = y + (rowH - total) * 0.5f;
     text_at({ x, y0 }, f13, 13,
-            disabled ? col::muted : col::text, label, disabled ? 0.4f : 1.f);
+            disabled ? col::dim : col::text, label, 1.f);
     if (dh > 0.f)
-        text_at({ x, y0 + lh + gap }, f11, 11, col::muted, desc,
-                disabled ? 0.4f : 1.f);
+        text_at({ x, y0 + lh + gap }, f11, 11,
+                disabled ? col::dim : col::muted, desc, 1.f);
 }
 
 /* ---- toggle: 36x20, knob 16 ---- */
@@ -215,28 +217,30 @@ bool toggle(const char* id, const char* label, bool* v,
     ImGui::InvisibleButton("##t", { W, hitH });
     const bool hov = ImGui::IsItemHovered() && !disabled;
     const bool focused = ImGui::IsItemFocused() && !disabled;
-    if (hov || focused) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
     if (!disabled && ImGui::IsItemClicked()) { *v = !*v; changed = true; }
 
     Anim& an = g_anim[ImGui::GetID("##t")];
     const float t  = step(an, 0, *v, 0.16f);
-    const float ht = step(an, 1, hov || focused, 0.12f);
+    step(an, 1, hov || focused, 0.12f);
 
     ImDrawList* d = ImGui::GetWindowDrawList();
     const float al = disabled ? 0.4f : 1.f;
-    const ImVec4 offBg = lerpc(col::panel, col::border, ht * 0.5f);
-    const ImVec4 onBg  = col::accent;
+    /* N: acik iz #EDEDEE / knob #0A0A0B; kapali iz #2A2A2D / knob #8B8B8F */
+    const ImVec4 offBg = col::borderStrong;
+    const ImVec4 onBg  = col::text;
+    const ImVec4 offKn = col::muted;
+    const ImVec4 onKn  = col::bg;
     d->AddRectFilled({ tx, ty }, { tx + W, ty + H },
                      u32a(lerpc(offBg, onBg, t), al), R);
     d->AddRect({ tx, ty }, { tx + W, ty + H },
-               (focused || hov) ? u32a(col::accent, al * (0.4f + 0.6f * ht))
-                                : u32(col::border),
+               focused ? u32(col::text)
+                       : u32a(hov ? col::borderStrong : col::border, al),
                R, 0, px(1));
 
     const float inset = (H - knob) * 0.5f;
     const float kx = lerpf(tx + inset, tx + W - inset - knob, t);
     d->AddCircleFilled({ kx + knob * 0.5f, ty + H * 0.5f }, knob * 0.5f,
-                       u32a(col::text, al), 24);
+                       u32a(lerpc(offKn, onKn, t), al), 24);
 
     g_rowY += rowH + gap_row();
     ImGui::PopID();
@@ -296,7 +300,6 @@ bool keybind(const char* id, const char* label, int* key,
     const bool hov = ImGui::IsItemHovered() && !disabled;
     const bool clicked = !disabled && ImGui::IsItemClicked();
     const bool focused = ImGui::IsItemFocused() && !disabled;
-    if (hov || focused) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
 
     if (g_cap == key && clicked) g_cap = nullptr;
     else if (clicked) { g_cap = key; g_capT0 = GetTickCount(); }
@@ -323,9 +326,9 @@ bool keybind(const char* id, const char* label, int* key,
     d->AddRectFilled({ tx, ty }, { tx + W, ty + H },
                      u32a(lerpc(col::panel, col::card, ht), al), R);
     d->AddRect({ tx, ty }, { tx + W, ty + H },
-               cap ? u32a(col::accent, 1.f)
-                   : (focused ? u32a(col::text, 1.f)
-                              : u32a(lerpc(col::border, col::accent, ht), 1.f)),
+               cap ? u32(col::accent)
+                   : (focused ? u32(col::text)
+                              : u32(lerpc(col::border, col::borderStrong, ht))),
                R, 0, px(1));
 
     const float lh = tsize(f13, 13, "X").y;
@@ -335,7 +338,7 @@ bool keybind(const char* id, const char* label, int* key,
     } else {
         std::string nm = key_name(*key);
         text_at({ tx + px(12), ty + (H - lh) * 0.5f }, f13, 13,
-                disabled ? col::muted : col::text, nm.c_str(), al);
+                disabled ? col::dim : col::text, nm.c_str(), 1.f);
     }
 
     g_rowY += rowH + gap_row();
@@ -364,7 +367,6 @@ bool combo(const char* id, const char* label, int* v,
     const bool hov = ImGui::IsItemHovered() && !disabled;
     const bool clicked = !disabled && ImGui::IsItemClicked();
     const bool focused = ImGui::IsItemFocused() && !disabled;
-    if (hov || focused) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
 
     Anim& an = g_anim[ImGui::GetID("##c")];
     const float ht = step(an, 0, hov || focused, 0.12f);
@@ -377,13 +379,13 @@ bool combo(const char* id, const char* label, int* v,
     d->AddRect({ tx, ty }, { tx + W, ty + H },
                (open || clicked) ? u32(col::accent)
                                  : (focused ? u32(col::text)
-                                            : u32a(lerpc(col::border, col::accent, ht), 1.f)),
+                                            : u32(lerpc(col::border, col::borderStrong, ht))),
                R, 0, px(1));
 
     const int sel = (*v >= 0 && *v < n) ? *v : 0;
     const float lh = tsize(f13, 13, items[sel]).y;
     text_at({ tx + px(12), ty + (H - lh) * 0.5f }, f13, 13,
-            disabled ? col::muted : col::text, items[sel], al);
+            disabled ? col::dim : col::text, items[sel], 1.f);
 
     /* ok 10 */
     {
@@ -409,11 +411,11 @@ bool combo(const char* id, const char* label, int* v,
             if (rowHov || rowSel)
                 ImGui::GetWindowDrawList()->AddRectFilled(
                     { p.x + px(4), p.y }, { p.x + W - px(4), p.y + ih },
-                    u32(rowSel ? col::accentDim : col::panel), px(4));
+                    u32(rowSel ? col::borderStrong : col::panel), px(4));
             text_at({ p.x + px(12),
                       p.y + (ih - tsize(f13, 13, items[i]).y) * 0.5f },
                     f13, 13,
-                    rowSel ? col::accent : col::text, items[i]);
+                    col::text, items[i]);
             if (rowClk) {
                 if (*v != i) changed = true;
                 *v = i;
@@ -442,7 +444,7 @@ bool slider(const char* id, const char* label, float* v, float mn, float mx,
 
     const float lh = tsize(f13, 13, label).y;
     text_at({ x, y + px(2) }, f13, 13,
-            disabled ? col::muted : col::text, label, al);
+            disabled ? col::dim : col::text, label, 1.f);
 
     char buf[64];
     snprintf(buf, sizeof(buf), (fmt && *fmt) ? fmt : "%.0f", *v);
@@ -450,7 +452,7 @@ bool slider(const char* id, const char* label, float* v, float mn, float mx,
     const float vh = tsize(f11, 11, right).y;
     text_at({ x + tw - tsize(f11, 11, right).x,
               y + px(2) + (lh - vh) * 0.5f }, f11, 11,
-            disabled ? col::muted : col::muted, right, al);
+            disabled ? col::dim : col::muted, right, 1.f);
 
     const float ty = y + px(24);
     const float hitH = px(24);
@@ -460,7 +462,6 @@ bool slider(const char* id, const char* label, float* v, float mn, float mx,
     const bool hov = ImGui::IsItemHovered() && !disabled;
     const bool held = ImGui::IsItemActive() && ImGui::IsMouseDown(0) && !disabled;
     const bool focused = ImGui::IsItemFocused() && !disabled;
-    if (hov || focused) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
     if (held) {
         float nt = clamp01((ImGui::GetIO().MousePos.x - x) / (tw > 1.f ? tw : 1.f));
         float nv = mn + nt * (mx - mn);
@@ -475,21 +476,20 @@ bool slider(const char* id, const char* label, float* v, float mn, float mx,
     ImDrawList* d = ImGui::GetWindowDrawList();
     const float t = (mx > mn) ? clamp01((*v - mn) / (mx - mn)) : 0.f;
 
-    /* ince iz 4px */
+    /* ince iz 4px: bos #2A2A2D, dolu #EDEDEE, knob #EDEDEE */
     d->AddRectFilled({ x, ty - trackH * 0.5f }, { x + tw, ty + trackH * 0.5f },
-                     u32a(col::border, al), trackH * 0.5f);
+                     u32a(col::borderStrong, al), trackH * 0.5f);
     const float fx = x + tw * t;
     if (fx > x + px(1)) {
         d->AddRectFilled({ x, ty - trackH * 0.5f }, { fx, ty + trackH * 0.5f },
-                         u32a(held ? col::accent : col::muted, al),
-                         trackH * 0.5f);
+                         u32a(col::text, al), trackH * 0.5f);
     }
     /* knob 10 */
     d->AddCircleFilled({ fx, ty }, knob * 0.5f,
-                       u32a(held ? col::accent : col::text, al), 24);
+                       u32a(col::text, al), 24);
     if (held || focused)
         d->AddCircle({ fx, ty }, knob * 0.5f + px(2),
-                     u32a(held ? col::accent : col::border, al), 24, px(1));
+                     u32a(col::text, 1.f), 24, px(1));
 
     g_rowY += rowH + gap_row();
     ImGui::PopID();
@@ -529,18 +529,26 @@ bool segment(const char* id, const char* label, int* v,
         ImGui::InvisibleButton("##seg", { each, H });
         const bool hov = ImGui::IsItemHovered() && !disabled;
         const bool focused = ImGui::IsItemFocused() && !disabled;
-        if (hov || focused) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
         if (!disabled && ImGui::IsItemClicked()) {
             if (*v != i) { *v = i; changed = true; }
         }
         if (i == sel)
             d->AddRectFilled({ ox + px(2), ty + px(2) },
                              { ox + each - px(2), ty + H - px(2) },
-                             u32a(col::accentDim, al), px(4));
+                             u32a(col::borderStrong, al), px(4));
+        if (focused)
+            d->AddRect({ ox + px(1), ty + px(1) },
+                       { ox + each - px(1), ty + H - px(1) },
+                       u32(col::text), px(3), 0, px(1));
+        else if (hov)
+            d->AddRect({ ox + px(1), ty + px(1) },
+                       { ox + each - px(1), ty + H - px(1) },
+                       u32a(col::borderStrong, al), px(3), 0, px(1));
         const ImVec2 ts = tsize(f11, 11, items[i]);
-        const ImVec4 tc = (i == sel) ? col::accent : (hov ? col::text : col::muted);
+        const ImVec4 tc = disabled ? col::dim
+                        : ((i == sel || hov) ? col::text : col::muted);
         text_at({ ox + (each - ts.x) * 0.5f, ty + (H - ts.y) * 0.5f },
-                f11, 11, tc, items[i], al);
+                f11, 11, tc, items[i], 1.f);
         ImGui::PopID();
     }
 
@@ -566,7 +574,6 @@ bool button(const char* id, const char* label, bool primary, float w,
     const bool hov = ImGui::IsItemHovered() && !disabled;
     const bool act = ImGui::IsItemActive() && ImGui::IsMouseDown(0) && !disabled;
     const bool focused = ImGui::IsItemFocused() && !disabled;
-    if (hov || focused) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
     if (!disabled && ImGui::IsItemClicked()) changed = true;
 
     Anim& an = g_anim[ImGui::GetID("##b")];
@@ -585,16 +592,17 @@ bool button(const char* id, const char* label, bool primary, float w,
         d->AddRectFilled({ bx, by }, { bx + w, by + H },
                          u32a(lerpc(col::panel, col::card, ht), al), R);
         d->AddRect({ bx, by }, { bx + w, by + H },
-                   act || focused ? u32a(col::accent, al)
-                                  : u32a(lerpc(col::border, col::accent, ht), al),
+                   focused ? u32(col::text)
+                           : u32(lerpc(col::border, col::borderStrong, ht)),
                    R, 0, px(1));
     }
 
     const ImVec2 ts = tsize(f13, 13, label);
     const float dy = act ? px(1) : 0.f;
+    const ImVec4 txt = primary ? (disabled ? col::dim : col::bg)
+                               : (disabled ? col::dim : col::text);
     text_at({ bx + (w - ts.x) * 0.5f, by + (H - ts.y) * 0.5f + dy },
-            f13, 13, primary ? col::text : (disabled ? col::muted : col::text),
-            label, al);
+            f13, 13, txt, label, 1.f);
 
     ImGui::PopID();
     return changed;
@@ -616,7 +624,6 @@ bool color_pick(const char* id, const char* label, int* v, const char* desc)
     ImGui::InvisibleButton("##cp", { W, H });
     const bool hov = ImGui::IsItemHovered();
     const bool focused = ImGui::IsItemFocused();
-    if (hov || focused) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
     if (ImGui::IsItemClicked()) {
         int nv = (*v + 1) % 7;
         if (nv != *v) { *v = nv; changed = true; }
@@ -624,7 +631,8 @@ bool color_pick(const char* id, const char* label, int* v, const char* desc)
     ImDrawList* d = ImGui::GetWindowDrawList();
     d->AddRectFilled({ tx, ty }, { tx + W, ty + H }, u32(col::panel), R);
     d->AddRect({ tx, ty }, { tx + W, ty + H },
-               focused ? u32(col::accent) : u32a(lerpc(col::border, col::accent, hov ? 1.f : 0.f), 1.f),
+               focused ? u32(col::text)
+                       : u32(lerpc(col::border, col::borderStrong, hov ? 1.f : 0.f)),
                R, 0, px(1));
     const ImVec4& sw = palette_color(*v);
     d->AddRectFilled({ tx + px(8), ty + px(6) }, { tx + px(24), ty + H - px(6) },
@@ -635,6 +643,38 @@ bool color_pick(const char* id, const char* label, int* v, const char* desc)
     const float ax = tx + W - px(16), ay = ty + H * 0.5f;
     d->AddLine({ ax - px(4), ay - px(2) }, { ax, ay + px(2) }, u32(col::muted), px(1.5f));
     d->AddLine({ ax, ay + px(2) }, { ax + px(4), ay - px(2) }, u32(col::muted), px(1.5f));
+    g_rowY += rowH + gap_row();
+    ImGui::PopID();
+    return changed;
+}
+
+bool color_edit3(const char* id, const char* label, float col[3], const char* desc)
+{
+    ImGui::PushID(id);
+    bool changed = false;
+    const float rowH = row_h();
+    const float W = px(36), H = px(20), R = px(6);
+    const float x = g_cx, y = g_rowY;
+    row_text(x, y, rowH, label, desc, false);
+
+    const float sx = x + g_cw - W;
+    const float sy = y + (rowH - H) * 0.5f;
+    ImVec4 c4(col[0], col[1], col[2], 1.f);
+    ImGui::SetCursorScreenPos({ sx, sy });
+    char btnId[64]; snprintf(btnId, sizeof(btnId), "##cbtn_%s", id);
+    if (ImGui::ColorButton(btnId, c4, ImGuiColorEditFlags_NoTooltip | ImGuiColorEditFlags_AlphaOpaque,
+                           ImVec2(W, H))) {
+        ImGui::OpenPopup("##cpop");
+    }
+    if (ImGui::BeginPopup("##cpop")) {
+        ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(col::panel.x, col::panel.y, col::panel.z, 1.f));
+        if (ImGui::ColorPicker3("##cpk", col,
+                ImGuiColorEditFlags_NoSidePreview | ImGuiColorEditFlags_PickerHueBar)) {
+            changed = true;
+        }
+        ImGui::PopStyleColor();
+        ImGui::EndPopup();
+    }
     g_rowY += rowH + gap_row();
     ImGui::PopID();
     return changed;
@@ -690,7 +730,6 @@ bool nav_item(const char* id, const char* label, Icon ico, bool active)
     ImGui::InvisibleButton("##n", { W, H });
     const bool hov = ImGui::IsItemHovered();
     const bool focused = ImGui::IsItemFocused();
-    if (hov) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
     const bool clicked = ImGui::IsItemClicked();
 
     Anim& an = g_anim[ImGui::GetID("##n")];
@@ -700,12 +739,13 @@ bool nav_item(const char* id, const char* label, Icon ico, bool active)
     ImDrawList* d = ImGui::GetWindowDrawList();
     if (at > 0.01f)
         d->AddRectFilled(p, { p.x + W, p.y + H },
-                         u32a(col::accentDim, at), R);
-    /* hover'da border acilir */
+                         u32a(col::borderStrong, at), R);
+    /* hover'da border #2A2A2D; odak halkasi 1px #EDEDEE */
     if (ht > 0.01f)
         d->AddRect(p, { p.x + W, p.y + H },
-                   focused ? u32(col::text) : u32a(col::border, ht), R, 0, px(1));
-    /* aktif sol serit 3px accent */
+                   focused ? u32(col::text)
+                           : u32a(col::borderStrong, ht), R, 0, px(1));
+    /* aktif sol serit 3px #E8E8EA */
     if (at > 0.02f) {
         const float sw = px(3);
         d->AddRectFilled({ p.x, p.y + px(4) }, { p.x + sw, p.y + H - px(4) },
@@ -716,7 +756,7 @@ bool nav_item(const char* id, const char* label, Icon ico, bool active)
     const float icx = p.x + px(16) + isz * 0.5f;
     const float icy = p.y + H * 0.5f;
     icon(ico, { icx, icy }, isz,
-         active ? u32(col::accent) : u32(lerpc(col::muted, col::text, ht)), px(1.5f));
+         active ? u32(col::text) : u32(lerpc(col::muted, col::text, ht)), px(1.5f));
 
     const float lx = p.x + px(16) + isz + px(12);
     const float lh = tsize(f13, 13, label).y;
@@ -760,13 +800,16 @@ bool search_field(const char* id, char* buf, size_t n, float w)
     ImGui::PushItemWidth(w - px(40));
     const bool changed = ImGui::InputTextWithHint("##ara", "ara...", buf, n);
     const bool act = ImGui::IsItemActive();
+    const bool hov = ImGui::IsItemHovered();
     ImGui::PopItemWidth();
     ImGui::PopFont();
     ImGui::PopStyleColor(6);
     ImGui::PopStyleVar(2);
 
     d->AddRect(p, { p.x + w, p.y + H },
-               act ? u32(col::accent) : u32(col::border), px(8), 0, px(1));
+               act ? u32(col::text)
+                   : (hov ? u32(col::borderStrong) : u32(col::border)),
+               px(8), 0, px(1));
 
     ImGui::PopID();
     return changed;

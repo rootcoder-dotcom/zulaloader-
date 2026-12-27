@@ -39,14 +39,14 @@ if (-not ('CF3' -as [type])) { Add-Type -TypeDefinition $cfSrc -ErrorAction Stop
 
 # PS 5.1 0xC0000000'i negatif int yapar; UInt32 olarak ver.
 $access = [uint32]3221225472
-foreach ($dn in @('zuladrv', 'zuladrv2')) {
-    $h = [CF3]::CreateFileW(('\\.\' + $dn), $access, 0,
+foreach ($p in @('\\.\zuladrv', '\\.\zuladrv2', '\\.\GLOBALROOT\Device\zuladrv2')) {
+    $h = [CF3]::CreateFileW($p, $access, 0,
                             [IntPtr]::Zero, 3, 0, [IntPtr]::Zero)
     if ($h -ne [IntPtr](-1) -and $h -ne [IntPtr]::Zero) {
         [CF3]::CloseHandle($h) | Out-Null
-        Write-Output ("CIHAZ ACILDI [" + $dn + "]")
+        Write-Output ("CIHAZ ACILDI [" + $p + "]")
     } else {
-        Write-Output ("CIHAZ ACILAMADI [" + $dn + "] err=" +
+        Write-Output ("CIHAZ ACILAMADI [" + $p + "] err=" +
                       [Runtime.InteropServices.Marshal]::GetLastWin32Error())
     }
 }

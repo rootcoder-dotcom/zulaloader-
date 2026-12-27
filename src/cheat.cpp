@@ -1268,6 +1268,15 @@ static LRESULT __stdcall hk_proc(HWND h, UINT msg, WPARAM w, LPARAM l)
        pencereye gittigi icin konsol/launcher ondeyken calismiyordu.
        ESC de ayni thread'de (g_toggle = -1). Burada ikisi de YOK. */
 
+    /* IMLEC: menu acikken OS imleci ASLA gorunmesin. WM_SETCURSOR'da
+       varsayilan pencere isleyicisi sinif imlecini geri koyar; tiklama/
+       aktivasyonda "ikinci imlec" gibi gorunen sey budur. Burada yutulur
+       ve imlec NULL'a cekilir -> tek imlec: ImGui yazilim imleci. */
+    if (g_open && msg == WM_SETCURSOR) {
+        if (g_oSetCursor) g_oSetCursor(NULL); else ::SetCursor(NULL);
+        return 0;
+    }
+
     if (g_open && ImGui_ImplWin32_WndProcHandler(h, msg, w, l)) return 0;
 
     /* menu acikken oyunun girdisi YUTULUR:

@@ -1,4 +1,4 @@
-﻿/* ============================================================
+/* ============================================================
    esp_e15.cpp - Zula ESP (acknex.dll 8.4.6.1, SizeOfImage 00A4C000)
    Sabit ofsetler:
      ENGINE_VARS  = base + 0x251770
@@ -23,23 +23,9 @@
 #include "imgui.h"
 #include "ui_theme.h"
 
-#define E1_OFS_MODEL 0x0C        /* eski model pointer (yedek) */
-#define E1_OFS_MODEL_NEW 0x260   /* H1: model pointer */
-#define E1_OFS_NAME  0x08        /* H1: entity name char* */
+#define E1_OFS_MODEL 0x0C
 #define E1_OFS_POS   0x10
 #define E1_OFS_FLAGS 0x34
-#define E1_MODEL_FILENAME 0x10   /* H1/H3: model+0x10 dosya adi */
-#define E1_EV_OFF 0x251770
-#define E1_FIRST_ENTITY_OFF 0x273E80
-#define E1_HEAP_MIN_OFF 0x273E84
-#define E1_HEAP_MAX_OFF 0x273E88
-#define E1_EV_MATVIEW 0xA04
-#define E1_EV_MATPROJ 0xA0C
-#define E1_EV_MATVIEWPROJ 0xA14
-#define E1_EV_CAMERA 0x918
-#define E1_EV_ME 0x928
-#define E1_EV_PLAYER 0x9B4
-#define E1_EV_PD3DDEV 0xA9C
 #define E1_FLAG_WH   0x4000u
 #define ESP_MAX      2048
 #define ESP_WALK     2048
@@ -49,6 +35,7 @@
    self yalnizca bu yerel konuma cok yakin CHAR_* dugumleri icin isaretlenir. */
 #define LOCAL_BBOX_RANGE 60.f
 #define SELF_LOCAL_RADIUS 60.f
+#define W1_HP_MAX 200   /* gercek max can (~200); olumde alan 0'a duser */
 
 /* cheat.cpp: gercek D3D9 viewport olculeri */
 extern void esp_e15_get_viewport(float* vx, float* vy, float* vw, float* vh);
@@ -95,7 +82,7 @@ static bool lwrite(uintptr_t addr, const void* data, size_t n)
 
 static void e15_log(const char* fmt, ...)
 {
-    char b[2048];
+    char b[512];
     va_list a;
     va_start(a, fmt);
     vsnprintf(b, sizeof(b), fmt, a);
@@ -147,25 +134,17 @@ static bool e15_valid_proj(const float m[16])
 
 /* ================= R2b: sabit adresleri dogrula ve kilitle ================= */
 static uint64_t g_acknex_base = 0;
-static uint64_t g_mod_size = 0;
 static uint64_t g_r2b_ev = 0;
 static uint64_t g_r2b_view = 0;
 static uint64_t g_r2b_proj = 0;
-static uint64_t g_r2b_mvp = 0;
 static uint64_t g_r2b_anchor = 0;
 static uint64_t g_r2b_head = 0;       /* FirstEntity SLOT adresi (base+0x273E80) */
 static int      g_r2b_gate = 0;       /* 0=FAIL, 1=OK */
-
-static uint64_t e15_ev_addr(void)
-{
-    if (g_r2b_ev) return g_r2b_ev;
-    if (g_acknex_base) return g_acknex_base + E1_EV_OFF;
-    return 0;
-}
+static volatile LONG g_discovery_done = 0; /* M3: kesif bitti; sonra gate cizimi etkilemez */
 
 static void r2b_discovery(void)
 {
-    if (g_r2b_gate == 1) return;
+    if (g_discovery_done) return;
 
     HMODULE hm = GetModuleHandleA("acknex.dll");
     if (!hm) {
@@ -180,14 +159,9 @@ static void r2b_discovery(void)
 
     uint64_t base = (uint64_t)(uintptr_t)hm;
     g_acknex_base = base;
-    {
-        MODULEINFO mi{};
-        if (K32GetModuleInformation(GetCurrentProcess(), hm, &mi, sizeof(mi)))
-            g_mod_size = (uint64_t)mi.SizeOfImage;
-    }
 
-    uint64_t evAddr = base + E1_EV_OFF;
-    uint64_t headSlot = base + E1_FIRST_ENTITY_OFF;
+    uint64_t evAddr = base + 0x251770;
+    uint64_t headSlot = base + 0x273E80;
     uint64_t anchorSlot = base + 0x27FFB8;
 
     bool okViewPtr = false, okProjPtr = false, okHead = false;
@@ -214,6 +188,7 @@ static void r2b_discovery(void)
         g_r2b_anchor = anchorSlot;
         g_r2b_head = headSlot;
         g_r2b_gate = 1;
+        InterlockedExchange(&g_discovery_done, 1);
         e15_log("[R2b] ev=0x%llX view=0x%llX proj=0x%llX anchor=0x%llX head=0x%llX first=0x%X gate=OK (sabit ofset)",
                 (unsigned long long)g_r2b_ev, (unsigned long long)g_r2b_view,
                 (unsigned long long)g_r2b_proj, (unsigned long long)g_r2b_anchor,
@@ -253,149 +228,89 @@ static bool e15_model_name(uint32_t model, char* out, size_t n)
     return i > 0;
 }
 
-static bool e15_addr_readable(uint32_t addr)
+/* W2: +0x08 isim işaretçisi; 3..20 yazdirilabilir, ".mdl" yok, bosluk yok. */
+static bool w2_has_mdl(const char* s)
 {
-    if (addr < 0x10000) return false;
-    MEMORY_BASIC_INFORMATION mbi{};
-    if (!VirtualQuery((LPCVOID)(uintptr_t)addr, &mbi, sizeof(mbi))) return false;
-    if (mbi.State != MEM_COMMIT) return false;
-    if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) return false;
-    return true;
-}
-
-/* H3: model+0x10 inline karakter dizisi (yedek: pointer). En fazla 32 karakter. */
-static bool e15_finite_name(const char* buf, size_t maxLen, char* out, size_t n)
-{
-    if (!out || n < 2) return false;
-    out[0] = 0;
-    size_t len = 0;
-    while (len < maxLen && buf[len]) {
-        unsigned char c = (unsigned char)buf[len];
-        if (c < 32 || c > 126) return false;
-        len++;
+    for (const char* p = s; *p; p++) {
+        if (*p == '.' && (p[1] == 'm' || p[1] == 'M') &&
+            (p[2] == 'd' || p[2] == 'D') && (p[3] == 'l' || p[3] == 'L'))
+            return true;
     }
-    if (len == 0) return false;
-    if (len > 32) len = 32;
-    size_t cp = len;
-    if (cp + 1 > n) cp = n - 1;
-    memcpy(out, buf, cp);
-    out[cp] = 0;
-    return cp > 0;
-}
-
-static bool e15_model_file_name(uint32_t model, char* out, size_t n)
-{
-    if (!out || n < 2) return false;
-    out[0] = 0;
-    if (model < 0x10000) return false;
-
-    char buf[33];
-    memset(buf, 0, sizeof(buf));
-    if (lread((uintptr_t)(model + E1_MODEL_FILENAME), buf, 32)) {
-        buf[32] = 0;
-        if (e15_finite_name(buf, 32, out, n)) return true;
-    }
-    /* yedek: model+0x10 bir char* pointer ise */
-    bool okPtr = false;
-    uint32_t sp = lread32((uintptr_t)(model + E1_MODEL_FILENAME), &okPtr);
-    if (okPtr && sp >= 0x10000 && lread((uintptr_t)sp, buf, 32)) {
-        buf[32] = 0;
-        if (e15_finite_name(buf, 32, out, n)) return true;
-    }
-    out[0] = 0;
     return false;
 }
 
-/* ================= H1: yeni ofset dogrulama ================= */
-struct H1State {
-    uint32_t first;
-    bool first_ok;
-    bool heap_icinde;
-    uint32_t heap_min;
-    uint32_t heap_max;
-    uint32_t model;
-    bool model_ok;
-    bool isim_ok;
-};
-static H1State g_h1{};
-static uint32_t g_heap_min = 0, g_heap_max = 0;
-static bool g_heap_ok = false;
-
-static void h1_probe(void)
+static bool w2_read_name(uint32_t ptr, char* out, size_t n)
 {
-    memset(&g_h1, 0, sizeof(g_h1));
-    uint64_t base = g_acknex_base ? g_acknex_base
-                                  : (uint64_t)(uintptr_t)GetModuleHandleA("acknex.dll");
-    if (!base) return;
-
-    bool okMin = false, okMax = false, okFirst = false;
-    g_h1.heap_min = lread32((uintptr_t)(base + E1_HEAP_MIN_OFF), &okMin);
-    g_h1.heap_max = lread32((uintptr_t)(base + E1_HEAP_MAX_OFF), &okMax);
-    g_heap_min = g_h1.heap_min;
-    g_heap_max = g_h1.heap_max;
-    g_heap_ok = okMin && okMax && g_heap_min >= 0x10000 && g_heap_max > g_heap_min;
-
-    g_h1.first = lread32((uintptr_t)(base + E1_FIRST_ENTITY_OFF), &okFirst);
-    g_h1.first_ok = okFirst && g_h1.first >= 0x10000;
-    g_h1.heap_icinde = g_h1.first_ok && g_heap_ok &&
-                       g_h1.first >= g_heap_min && g_h1.first < g_heap_max;
-
-    if (!g_h1.first_ok) return;
-
-    bool okModel = false;
-    uint32_t model = lread32((uintptr_t)((uint64_t)g_h1.first + E1_OFS_MODEL_NEW), &okModel);
-    if (!okModel || model < 0x10000) {
-        model = lread32((uintptr_t)((uint64_t)g_h1.first + E1_OFS_MODEL), &okModel);
+    if (!out || n < 4) return false;
+    out[0] = 0;
+    bool okPtr = false;
+    uint32_t np = lread32((uintptr_t)ptr + 0x08, &okPtr);
+    if (!okPtr || np < 0x10000u) return false;
+    char tmp[24] = { 0 };
+    if (!lread((uintptr_t)np, tmp, sizeof(tmp))) return false;
+    size_t len = 0;
+    for (; len < sizeof(tmp); len++) {
+        unsigned char c = (unsigned char)tmp[len];
+        if (c == 0) break;
+        if (c < 32 || c > 126 || c == ' ') return false;
     }
-    g_h1.model = okModel ? model : 0;
-    if (okModel && model >= 0x10000) {
-        char mn[36];
-        g_h1.model_ok = e15_addr_readable(model) &&
-                        e15_model_file_name(model, mn, sizeof(mn));
-    }
-
-    bool okName = false;
-    uint32_t namePtr = lread32((uintptr_t)((uint64_t)g_h1.first + E1_OFS_NAME), &okName);
-    if (okName) {
-        if (namePtr == 0) g_h1.isim_ok = true;
-        else {
-            char tmp[2] = { 0, 0 };
-            g_h1.isim_ok = lread((uintptr_t)namePtr, tmp, 1);
-        }
-    }
-}
-
-/* H5: 12 bagimsiz ozellik anahtari ui_cfg.ini'de kalici mi? */
-static bool h5_config_ok(void)
-{
-    static const char* keys[12] = {
-        "box", "fill", "chamfer", "snapline", "nm", "dist",
-        "hpBar", "weaponName", "filtTeam", "teamColor",
-        "visFade", "offscreenArrow"
-    };
-    FILE* f = fopen("C:\\zula\\ui_cfg.ini", "r");
-    if (!f) return false;
-    bool seen[12] = { false, false, false, false, false, false,
-                      false, false, false, false, false, false };
-    char line[256];
-    while (fgets(line, sizeof(line), f)) {
-        for (int i = 0; i < 12; i++) {
-            size_t n = strlen(keys[i]);
-            if (strncmp(line, keys[i], n) == 0 && line[n] == '=') seen[i] = true;
-        }
-    }
-    fclose(f);
-    for (int i = 0; i < 12; i++) if (!seen[i]) return false;
+    tmp[len] = 0;
+    if (len < 3 || len > 20) return false;
+    if (w2_has_mdl(tmp)) return false;
+    if (len >= n) len = n - 1;
+    memcpy(out, tmp, len);
+    out[len] = 0;
     return true;
 }
+
+static int g_g_gecen = 0;
+static const char* g_g_kural = "gevsek";
 
 static bool e15_is_char_player(const char* s)
 {
-    if (!s || strncmp(s, "CHAR_", 5) != 0) return false;
-    if (!strstr(s, "MESH")) return false;
+    /* G: gercek oyuncu mesh'leri "CHAR_" (govde) veya "FPS_" (birinci sahis)
+       onekini tasir; "MESH"/".MDL" icerir ve "ANIM" icermez. Silah/bomba
+       mesh'leri ("SIL_") oyuncu SAYILMAZ; aksi halde 0x220 tasiyan silahlar
+       oyuncu kutusu olarak ESP'yi kirletirdi. */
+    if (!s || !*s) return false;
+    if (strstr(s, "SIL_")) return false;   /* silah mesh'i, oyuncu degil */
+    if (!strstr(s, "CHAR_") && !strstr(s, "FPS_")) return false;
     if (strstr(s, "ANIM")) return false;
+    if (!strstr(s, "MESH")) return false;
     if (!strstr(s, ".MDL")) return false;
     return true;
+}
+
+/* Takim taramasina yalnizca BIRINCIL gövde dugumu girer. Bas (_HED) gibi
+   alt-parca dugumleri ayni oyuncunun farkli bir alan degerini tasir ve
+   "tam 2 farkli deger" yanilsamasiyla yanlis alanin secilmesine yol acar. */
+static bool e15_is_primary_node(const char* s)
+{
+    if (!s || !*s) return false;
+    if (strstr(s, "_HED")) return false;
+    if (strstr(s, "_HEAD")) return false;
+    return true;
+}
+
+static bool e15_is_nade(const char* s)
+{
+    /* Havaya atilan bomba/el bombasi (grenade). Bu dugumler kutu ve
+       iskelet yerine kirmizi top olarak cizilir; ESP'yi kirletmez.
+       Model adinda anahtar kelime aranir (buyuk/kucuk harf duyarsiz). */
+    if (!s || !*s) return false;
+    char u[64];
+    size_t n = 0;
+    for (; s[n] && n < sizeof(u) - 1; n++) {
+        char c = s[n];
+        if (c >= 'a' && c <= 'z') c = (char)(c - 32);
+        u[n] = c;
+    }
+    u[n] = 0;
+    if (strstr(u, "NADE"))  return true;  /* GRENADE / NADE */
+    if (strstr(u, "BOMB"))  return true;  /* BOMB / ELBOMBA */
+    if (strstr(u, "GREN"))  return true;  /* GRENADE */
+    if (strstr(u, "GRAN"))  return true;  /* GRANADE */
+    return false;
 }
 
 /* ================= kamera konumu ================= */
@@ -419,38 +334,64 @@ static bool e15_camera_pos(float cam[3])
 }
 
 /* ================= entity listesi ================= */
-static struct Ent {
+struct Ent {
     uint64_t ptr;
     float p[3];       /* projeksiyon uzayi: (X, Y_up, Z_horiz) */
+    int32_t raw[3];   /* +0x10/+0x14/+0x18 ham int32 (W4 sentinel) */
     float camDist;
     uint32_t flags;
     uint32_t model;
     char name[48];
+    char nameOkStr[24]; /* W2: +0x08 isim işaretçisi dogrulandiginda */
+    int w3Score;      /* W3: puan */
+    bool nameOk;      /* W2: NAME_OK */
+    bool w3Hp0;       /* W3: HP_OFS okundu ve 0 (ceset) */
     bool isChar;
+    bool isNade;      /* bomba/grenade: kutu+iskelet yerine kirmizi top */
     bool isBbox;
     bool zeroPos;
     bool self;
     bool hasCamDist;
-    bool modelNameOk;   /* H3: model+0x10 gecerli isim */
-    bool isPlayerModel; /* H3: model adi oyuncu kumesinde */
-    bool hasTeam;       /* H4: takim alani okundu */
-    bool sameTeam;      /* H4: kendi takiminda */
-    int32_t teamVal;
-} g_e[ESP_MAX];
-static int g_nE = 0;
+};
+
+/* M3-3: cift tampon. Iscil (collect_entities) yazma tamponuna yazar,
+   yayinlanan isaretci atomik takas edilir; cizim kararli okuma tamponunu okur. */
+struct NodeBuf {
+    Ent  e[ESP_MAX];
+    bool aday[ESP_MAX];
+    int  nE;
+};
+static NodeBuf g_nodeBuf[2];
+static NodeBuf* volatile g_nb_rd = &g_nodeBuf[0];
+static NodeBuf* volatile g_nb_wr = &g_nodeBuf[1];
+#define g_e    (g_nb_rd->e)
+#define g_aday (g_nb_rd->aday)
+#define g_nE   (g_nb_rd->nE)
+
 static int g_char_n = 0, g_bbox_n = 0, g_zero_n = 0, g_self_n = 0;
-static int g_h6_heap_disi = 0;
 static bool g_cam_ok = false;
 static float g_cam_pos[3] = { 0.f, 0.f, 0.f };
 static bool g_local_ok = false;
 static float g_local_pos[3] = { 0.f, 0.f, 0.f };
 
+/* W4: konum kapilari sayaclari (sentinel/yukseklik/sicrama/dedupe) */
+static int g_w4_sentinel = 0, g_w4_height = 0, g_w4_jump = 0, g_w4_dedupe = 0;
+static inline bool w4_sentinel_raw(const int32_t r[3])
+{
+    for (int k = 0; k < 3; k++) {
+        long long a = r[k] < 0 ? -(long long)r[k] : (long long)r[k];
+        if (a >= 0x3FFFFFFFLL) return true;
+    }
+    return false;
+}
+
 /* +0x10/+0x14/+0x18 int/1024 = (X, Z_horiz, Y_up)
    matris projeksiyonu icin (X, Y_up, Z_horiz) olarak dondurur. */
-static bool e15_pos(uintptr_t ep, float p[3], bool* rawZero)
+static bool e15_pos(uintptr_t ep, float p[3], bool* rawZero, int32_t rawOut[3] = nullptr)
 {
     int32_t iv[3] = { 0, 0, 0 };
     if (!lread(ep + E1_OFS_POS, iv, sizeof(iv))) return false;
+    if (rawOut) memcpy(rawOut, iv, sizeof(iv));
     if (rawZero) *rawZero = (iv[0] == 0 && iv[1] == 0 && iv[2] == 0);
 
     long long ax = iv[0] < 0 ? -(long long)iv[0] : (long long)iv[0];
@@ -471,249 +412,159 @@ static bool e15_pos(uintptr_t ep, float p[3], bool* rawZero)
 
 static void collect_entities(void)
 {
-    g_nE = 0;
+    /* M3-3: isci tamponu (yazma) - okuma tamponu cizim tarafindan kullanilir. */
+    NodeBuf* w = (NodeBuf*)g_nb_wr;
+    w->nE = 0;
     g_char_n = g_bbox_n = g_zero_n = g_self_n = 0;
-    g_h6_heap_disi = 0;
     g_local_ok = false;
     g_cam_ok = e15_camera_pos(g_cam_pos);
-    if (!g_r2b_head || !g_acknex_base) return;
 
+    bool haveList = false;
     uint32_t first = 0;
-    if (!lread(g_r2b_head, &first, 4) || first < 0x10000) return;
+    if (g_r2b_head && g_acknex_base &&
+        lread(g_r2b_head, &first, 4) && first >= 0x10000) {
+        haveList = true;
+    }
 
-    const bool heapOk = g_heap_ok && g_heap_min >= 0x10000 && g_heap_max > g_heap_min;
+    if (haveList) {
+        __try {
+            uint64_t firstAddr = (uint64_t)first;
+            uint64_t cur = firstAddr;
+            int visited = 0;
+            while (cur && visited < ESP_WALK) {
+                if (visited > 0 && cur == firstAddr) break;
+                visited++;
 
-    __try {
-        uint64_t firstAddr = (uint64_t)first;
-        uint64_t cur = firstAddr;
-        int visited = 0;
-        while (cur && visited < ESP_WALK) {
-            if (visited > 0 && cur == firstAddr) break;
-            visited++;
+                bool okModel = false;
+                uint32_t model = lread32((uintptr_t)(cur + E1_OFS_MODEL), &okModel);
+                if (!okModel || model == 0) {
+                    bool okNext = false;
+                    uint32_t nx = lread32((uintptr_t)(cur + 0x04), &okNext);
+                    cur = okNext ? nx : 0;
+                    continue;
+                }
 
-            /* H6: heap sinirlari disindaki dugumleri at */
-            if (heapOk && (cur < (uint64_t)g_heap_min || cur >= (uint64_t)g_heap_max)) {
-                g_h6_heap_disi++;
+                float p[3] = { 0.f, 0.f, 0.f };
+                int32_t iv[3] = { 0, 0, 0 };
+                bool zeroPos = false;
+                bool posOk = e15_pos((uintptr_t)cur, p, &zeroPos, iv);
+
+                bool okFlags = false;
+                uint32_t flags = lread32((uintptr_t)(cur + E1_OFS_FLAGS), &okFlags);
+
+                char name[48] = { 0 };
+                e15_model_name(model, name, sizeof(name));
+                bool isChar = e15_is_char_player(name);
+                bool isNade = e15_is_nade(name);
+                /* Bomba/grenade imzasi: model adinda anahtar kelime olmasa da
+                   node flags'i 0x220 (actor 0x200 + 0x20) tasiyan nesneler bomba
+                   sayilir; kutu/isim/mesafe yerine kirmizi top cizilir. Ancak
+                   SIL_* silah mesh'leri ve CHAR_/FPS_ OYUNCU govde/kafa
+                   mesh'leri de 0x220/0x320 tasiyabildiginden bunlar HARIC
+                   tutulur. Aksi halde OLDURULEN oyuncunun govdesi yanlislikla
+                   "BOMBA" olarak ciziliyor VE isNade korumalari yuzunden hic
+                   dusurulemiyordu (kanit: FPS_PIERRE flags=0x320, olu govde
+                   flags=0x300). */
+                if (!isNade && okFlags && ((flags & 0x220u) == 0x220u)
+                    && !strstr(name, "SIL_")
+                    && !strstr(name, "CHAR_")
+                    && !strstr(name, "FPS_")) isNade = true;
+                bool isBbox = (strcmp(name, "PLAYER_BBOX.MDL") == 0);
+                if (isChar) g_char_n++;
+                if (isBbox) g_bbox_n++;
+                if (zeroPos) g_zero_n++;
+                if (isChar && !posOk && w4_sentinel_raw(iv)) g_w4_sentinel++;
+
+                float camDist = 0.f;
+                bool hasCamDist = false;
+                if (posOk && g_cam_ok) {
+                    float dx = p[0] - g_cam_pos[0];
+                    float dy = p[1] - g_cam_pos[1];
+                    float dz = p[2] - g_cam_pos[2];
+                    float d = sqrtf(dx * dx + dy * dy + dz * dz);
+                    if (isfinite(d)) { camDist = d; hasCamDist = true; }
+                }
+
+                if (posOk && w->nE < ESP_MAX) {
+                    Ent& e = w->e[w->nE];
+                    e.ptr = cur;
+                    e.p[0] = p[0]; e.p[1] = p[1]; e.p[2] = p[2];
+                    e.raw[0] = iv[0]; e.raw[1] = iv[1]; e.raw[2] = iv[2];
+                    e.camDist = camDist;
+                    e.flags = okFlags ? flags : 0u;
+                    e.model = model;
+                    memcpy(e.name, name, sizeof(e.name));
+                    e.name[sizeof(e.name) - 1] = '\0';
+                    e.nameOkStr[0] = 0;
+                    e.nameOk = w2_read_name((uint32_t)cur, e.nameOkStr, sizeof(e.nameOkStr));
+                    e.w3Score = 0;
+                    e.w3Hp0 = false;
+                    e.isChar = isChar;
+                    e.isNade = isNade;
+                    e.isBbox = isBbox;
+                    e.zeroPos = zeroPos;
+                    e.self = false;
+                    e.hasCamDist = hasCamDist;
+                    w->nE++;
+                }
+
                 bool okNext = false;
                 uint32_t nx = lread32((uintptr_t)(cur + 0x04), &okNext);
                 cur = okNext ? nx : 0;
-                continue;
             }
-
-            bool okModel = false;
-            uint32_t modelNew = lread32((uintptr_t)(cur + E1_OFS_MODEL_NEW), &okModel);
-            bool okModelOld = false;
-            uint32_t modelOld = lread32((uintptr_t)(cur + E1_OFS_MODEL), &okModelOld);
-            if (!okModel) modelNew = 0;
-            if (!okModelOld) modelOld = 0;
-            if (modelNew == 0 && modelOld == 0) {
-                bool okNext = false;
-                uint32_t nx = lread32((uintptr_t)(cur + 0x04), &okNext);
-                cur = okNext ? nx : 0;
-                continue;
-            }
-
-            float p[3] = { 0.f, 0.f, 0.f };
-            bool zeroPos = false;
-            bool posOk = e15_pos((uintptr_t)cur, p, &zeroPos);
-
-            bool okFlags = false;
-            uint32_t flags = lread32((uintptr_t)(cur + E1_OFS_FLAGS), &okFlags);
-
-            char name[48] = { 0 };
-            bool nameOk = false;
-            uint32_t model = 0;
-            if (modelNew >= 0x10000 && e15_model_file_name(modelNew, name, sizeof(name))) {
-                nameOk = true;
-                model = modelNew;
-            } else if (modelOld >= 0x10000 && e15_model_name(modelOld, name, sizeof(name))) {
-                nameOk = true;
-                model = modelOld;
-            }
-            if (!model) model = modelNew ? modelNew : modelOld;
-
-            bool isChar = e15_is_char_player(name);
-            bool isBbox = (strcmp(name, "PLAYER_BBOX.MDL") == 0);
-            if (isChar) g_char_n++;
-            if (isBbox) g_bbox_n++;
-            if (zeroPos) g_zero_n++;
-
-            float camDist = 0.f;
-            bool hasCamDist = false;
-            if (posOk && g_cam_ok) {
-                float dx = p[0] - g_cam_pos[0];
-                float dy = p[1] - g_cam_pos[1];
-                float dz = p[2] - g_cam_pos[2];
-                float d = sqrtf(dx * dx + dy * dy + dz * dz);
-                if (isfinite(d)) { camDist = d; hasCamDist = true; }
-            }
-
-            if (posOk && g_nE < ESP_MAX) {
-                Ent& e = g_e[g_nE];
-                e.ptr = cur;
-                e.p[0] = p[0]; e.p[1] = p[1]; e.p[2] = p[2];
-                e.camDist = camDist;
-                e.flags = okFlags ? flags : 0u;
-                e.model = model;
-                memcpy(e.name, name, sizeof(e.name));
-                e.name[sizeof(e.name) - 1] = '\0';
-                e.isChar = isChar;
-                e.isBbox = isBbox;
-                e.zeroPos = zeroPos;
-                e.self = false;
-                e.hasCamDist = hasCamDist;
-                e.modelNameOk = nameOk;
-                e.isPlayerModel = false;
-                e.hasTeam = false;
-                e.sameTeam = false;
-                e.teamVal = 0;
-                g_nE++;
-            }
-
-            bool okNext = false;
-            uint32_t nx = lread32((uintptr_t)(cur + 0x04), &okNext);
-            cur = okNext ? nx : 0;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            w->nE = 0;
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        g_nE = 0;
     }
 
     /* Yerel oyuncu: kameraya en yakin PLAYER_BBOX.MDL (camDist ~23).
        Konumu yerel oyuncu referansi olarak saklanir. */
     int localBbox = -1;
     float localD = 1.e30f;
-    for (int i = 0; i < g_nE; i++) {
-        if (!g_e[i].isBbox || g_e[i].zeroPos || !g_e[i].hasCamDist) continue;
-        if (g_e[i].camDist < localD) { localD = g_e[i].camDist; localBbox = i; }
+    for (int i = 0; i < w->nE; i++) {
+        if (!w->e[i].isBbox || w->e[i].zeroPos || !w->e[i].hasCamDist) continue;
+        if (w->e[i].camDist < localD) { localD = w->e[i].camDist; localBbox = i; }
     }
     if (localBbox >= 0 && localD < LOCAL_BBOX_RANGE) {
         g_local_ok = true;
-        g_local_pos[0] = g_e[localBbox].p[0];
-        g_local_pos[1] = g_e[localBbox].p[1];
-        g_local_pos[2] = g_e[localBbox].p[2];
+        g_local_pos[0] = w->e[localBbox].p[0];
+        g_local_pos[1] = w->e[localBbox].p[1];
+        g_local_pos[2] = w->e[localBbox].p[2];
     }
 
     /* Self: yalnizca yerel oyuncu konumuna cok yakin CHAR_* dugumleri.
        Takim arkadaslari kamera yakinligina gore elenmez. */
     if (g_local_ok) {
-        for (int i = 0; i < g_nE; i++) {
-            if (!g_e[i].isChar || g_e[i].zeroPos) continue;
-            float dx = g_e[i].p[0] - g_local_pos[0];
-            float dy = g_e[i].p[1] - g_local_pos[1];
-            float dz = g_e[i].p[2] - g_local_pos[2];
+        for (int i = 0; i < w->nE; i++) {
+            if (!w->e[i].isChar || w->e[i].zeroPos) continue;
+            float dx = w->e[i].p[0] - g_local_pos[0];
+            float dy = w->e[i].p[1] - g_local_pos[1];
+            float dz = w->e[i].p[2] - g_local_pos[2];
             float d = sqrtf(dx * dx + dy * dy + dz * dz);
-            if (isfinite(d) && d < SELF_LOCAL_RADIUS) g_e[i].self = true;
+            if (isfinite(d) && d < SELF_LOCAL_RADIUS) w->e[i].self = true;
         }
     }
-    for (int i = 0; i < g_nE; i++) {
-        if (g_e[i].self) g_self_n++;
-    }
-}
-
-/* ================= H3: model adi kumeleme =================
-   Her dugum model(+0x260) -> model+0x10 dosya adi (en fazla 32 karakter).
-   Adlar (ad, adet, ortalama mesafe) olarak kumelenir; adet 2..40 ve
-   ortalama mesafe < 6000 olan adlar oyuncu modeli sayilir. */
-#define H3_MAX 512
-struct H3Cluster {
-    char name[36];
-    int count;
-    double sumDist;
-    int distN;
-    float avg;
-    bool selected;
-};
-static H3Cluster g_h3c[H3_MAX];
-static int g_h3n = 0;
-static int g_h3_gecen = 0, g_h3_dugum = 0, g_h3_secN = 0;
-static char g_h3_line[1900];
-
-static void h3_cluster_and_filter(void)
-{
-    g_h3n = 0;
-    g_h3_gecen = 0;
-    g_h3_dugum = g_nE;
-    g_h3_secN = 0;
-    g_h3_line[0] = 0;
-
-    for (int i = 0; i < g_nE; i++) {
-        Ent& e = g_e[i];
-        e.isPlayerModel = false;
-        if (!e.modelNameOk || !e.name[0]) continue;
-        int c = -1;
-        for (int k = 0; k < g_h3n; k++) {
-            if (strncmp(g_h3c[k].name, e.name, 32) == 0) { c = k; break; }
-        }
-        if (c < 0) {
-            if (g_h3n >= H3_MAX) continue;
-            c = g_h3n++;
-            memset(&g_h3c[c], 0, sizeof(g_h3c[c]));
-            strncpy(g_h3c[c].name, e.name, 32);
-            g_h3c[c].name[32] = 0;
-        }
-        g_h3c[c].count++;
-        if (e.hasCamDist && isfinite(e.camDist)) {
-            g_h3c[c].sumDist += (double)e.camDist;
-            g_h3c[c].distN++;
-        }
+    for (int i = 0; i < w->nE; i++) {
+        if (w->e[i].self) g_self_n++;
     }
 
-    for (int k = 0; k < g_h3n; k++) {
-        H3Cluster& c = g_h3c[k];
-        c.avg = (c.distN > 0) ? (float)(c.sumDist / (double)c.distN) : 1.e9f;
-        c.selected = (c.count >= 2 && c.count <= 40 && c.avg < 6000.f);
-        if (c.selected) g_h3_secN++;
-    }
-
-    for (int i = 0; i < g_nE; i++) {
-        Ent& e = g_e[i];
-        if (!e.modelNameOk || !e.name[0]) continue;
-        for (int k = 0; k < g_h3n; k++) {
-            if (g_h3c[k].selected && strncmp(g_h3c[k].name, e.name, 32) == 0) {
-                e.isPlayerModel = true;
-                g_h3_gecen++;
-                break;
-            }
-        }
-    }
-
-    int off = 0;
-    char* line = g_h3_line;
-    size_t cap = sizeof(g_h3_line);
-    off += snprintf(line + off, cap - (size_t)off, "H3 adlar=(");
-    int shown = 0;
-    for (int pass = 0; pass < 2 && shown < 20; pass++) {
-        for (int k = 0; k < g_h3n && shown < 20; k++) {
-            if (g_h3c[k].count < 2) continue;
-            if (pass == 0 && !g_h3c[k].selected) continue;
-            if (pass == 1 && g_h3c[k].selected) continue;
-            if (off >= (int)cap - 64) break;
-            off += snprintf(line + off, cap - (size_t)off, "%s%s:%d:%.0f",
-                            shown ? "," : "", g_h3c[k].name,
-                            g_h3c[k].count, g_h3c[k].avg);
-            shown++;
-        }
-    }
-    off += snprintf(line + off, cap - (size_t)off, ") secilen=(");
-    int shownSel = 0;
-    for (int k = 0; k < g_h3n && shownSel < 12; k++) {
-        if (!g_h3c[k].selected) continue;
-        if (off >= (int)cap - 64) break;
-        off += snprintf(line + off, cap - (size_t)off, "%s%s:%d:%.0f",
-                        shownSel ? "," : "", g_h3c[k].name,
-                        g_h3c[k].count, g_h3c[k].avg);
-        shownSel++;
-    }
-    snprintf(line + off, cap - (size_t)off, ") gecen=%d dugum=%d",
-             g_h3_gecen, g_h3_dugum);
+    /* Atomik yayin: yazma tamponu okuma tamponu olur, eski okuma tamponu
+       bir sonraki kare icin yazma tamponu yapilir. */
+    NodeBuf* old = (NodeBuf*)InterlockedExchangePointer(
+        (PVOID volatile*)&g_nb_rd, (PVOID)w);
+    InterlockedExchangePointer((PVOID volatile*)&g_nb_wr, (PVOID)old);
 }
 
 /* ================= aday secimi =================
    Yalniz CHAR_*MESH*.MDL (oyuncu govde/karakter meshleri), sifir konum ve
    yerel oyuncu haric. Eski flags&0x200 kurali kaldirildi. */
-static bool g_aday[ESP_MAX];
 static int  g_aday_n = 0;
 static int  g_z_kural = 0;
+/* M2 tani sayaclari (kare basina) */
+static int g_diag_g3red = 0, g_diag_projfail = 0, g_diag_offscreen = 0;
+static int g_diag_maxdist = 0, g_diag_teamskip = 0, g_diag_enemyskip = 0;
+static int g_diag_selfptr = 0, g_diag_budgetcut = 0, g_diag_kucuk = 0;
+static int g_diag_drawN = 0;
 
 /* ================= G1: kendi govdesi dislama =================
    Kamera (EV+0x918) ve player (EV+0x9B4) pointer degerleri her karede
@@ -722,26 +573,36 @@ static int  g_z_kural = 0;
 #define G1_CAM_DIST 45.f
 static uint32_t g_g1_cam_ptr = 0, g_g1_plr_ptr = 0, g_g1_me_ptr = 0;
 static int g_g1_dusen_mesafe = 0, g_g1_dusen_ptr = 0;
-static int g_h6_kendi = 0, g_h6_ceset = 0;
 
-static bool g1_drop_entity(const Ent& e, uint32_t camPtr, uint32_t plrPtr, uint32_t mePtr)
+static bool g1_drop_entity(const Ent& e, uint32_t camPtr, uint32_t plrPtr)
 {
     if (camPtr && e.ptr == (uint64_t)camPtr) return true;
     if (plrPtr && e.ptr == (uint64_t)plrPtr) return true;
-    if (mePtr && e.ptr == (uint64_t)mePtr) return true;
+    if (g_g1_me_ptr && e.ptr == (uint64_t)g_g1_me_ptr) return true;
     if (g_cam_ok && e.hasCamDist && isfinite(e.camDist) && e.camDist < G1_CAM_DIST) return true;
     return false;
 }
 
 /* ================= G3: ceset / gecersizlik temizligi =================
    Her karede flags (+0x34) ve model (+0x0C) yeniden okunur; pozisyon
-   sentinel veya son 10 karede hic degismemis ve actor biti (0x200)
-   yoksa gecersiz sayilir. Gecersizlik 3 ardisik karede kesinlesir;
-   tek kare titremesinde aday listede kalir. */
-#define G3_INVALID_LIMIT 3
-#define G3_STATIC_FRAMES 10
+   sentinel ise gecersiz sayilir. Canli oyuncular her karede hafif de olsa
+   konum degistirir; olumde dugum donar (ayni konumda kalir). Adayin dunya
+   konumu G3_STATIC_MS boyunca degismezse ceset sayilir ve dusurulur;
+   yeniden hareket edince otomatik geri kabul edilir. Gecersizlik 8
+   ardisik karede kesinlesir; tek kare titremesinde aday listede kalir. */
+/* Eksik/titrek kutu duzeltmesi: 3 -> 8 kare tolerans; tek karelik gecersizlikte
+   dugum dusurulmez, son gecerli konumla korunur (flicker azalir). */
+#define G3_INVALID_LIMIT 8
+#define G3_STATIC_MS 250u    /* yedek: konum bu sure (ms) boyunca sabitse ceset.
+                                HP==0 okunabildiginde ceset ANINDA dusurulur
+                                (asagida); bu yalnizca HP okunamadiginda devreye girer. */
 #define G3_ACTOR_BIT 0x200u
 #define G3_POS_EPS 0.05f
+
+/* W1 ile paylasilan HP_OFS (w1_hp_scan doldurur; 0 = hp yok). G3 ceset
+   kurali HP bilinirken hp==0'a guvenir; boylece yerinde duran CANLI oyuncu
+   3 sn sonra yanlislikla dusurulmez (statik-surek kurali yedek kalir). */
+static uint32_t g_w1_hp_ofs = 0;
 
 struct G3Track {
     uint64_t ptr;
@@ -751,18 +612,19 @@ struct G3Track {
     int  sameFrames;
     int  invalidFrames;
     int  absentFrames;
+    ULONGLONG stillSince;   /* konumun son degistigi an (ms, GetTickCount64) */
     float lastP[3];
     Ent  cache;
 };
 static G3Track g_g3[ESP_MAX];
 static int g_g3N = 0;
 static bool g_g3_valid[ESP_MAX];
-static int g_g3_actor_yok = 0, g_g3_model_yok = 0, g_g3_statik = 0, g_g3_dusen = 0;
+static int g_g3_actor_yok = 0, g_g3_model_yok = 0, g_g3_statik = 0, g_g3_ceset = 0, g_g3_dusen = 0;
 static ULONGLONG g_g3_last_log = 0;
 
 static void g3_validate(void)
 {
-    g_h6_ceset = 0;
+    ULONGLONG now = GetTickCount64();
     for (int i = 0; i < ESP_MAX; i++) g_g3_valid[i] = false;
 
     /* Mevcut g_e dugumleri icin eslesen takip kayitlarini isaretle. */
@@ -781,6 +643,7 @@ static void g3_validate(void)
             t0.ptr = ptr;
             t0.used = true;
             t0.cached = false;
+            t0.stillSince = now;
             t0.cache = g_e[i];
             t0.lastP[0] = g_e[i].p[0];
             t0.lastP[1] = g_e[i].p[1];
@@ -791,8 +654,7 @@ static void g3_validate(void)
 
         bool okF = false, okM = false, okP = false;
         uint32_t flags = lread32((uintptr_t)ptr + E1_OFS_FLAGS, &okF);
-        uint32_t model = lread32((uintptr_t)ptr + E1_OFS_MODEL_NEW, &okM);
-        if (!okM || model == 0) model = lread32((uintptr_t)ptr + E1_OFS_MODEL, &okM);
+        uint32_t model = lread32((uintptr_t)ptr + E1_OFS_MODEL, &okM);
         int32_t iv[3] = { 0, 0, 0 };
         okP = lread((uintptr_t)ptr + E1_OFS_POS, iv, sizeof(iv));
 
@@ -821,17 +683,42 @@ static void g3_validate(void)
             if (sqrtf(dx * dx + dy * dy + dz * dz) > G3_POS_EPS) {
                 t.lastP[0] = p[0]; t.lastP[1] = p[1]; t.lastP[2] = p[2];
                 t.sameFrames = 0;
+                t.stillSince = now;   /* hareket etti: sabitlik sayaci sifirlanir */
             } else {
                 t.sameFrames++;
             }
         }
+        ULONGLONG stillMs = (posOk && now > t.stillSince) ? (now - t.stillSince) : 0;
+
+        /* Ceset sinyali: HP==0 okunabildiyse ANINDA; yoksa kisa statik surek. */
+        bool hpDead = false;
+        bool hpKnown = false;
+        int32_t hpRaw = -1;
+        if (g_w1_hp_ofs) {
+            int32_t hv = 0;
+            if (lread((uintptr_t)ptr + g_w1_hp_ofs, &hv, sizeof(hv))) {
+                hpRaw = hv;
+                hpKnown = (hv >= 0 && hv <= W1_HP_MAX);
+                hpDead = (hv == 0);
+            }
+        }
 
         bool valid = true;
-        int reason = 0;   /* 1 actor, 2 model, 3 statik */
-        if (!actor) { valid = false; reason = 1; g_g3_actor_yok++; g_h6_ceset++; }
+        int reason = 0;   /* 1 actor, 2 model, 3 statik/ceset */
+        if (!actor) { valid = false; reason = 1; g_g3_actor_yok++; }
         else if (!modelOk) { valid = false; reason = 2; g_g3_model_yok++; }
         else if (!posOk) { valid = false; reason = 3; g_g3_statik++; }
-        else if (t.sameFrames >= G3_STATIC_FRAMES && !actor) { valid = false; reason = 3; g_g3_statik++; }
+        else if (!g_e[i].isNade && !g_e[i].self && (hpDead || (!hpKnown && stillMs >= G3_STATIC_MS))) {
+            /* Ceset: kutu hemen kalksin (grace yok). */
+            valid = false; reason = 4; g_g3_ceset++;
+            static ULONGLONG tCeset = 0;
+            const ULONGLONG nowC = GetTickCount64();
+            if ((nowC - tCeset) >= 1000) {
+                tCeset = nowC;
+                e15_log("CESET dusuruldu name=%s flags=0x%X still_ms=%llu hp@0x%X=%d",
+                        g_e[i].name, flags, (unsigned long long)stillMs, g_w1_hp_ofs, hpRaw);
+            }
+        }
 
         if (valid) {
             t.invalidFrames = 0;
@@ -843,9 +730,11 @@ static void g3_validate(void)
             t.cache.model = model;
             t.cache.zeroPos = false;
         } else {
-            t.invalidFrames++;
-            /* Tek karelik gecersizlikte son gecerli konum korunur. */
-            if (t.cached) {
+            /* Ceset (reason==4) aninda duser; diger gecersizliklerde kisa grace. */
+            if (reason == 4) t.invalidFrames = G3_INVALID_LIMIT;
+            else t.invalidFrames++;
+            /* Tek karelik gecersizlikte son gecerli konum korunur (ceset haric). */
+            if (reason != 4 && t.cached) {
                 g_e[i].p[0] = t.lastP[0];
                 g_e[i].p[1] = t.lastP[1];
                 g_e[i].p[2] = t.lastP[2];
@@ -872,7 +761,6 @@ static void g3_validate(void)
         t.absentFrames++;
         t.invalidFrames++;
         g_g3_actor_yok++;
-        g_h6_ceset++;
         if (t.invalidFrames >= G3_INVALID_LIMIT && !t.dropped) {
             t.dropped = true;
             g_g3_dusen++;
@@ -902,147 +790,11 @@ static void g3_validate(void)
     }
     g_g3N = w;
 
-    ULONGLONG now = GetTickCount64();
     if (!g_g3_last_log || (now - g_g3_last_log) >= 1000) {
         g_g3_last_log = now;
-        e15_log("G3 actor_yok=%d model_yok=%d statik=%d dusen=%d",
-                g_g3_actor_yok, g_g3_model_yok, g_g3_statik, g_g3_dusen);
+        e15_log("G3 actor_yok=%d model_yok=%d statik=%d ceset=%d dusen=%d",
+                g_g3_actor_yok, g_g3_model_yok, g_g3_statik, g_g3_ceset, g_g3_dusen);
     }
-}
-
-/* ================= H4: otomatik takim tespiti =================
-   player (EV+0x9B4) dugumunun int32 alanlari 0x00..0x300 taranir.
-   Aday alanda oyuncunun degeri X, diger oyuncular X ve Y (tek farkli
-   deger) kumelerine ayrilir; her kumede en az 2 uye olmali. En dengeli
-   (sonra en kucuk ofset) aday TEAM_OFS olur. */
-static uint32_t g_h4_team_ofs = 0;
-static int32_t  g_h4_kendi = 0;
-static bool     g_h4_ok = false;
-static bool     g_h4_has_ofs = false;
-static int      g_h4_ayni = 0, g_h4_farkli = 0;
-static uint64_t g_h4_player_ptr = 0;
-static ULONGLONG g_h4_scan_t = 0;
-
-static void h4_detect_team(void)
-{
-    g_h4_ok = false;
-    g_h4_ayni = g_h4_farkli = 0;
-    for (int i = 0; i < g_nE; i++) {
-        g_e[i].hasTeam = false;
-        g_e[i].sameTeam = false;
-        g_e[i].teamVal = 0;
-    }
-
-    uint64_t ev = e15_ev_addr();
-    bool okp = false, okm = false;
-    uint32_t plrPtr = ev ? lread32((uintptr_t)(ev + E1_EV_PLAYER), &okp) : 0;
-    uint32_t mePtr  = ev ? lread32((uintptr_t)(ev + E1_EV_ME), &okm) : 0;
-    if (!okp) plrPtr = 0;
-    if (!okm) mePtr = 0;
-
-    int pi = -1;
-    if (plrPtr >= 0x10000) {
-        for (int i = 0; i < g_nE; i++)
-            if (g_e[i].ptr == (uint64_t)plrPtr) { pi = i; break; }
-    }
-    if (pi < 0 && mePtr >= 0x10000) {
-        for (int i = 0; i < g_nE; i++)
-            if (g_e[i].ptr == (uint64_t)mePtr) { pi = i; break; }
-    }
-    if (pi < 0) {
-        for (int i = 0; i < g_nE; i++) {
-            if (g_e[i].isChar && g_e[i].self) { pi = i; break; }
-        }
-    }
-    if (pi < 0) { g_h4_kendi = 0; return; }
-    const uint64_t pnode = g_e[pi].ptr;
-
-    int others[ESP_MAX];
-    int otherN = 0;
-    for (int i = 0; i < g_nE && otherN < ESP_MAX; i++) {
-        if (i == pi) continue;
-        if (!g_e[i].isChar || !g_e[i].isPlayerModel || g_e[i].zeroPos) continue;
-        if (g_e[i].ptr == pnode) continue;
-        others[otherN++] = i;
-    }
-
-    ULONGLONG now = GetTickCount64();
-    const bool playerChanged = (g_h4_player_ptr != pnode);
-    bool needScan = playerChanged || !g_h4_scan_t;
-    if (!needScan) {
-        ULONGLONG age = now - g_h4_scan_t;
-        needScan = g_h4_has_ofs ? (age >= 3000) : (age >= 1000);
-    }
-    if (needScan) {
-        g_h4_scan_t = now;
-        g_h4_player_ptr = pnode;
-        uint32_t bestOfs = 0;
-        bool bestFound = false;
-        int bestBal = 0;
-        if (otherN >= 4) {
-            for (uint32_t off = 0; off <= 0x300; off += 4) {
-                bool okv = false;
-                int32_t pv = (int32_t)lread32((uintptr_t)(pnode + off), &okv);
-                if (!okv) continue;
-                int same = 0, diff = 0, diffDistinct = 0;
-                int32_t seen[8] = { 0 };
-                int seenN = 0;
-                bool fail = false;
-                for (int j = 0; j < otherN; j++) {
-                    bool ok2 = false;
-                    int32_t v = (int32_t)lread32((uintptr_t)(g_e[others[j]].ptr + off), &ok2);
-                    if (!ok2) { fail = true; break; }
-                    if (v == pv) {
-                        same++;
-                    } else {
-                        diff++;
-                        bool f = false;
-                        for (int s = 0; s < seenN; s++) if (seen[s] == v) { f = true; break; }
-                        if (!f) {
-                            if (seenN < 8) seen[seenN++] = v;
-                            diffDistinct++;
-                        }
-                    }
-                }
-                if (fail) continue;
-                if (same >= 2 && diff >= 2 && diffDistinct == 1) {
-                    int bal = same - diff;
-                    if (bal < 0) bal = -bal;
-                    if (!bestFound || bal < bestBal ||
-                        (bal == bestBal && off < bestOfs)) {
-                        bestFound = true;
-                        bestBal = bal;
-                        bestOfs = off;
-                    }
-                }
-            }
-        }
-        g_h4_has_ofs = bestFound;
-        g_h4_team_ofs = bestFound ? bestOfs : 0;
-    }
-
-    if (!g_h4_has_ofs) { g_h4_kendi = 0; return; }
-    bool okv = false;
-    int32_t pv = (int32_t)lread32((uintptr_t)(pnode + g_h4_team_ofs), &okv);
-    if (!okv) return;
-    g_h4_kendi = pv;
-    g_h4_ok = true;
-    int same = 0, diff = 0;
-    for (int i = 0; i < g_nE; i++) {
-        if (!g_e[i].isChar || !g_e[i].isPlayerModel) continue;
-        bool ok2 = false;
-        int32_t v = (int32_t)lread32((uintptr_t)(g_e[i].ptr + g_h4_team_ofs), &ok2);
-        if (!ok2) continue;
-        g_e[i].hasTeam = true;
-        g_e[i].teamVal = v;
-        g_e[i].sameTeam = (v == pv);
-        if (i != pi) {
-            if (v == pv) same++;
-            else diff++;
-        }
-    }
-    g_h4_ayni = same;
-    g_h4_farkli = diff;
 }
 
 static void z_select_candidates(bool doLog)
@@ -1051,23 +803,23 @@ static void z_select_candidates(bool doLog)
     g_aday_n = 0;
     int charN = 0, selfN = 0, zeroN = 0;
 
-    /* G1/H6: kamera, me ve player pointer degerleri EV+0x918 / 0x928 / 0x9B4 */
+    /* G1/H: kamera/me/player pointer degerleri EV+0x918/0x928/0x9B4 */
     uint64_t ev = g_r2b_ev ? g_r2b_ev : (g_acknex_base ? g_acknex_base + 0x251770 : 0);
-    bool okCam = false, okPlr = false, okMe = false;
+    bool okCam = false, okMe = false, okPlr = false;
     g_g1_cam_ptr = ev ? lread32((uintptr_t)(ev + 0x918), &okCam) : 0;
+    g_g1_me_ptr  = ev ? lread32((uintptr_t)(ev + 0x928), &okMe)  : 0;
     g_g1_plr_ptr = ev ? lread32((uintptr_t)(ev + 0x9B4), &okPlr) : 0;
-    g_g1_me_ptr  = ev ? lread32((uintptr_t)(ev + 0x928), &okMe) : 0;
     if (!okCam) g_g1_cam_ptr = 0;
-    if (!okPlr) g_g1_plr_ptr = 0;
     if (!okMe)  g_g1_me_ptr = 0;
+    if (!okPlr) g_g1_plr_ptr = 0;
 
     g_g1_dusen_mesafe = 0;
     g_g1_dusen_ptr = 0;
     for (int i = 0; i < g_nE; i++) {
         const Ent& e = g_e[i];
         if (g_g1_cam_ptr && e.ptr == (uint64_t)g_g1_cam_ptr) g_g1_dusen_ptr++;
+        if (g_g1_me_ptr  && e.ptr == (uint64_t)g_g1_me_ptr)  g_g1_dusen_ptr++;
         if (g_g1_plr_ptr && e.ptr == (uint64_t)g_g1_plr_ptr) g_g1_dusen_ptr++;
-        if (g_g1_me_ptr && e.ptr == (uint64_t)g_g1_me_ptr) g_g1_dusen_ptr++;
         if (g_cam_ok && e.hasCamDist && isfinite(e.camDist) && e.camDist < G1_CAM_DIST)
             g_g1_dusen_mesafe++;
     }
@@ -1075,32 +827,20 @@ static void z_select_candidates(bool doLog)
     for (int i = 0; i < g_nE; i++) {
         if (!g_e[i].isChar) continue;
         charN++;
-        if (!g_e[i].isPlayerModel) continue;         /* H3: oyuncu modeli */
         if (g_e[i].zeroPos) { zeroN++; continue; }
         if (g_e[i].self) { selfN++; continue; }
-        if (!g_g3_valid[i]) continue;                 /* G3 gecersiz/ceset */
-        if (g1_drop_entity(g_e[i], g_g1_cam_ptr, g_g1_plr_ptr, g_g1_me_ptr)) continue; /* G1/H6 */
+        if (!g_g3_valid[i]) { g_diag_g3red++; continue; } /* G3 gecersiz/ceset */
+        if (g1_drop_entity(g_e[i], g_g1_cam_ptr, g_g1_plr_ptr)) continue; /* G1 */
         g_aday[i] = true;
         g_aday_n++;
-    }
-    g_h6_kendi = 0;
-    for (int i = 0; i < g_nE; i++) {
-        if (!g_aday[i]) continue;
-        const Ent& e = g_e[i];
-        const bool own = e.self ||
-            (g_g1_cam_ptr && e.ptr == (uint64_t)g_g1_cam_ptr) ||
-            (g_g1_me_ptr && e.ptr == (uint64_t)g_g1_me_ptr) ||
-            (g_g1_plr_ptr && e.ptr == (uint64_t)g_g1_plr_ptr) ||
-            (g_cam_ok && e.hasCamDist && isfinite(e.camDist) && e.camDist < G1_CAM_DIST);
-        if (own) g_h6_kendi++;
     }
     g_z_kural = 1; /* model_char */
     if (doLog) {
         e15_log("[Z2] aday=%d char=%d self=%d sifir=%d kural=char_model",
                 g_aday_n, charN, selfN, zeroN);
-        e15_log("G1 cam=0x%08X me=0x%08X plr=0x%08X dusen_mesafe=%d dusen_ptr=%d",
-                (unsigned)g_g1_cam_ptr, (unsigned)g_g1_me_ptr,
-                (unsigned)g_g1_plr_ptr, g_g1_dusen_mesafe, g_g1_dusen_ptr);
+        e15_log("G1 cam=0x%08X plr=0x%08X dusen_mesafe=%d dusen_ptr=%d",
+                (unsigned)g_g1_cam_ptr, (unsigned)g_g1_plr_ptr,
+                g_g1_dusen_mesafe, g_g1_dusen_ptr);
     }
 }
 
@@ -1130,20 +870,27 @@ static void z5_dump(void)
     e15_log("[Z5] oyuncu=(%s)", buf);
 }
 
-/* ================= Z4: bayrak yazma (yalniz oyuncular) ================= */
+/* ================= Z4/M1: bayrak yazma (yalniz oyuncular) ================= */
 static int g_y4_yazilan = 0, g_y4_temizlenen = 0, g_y4_bit = 0;
 static uint64_t g_y4_yazan[ESP_MAX];
 static int g_y4_yazan_n = 0;
+static bool g_m1_prev = false;
+static ULONGLONG g_m1_last_log = 0;
+static int g_m1_acc_yaz = 0, g_m1_acc_tem = 0;
 
-static void y4_flags_write(bool espOn)
+static void y4_flags_write(bool espOn, bool whOn)
 {
     static ULONGLONG s_lastT = 0;
     ULONGLONG now = GetTickCount64();
-    if (s_lastT && (now - s_lastT) < 200) return;
+    const bool changed = (whOn != g_m1_prev);
+    if (s_lastT && (now - s_lastT) < 200 && !changed) return;
     s_lastT = now;
 
     g_y4_yazilan = 0; g_y4_temizlenen = 0; g_y4_bit = 0;
-    if (g_r2b_gate != 1) return;
+    if (!g_discovery_done) return;
+
+    /* M1: 0x4000 yalniz anahtar ACIK ve ESP acikken yazilir. */
+    const bool writeOn = espOn && whOn;
 
     uint64_t cur[ESP_MAX];
     int curN = 0;
@@ -1153,13 +900,15 @@ static void y4_flags_write(bool espOn)
 
     int hata = 0;
     __try {
-        /* Onceki tur yazilan ve artik aday olmayan oyuncu dugumlerini temizle. */
+        /* Onceki tur yazilan dugumlerden bit temizligi:
+           - anahtar kapaliysa tum yazilmis dugumlerden,
+           - anahtar acikken artik aday olmayanlardan. */
         for (int j = 0; j < g_y4_yazan_n; j++) {
             uint64_t p = g_y4_yazan[j];
             if (!p) continue;
             bool inCur = false;
             for (int k = 0; k < curN; k++) if (cur[k] == p) { inCur = true; break; }
-            if (inCur) continue;
+            if (writeOn && inCur) continue;
             bool fok = false;
             uint32_t flags = lread32((uintptr_t)p + E1_OFS_FLAGS, &fok);
             if (!fok) continue;
@@ -1178,10 +927,10 @@ static void y4_flags_write(bool espOn)
             if (!fok) { hata++; continue; }
             if (flags & E1_FLAG_WH) g_y4_bit++;
 
-            uint32_t want = espOn ? (flags | E1_FLAG_WH) : (flags & ~E1_FLAG_WH);
+            uint32_t want = writeOn ? (flags | E1_FLAG_WH) : (flags & ~E1_FLAG_WH);
             if (want == flags) continue;
             if (lwrite(ep + E1_OFS_FLAGS, &want, 4)) {
-                if (espOn) g_y4_yazilan++; else g_y4_temizlenen++;
+                if (writeOn) g_y4_yazilan++; else g_y4_temizlenen++;
             } else {
                 hata++;
             }
@@ -1189,175 +938,43 @@ static void y4_flags_write(bool espOn)
     } __except (EXCEPTION_EXECUTE_HANDLER) { hata++; }
     (void)hata;
 
-    g_y4_yazan_n = 0;
-    if (espOn) {
+    if (writeOn) {
+        g_y4_yazan_n = 0;
         for (int k = 0; k < curN && k < ESP_MAX; k++) g_y4_yazan[g_y4_yazan_n++] = cur[k];
     }
-}
+    /* writeOn false iken liste korunur: temizlenemeyen dugum sonraki turda
+       yeniden denenir; bit yoksa sayac artmaz. */
 
-/* ================= H2: matViewProj projeksiyon yolu =================
-   Satir-vektor (v*M) once denenir; kabul kosulu kamera ve ileri
-   noktasi merkeze <5 px, sag/yukari yon testleri dogru. Olmazsa
-   sutun-vektor (M*v), o da olmazsa eski V*P satir-vektor yolu. */
-static int   g_h2_mode = 0;      /* 0 yok, 1 vp (satir), 2 mv (sutun), 3 eski */
-static float g_h2_merkez = 9999.f;
-static bool  g_h2_yon = false;
-static const char* g_h2_yol = "yok";
-
-static void h2_cam_from_view(const float V[16], float cam[3],
-                             float fwd[3], float right[3], float up[3])
-{
-    cam[0] = -(V[12] * V[0] + V[13] * V[1] + V[14] * V[2]);
-    cam[1] = -(V[12] * V[4] + V[13] * V[5] + V[14] * V[6]);
-    cam[2] = -(V[12] * V[8] + V[13] * V[9] + V[14] * V[10]);
-    fwd[0] = V[2];  fwd[1] = V[6];  fwd[2] = V[10];
-    right[0] = V[0]; right[1] = V[4]; right[2] = V[8];
-    up[0] = V[1];    up[1] = V[5];    up[2] = V[9];
-}
-
-static bool h2_project(const float M[16], const float p[3], bool column,
-                       float vpX, float vpY, float vpW, float vpH,
-                       float& sx, float& sy)
-{
-    float v[4] = { p[0], p[1], p[2], 1.f };
-    float c[4] = { 0.f, 0.f, 0.f, 0.f };
-    if (!column) {
-        for (int j = 0; j < 4; j++) {
-            float s = 0.f;
-            for (int i = 0; i < 4; i++) s += v[i] * M[i * 4 + j];
-            c[j] = s;
-        }
-    } else {
-        for (int i = 0; i < 4; i++) {
-            float s = 0.f;
-            for (int j = 0; j < 4; j++) s += M[i * 4 + j] * v[j];
-            c[i] = s;
-        }
+    g_m1_acc_yaz += g_y4_yazilan;
+    g_m1_acc_tem += g_y4_temizlenen;
+    if (changed) {
+        g_m1_last_log = now;
+        if (!whOn)
+            e15_log("M1 anahtar=kapali yazilan=0 temizlenen=%d", g_y4_temizlenen);
+        else
+            e15_log("M1 anahtar=acik yazilan=%d temizlenen=%d",
+                    g_y4_yazilan, g_y4_temizlenen);
+        g_m1_acc_yaz = 0; g_m1_acc_tem = 0;
+    } else if (!g_m1_last_log || (now - g_m1_last_log) >= 1000) {
+        g_m1_last_log = now;
+        e15_log("M1 anahtar=%s yazilan=%d temizlenen=%d",
+                whOn ? "acik" : "kapali", g_m1_acc_yaz, g_m1_acc_tem);
+        g_m1_acc_yaz = 0; g_m1_acc_tem = 0;
     }
-    if (!isfinite(c[0]) || !isfinite(c[1]) || !isfinite(c[2]) || !isfinite(c[3])) return false;
-    if (!(c[3] > 0.01f)) return false;
-    float nx = c[0] / c[3];
-    float ny = c[1] / c[3];
-    if (!isfinite(nx) || !isfinite(ny)) return false;
-    sx = vpX + (nx * 0.5f + 0.5f) * vpW;
-    sy = vpY + (1.f - (ny * 0.5f + 0.5f)) * vpH;
-    if (!isfinite(sx) || !isfinite(sy)) return false;
-    if (sx < -1.e5f || sx > 1.e5f || sy < -1.e5f || sy > 1.e5f) return false;
-    return true;
-}
-
-struct H2Test {
-    bool ok;
-    float merkez;
-    bool yon;
-};
-
-static H2Test h2_test_matrix(const float M[16], bool column,
-                             const float cam[3], const float fwd[3],
-                             const float right[3], const float up[3],
-                             float vpX, float vpY, float vpW, float vpH)
-{
-    H2Test r{ false, 9999.f, false };
-    const float cx = vpX + vpW * 0.5f;
-    const float cy = vpY + vpH * 0.5f;
-    float p1[3] = { cam[0] + fwd[0], cam[1] + fwd[1], cam[2] + fwd[2] };
-    float p500[3] = { cam[0] + fwd[0] * 500.f, cam[1] + fwd[1] * 500.f, cam[2] + fwd[2] * 500.f };
-    float x1 = 0.f, y1 = 0.f, x2 = 0.f, y2 = 0.f;
-    if (!h2_project(M, p1, column, vpX, vpY, vpW, vpH, x1, y1)) return r;
-    if (!h2_project(M, p500, column, vpX, vpY, vpW, vpH, x2, y2)) return r;
-    float d1 = sqrtf((x1 - cx) * (x1 - cx) + (y1 - cy) * (y1 - cy));
-    float d2 = sqrtf((x2 - cx) * (x2 - cx) + (y2 - cy) * (y2 - cy));
-    if (!isfinite(d1) || !isfinite(d2)) return r;
-    r.merkez = (d1 > d2) ? d1 : d2;
-    if (r.merkez >= 5.f) return r;
-
-    float pr[3] = { p500[0] + right[0] * 100.f, p500[1] + right[1] * 100.f, p500[2] + right[2] * 100.f };
-    float nr[3] = { p500[0] - right[0] * 100.f, p500[1] - right[1] * 100.f, p500[2] - right[2] * 100.f };
-    float pu[3] = { p500[0] + up[0] * 100.f, p500[1] + up[1] * 100.f, p500[2] + up[2] * 100.f };
-    float nu[3] = { p500[0] - up[0] * 100.f, p500[1] - up[1] * 100.f, p500[2] - up[2] * 100.f };
-    float xr1 = 0.f, yr1 = 0.f, xr2 = 0.f, yr2 = 0.f;
-    float xu1 = 0.f, yu1 = 0.f, xu2 = 0.f, yu2 = 0.f;
-    if (!h2_project(M, pr, column, vpX, vpY, vpW, vpH, xr1, yr1)) return r;
-    if (!h2_project(M, nr, column, vpX, vpY, vpW, vpH, xr2, yr2)) return r;
-    if (!h2_project(M, pu, column, vpX, vpY, vpW, vpH, xu1, yu1)) return r;
-    if (!h2_project(M, nu, column, vpX, vpY, vpW, vpH, xu2, yu2)) return r;
-    const bool rightOk = (xr1 > xr2 + 5.f);
-    const bool upOk = (yu1 < yu2 - 5.f);
-    r.yon = rightOk && upOk;
-    r.ok = r.yon;
-    return r;
+    g_m1_prev = whOn;
 }
 
 /* ================= W2S =================
-   Secilen yola gore satir-vektor (v*M) veya sutun-vektor (M*v).
+   Satir-vektor: clip[j] = sum_i v[i] * vp[i*4+j], vp = V * P.
    Konum olceksiz dunya birimi; ekran D3D viewport olculeriyle eslenir. */
-static bool e15_matrix(float vp[16], float vpX, float vpY, float vpW, float vpH)
+static bool e15_matrix(float vp[16])
 {
-    g_h2_mode = 0;
-    g_h2_yol = "yok";
-    g_h2_merkez = 9999.f;
-    g_h2_yon = false;
+    if (!g_r2b_view || !g_r2b_proj) return false;
+    float V[16], P[16];
+    if (!lread((uintptr_t)g_r2b_view, V, sizeof(V)) ||
+        !lread((uintptr_t)g_r2b_proj, P, sizeof(P))) return false;
+    if (!e15_valid_view(V) || !e15_valid_proj(P)) return false;
 
-    uint64_t ev = e15_ev_addr();
-    uint64_t viewPtr = g_r2b_view, projPtr = g_r2b_proj, mvpPtr = g_r2b_mvp;
-    if (ev) {
-        bool ok = false;
-        uint32_t p = lread32((uintptr_t)(ev + E1_EV_MATVIEW), &ok);
-        if (ok && p >= 0x10000) viewPtr = p;
-        p = lread32((uintptr_t)(ev + E1_EV_MATPROJ), &ok);
-        if (ok && p >= 0x10000) projPtr = p;
-        p = lread32((uintptr_t)(ev + E1_EV_MATVIEWPROJ), &ok);
-        if (ok && p >= 0x10000) mvpPtr = p;
-    }
-    g_r2b_mvp = mvpPtr;
-
-    float V[16], P[16], M[16];
-    bool haveV = viewPtr && lread((uintptr_t)viewPtr, V, sizeof(V)) && e15_valid_view(V);
-    bool haveP = projPtr && lread((uintptr_t)projPtr, P, sizeof(P)) && e15_valid_proj(P);
-    bool haveM = mvpPtr && lread((uintptr_t)mvpPtr, M, sizeof(M));
-    if (haveM) {
-        bool any = false;
-        for (int i = 0; i < 16; i++) {
-            if (!isfinite(M[i])) { any = false; haveM = false; break; }
-            if (M[i] != 0.f) any = true;
-        }
-        if (!any) haveM = false;
-    }
-
-    float cam[3], fwd[3], right[3], up[3];
-    if (haveV) {
-        h2_cam_from_view(V, cam, fwd, right, up);
-        for (int i = 0; i < 3; i++) {
-            if (!isfinite(cam[i]) || !isfinite(fwd[i]) ||
-                !isfinite(right[i]) || !isfinite(up[i])) {
-                haveV = false;
-                break;
-            }
-        }
-    }
-
-    if (haveM && haveV) {
-        H2Test tr = h2_test_matrix(M, false, cam, fwd, right, up, vpX, vpY, vpW, vpH);
-        if (tr.ok) {
-            memcpy(vp, M, sizeof(float) * 16);
-            g_h2_mode = 1;
-            g_h2_yol = "vp";
-            g_h2_merkez = tr.merkez;
-            g_h2_yon = tr.yon;
-            return true;
-        }
-        H2Test tc = h2_test_matrix(M, true, cam, fwd, right, up, vpX, vpY, vpW, vpH);
-        if (tc.ok) {
-            memcpy(vp, M, sizeof(float) * 16);
-            g_h2_mode = 2;
-            g_h2_yol = "mv";
-            g_h2_merkez = tc.merkez;
-            g_h2_yon = tc.yon;
-            return true;
-        }
-    }
-
-    if (!haveV || !haveP) return false;
     for (int i = 0; i < 4; i++) {
         for (int j = 0; j < 4; j++) {
             float s = 0.f;
@@ -1365,11 +982,6 @@ static bool e15_matrix(float vp[16], float vpX, float vpY, float vpW, float vpH)
             vp[i * 4 + j] = s;
         }
     }
-    g_h2_mode = 3;
-    g_h2_yol = "eski";
-    H2Test te = h2_test_matrix(vp, false, cam, fwd, right, up, vpX, vpY, vpW, vpH);
-    g_h2_merkez = te.merkez;
-    g_h2_yon = te.yon;
     return true;
 }
 
@@ -1378,18 +990,10 @@ static bool e15_w2s(const float vp[16], const float p[3],
 {
     float v[4] = { p[0], p[1], p[2], 1.f };
     float c[4];
-    if (g_h2_mode == 2) {
-        for (int i = 0; i < 4; i++) {
-            float s = 0.f;
-            for (int j = 0; j < 4; j++) s += vp[i * 4 + j] * v[j];
-            c[i] = s;
-        }
-    } else {
-        for (int j = 0; j < 4; j++) {
-            float s = 0.f;
-            for (int i = 0; i < 4; i++) s += v[i] * vp[i * 4 + j];
-            c[j] = s;
-        }
+    for (int j = 0; j < 4; j++) {
+        float s = 0.f;
+        for (int i = 0; i < 4; i++) s += v[i] * vp[i * 4 + j];
+        c[j] = s;
     }
     if (!isfinite(c[0]) || !isfinite(c[1]) || !isfinite(c[2]) || !isfinite(c[3])) return false;
     if (!(c[3] > 0.01f)) return false;
@@ -1406,6 +1010,193 @@ static bool e15_w2s(const float vp[16], const float p[3],
     o.x = sx;
     o.y = sy;
     return true;
+}
+
+/* ================= Kemik (bone) API: gercek poz/uzuv takibi =================
+   acknex.dll export'lari (RVA = acknex_base + RVA). Iskelet, oyuncunun
+   GERCEK kemik hiyerarsisinden (her kemik -> ust kemik) cizilir; boylece
+   govde/uzuv hareketi oyuncuya gore degisir. API erisilemez veya okuma
+   basarisiz olursa cagiran taraf sabit sekle duser. */
+typedef int    (__cdecl *e15_ent_bones_t)(void* ent);
+typedef int    (__cdecl *e15_ent_boneparent_t)(void* ent, int bone);
+typedef float* (__cdecl *e15_vec_for_bone_t)(float* dest, void* ent, int bone);
+typedef int    (__cdecl *e15_ent_var_t)(void* ent);   /* ent_vertices/frames/skins */
+
+static e15_ent_bones_t      g_e15_ent_bones = nullptr;
+static e15_ent_boneparent_t g_e15_ent_boneparent = nullptr;
+static e15_vec_for_bone_t   g_e15_vec_for_bone = nullptr;
+static e15_ent_var_t        g_e15_ent_vertices = nullptr;   /* rva 0xAE6C0 */
+static e15_ent_var_t        g_e15_ent_frames   = nullptr;   /* rva 0xAF000 */
+static e15_ent_var_t        g_e15_ent_skins    = nullptr;   /* rva 0xAF020 */
+static int g_e15_bone_resolved = -1;   /* -1 cozulmedi, 0 basarisiz, 1 tamam */
+static int g_e15_bone_lines = 0;       /* son basarili kemik cizgi sayisi */
+
+static void e15_bone_resolve(void)
+{
+    if (g_e15_bone_resolved == 1) return;
+    if (!g_acknex_base) return;   /* taban henuz yok; sonraki karede tekrar denenir */
+    HMODULE hm = GetModuleHandleA("acknex.dll");
+    if (!hm) return;
+    BYTE* b = (BYTE*)(uintptr_t)g_acknex_base;
+    g_e15_ent_bones      = (e15_ent_bones_t)(void*)(b + 0xAF3C0);
+    g_e15_ent_boneparent = (e15_ent_boneparent_t)(void*)(b + 0xAF430);
+    g_e15_vec_for_bone   = (e15_vec_for_bone_t)(void*)(b + 0xAA7D0);
+    g_e15_ent_vertices   = (e15_ent_var_t)(void*)(b + 0xAE6C0);   /* ent_vertices */
+    g_e15_ent_frames     = (e15_ent_var_t)(void*)(b + 0xAF000);   /* ent_frames   */
+    g_e15_ent_skins      = (e15_ent_var_t)(void*)(b + 0xAF020);   /* ent_skins    */
+    if (g_e15_ent_bones && g_e15_ent_boneparent && g_e15_vec_for_bone) {
+        g_e15_bone_resolved = 1;
+        e15_log("[BONE] api cozuldu=1 ent_bones=0x%llX parent=0x%llX vec=0x%llX vtx=0x%llX frm=0x%llX skn=0x%llX",
+                (unsigned long long)(uintptr_t)g_e15_ent_bones,
+                (unsigned long long)(uintptr_t)g_e15_ent_boneparent,
+                (unsigned long long)(uintptr_t)g_e15_vec_for_bone,
+                (unsigned long long)(uintptr_t)g_e15_ent_vertices,
+                (unsigned long long)(uintptr_t)g_e15_ent_frames,
+                (unsigned long long)(uintptr_t)g_e15_ent_skins);
+    }
+}
+
+/* Bir node'un KEMIK tasiyan entity olup olmadigini bulur.
+   Bazi karakterlerde iskelet node'un kendisinde degil, +0x64 isaret ettigi
+   aktor entity'sindedir. Sira: node -> node+0x64 -> node+0x60. Ilk ent_bones>=2
+   donen pointer dondurulur; hicbiri yoksa node'un kendisi (nb degeri ile). */
+static void* e15_bone_entity(void* node, int* outNb)
+{
+    if (outNb) *outNb = 0;
+    if (!node || !g_e15_ent_bones) return node;
+    void* cand[3] = { node, nullptr, nullptr };
+    uint32_t p64 = 0, p60 = 0; bool o64 = false, o60 = false;
+    __try {
+        p64 = lread32((uintptr_t)node + 0x64, &o64);
+        p60 = lread32((uintptr_t)node + 0x60, &o60);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    if (o64 && p64 > 0x1000u && p64 < 0xF0000000u) cand[1] = (void*)(uintptr_t)p64;
+    if (o60 && p60 > 0x1000u && p60 < 0xF0000000u) cand[2] = (void*)(uintptr_t)p60;
+    for (int k = 0; k < 3; k++) {
+        if (!cand[k]) continue;
+        int nb = 0;
+        __try { nb = g_e15_ent_bones(cand[k]); }
+        __except (EXCEPTION_EXECUTE_HANDLER) { nb = 0; }
+        if (nb >= 2 && nb <= 512) { if (outNb) *outNb = nb; return cand[k]; }
+        if (k == 0 && outNb) *outNb = nb;   /* node'un kendi degeri (tani) */
+    }
+    return node;
+}
+
+/* Oyuncunun gercek kemik hiyerarsisini cizer. Iskelet CANLI (her karede
+   kemiklerin guncel animasyon pozisyonu okunur) VE cizilen kutuya oturtulur;
+   boylece oyuncu adim attiginda uzuvlar hareket eder ama iskelet kutunun
+   disina tasmaz. En az bir cizgi cizildiyse true doner (aksi halde cagiran
+   sabit sekle duser).
+   NOT: acknex kemik indeksleri 1 TABANLIDIR (1..ent_bones). Kok kemigin
+   ebeveyni 0'dir; "kemik 0" gecersiz oldugu icin par==0 atlanir (aksi halde
+   kutu disina tassan sahte cizgi olusur). */
+static bool e15_draw_bone_skeleton(ImDrawList* dl, void* ent, const float vp[16],
+                                   float vpX, float vpY, float vpW, float vpH,
+                                   float bl, float bt, float br, float bb,
+                                   ImU32 col, float th)
+{
+    if (!dl || !ent || !g_e15_vec_for_bone || !g_e15_ent_bones ||
+        !g_e15_ent_boneparent) return false;
+
+    int nb = 0;
+    /* Iskelet node'un kendisinde yoksa (+0x64/+0x60 hedefinde) aktor
+       entity'sini bul; canli kemik okumasi bu pointer uzerinden yapilir. */
+    void* bent = e15_bone_entity(ent, &nb);
+    if (nb < 2 || nb > 512) {
+        static ULONGLONG tBn = 0; const ULONGLONG nowBn = GetTickCount64();
+        if ((nowBn - tBn) >= 1000) {
+            tBn = nowBn;
+            /* TANI: kemik yerine vertex/frame/skin sayilarini da raporla ->
+               model kemik mi yoksa vertex animasyon mu kullaniyor kesinlesir. */
+            int nv = -9, nf = -9, ns = -9;
+            uint32_t p64 = 0, p60 = 0; bool o64 = false, o60 = false;
+            __try {
+                if (g_e15_ent_vertices) nv = g_e15_ent_vertices(ent);
+                if (g_e15_ent_frames)   nf = g_e15_ent_frames(ent);
+                if (g_e15_ent_skins)    ns = g_e15_ent_skins(ent);
+                p64 = lread32((uintptr_t)ent + 0x64, &o64);
+                p60 = lread32((uintptr_t)ent + 0x60, &o60);
+            } __except (EXCEPTION_EXECUTE_HANDLER) {}
+            e15_log("[BONE] FAIL nb=%d ent=0x%llX verts=%d frames=%d skins=%d p64=0x%X p60=0x%X -> sabit sekle dusuldu",
+                    nb, (unsigned long long)(uintptr_t)ent, nv, nf, ns,
+                    (unsigned)(o64 ? p64 : 0u), (unsigned)(o60 ? p60 : 0u));
+        }
+        return false;
+    }
+
+    ImVec2 sp[520];
+    int   par[520];
+    bool  ok[520];
+    float minx = 1.e30f, miny = 1.e30f, maxx = -1.e30f, maxy = -1.e30f;
+    int valid = 0;
+
+    /* 1. gecis: her kemigin ekran konumunu al, ekran bbox'ini hesapla */
+    for (int i = 1; i <= nb; i++) {
+        ok[i] = false; par[i] = 0;
+        int p = 0;
+        __try { p = g_e15_ent_boneparent(bent, i); }
+        __except (EXCEPTION_EXECUTE_HANDLER) { p = 0; }
+        par[i] = p;
+
+        float w[3] = { 0.f, 0.f, 0.f };
+        __try { g_e15_vec_for_bone(w, bent, i); }
+        __except (EXCEPTION_EXECUTE_HANDLER) { continue; }
+        if (!isfinite(w[0]) || !isfinite(w[1]) || !isfinite(w[2])) continue;
+
+        ImVec2 s{};
+        if (!e15_w2s(vp, w, vpX, vpY, vpW, vpH, s)) continue;
+        sp[i] = s; ok[i] = true; valid++;
+        if (s.x < minx) minx = s.x;
+        if (s.y < miny) miny = s.y;
+        if (s.x > maxx) maxx = s.x;
+        if (s.y > maxy) maxy = s.y;
+    }
+    if (valid < 2) {
+        static ULONGLONG tBv = 0; const ULONGLONG nowBv = GetTickCount64();
+        if ((nowBv - tBv) >= 1000) {
+            tBv = nowBv;
+            e15_log("[BONE] FAIL nb=%d valid=%d -> sabit sekle dusuldu (kemik ekrana izdusmedi)",
+                    nb, valid);
+        }
+        return false;
+    }
+
+    /* 2. gecis: GERCEK ekran konumlariyla ciz (normalize ETME).
+       Kemikler vec_for_bone -> world_to_screen ile geldigi icin oyuncu
+       hareket/animasyon yaptikca iskelet de gercekten hareket eder. */
+    (void)bl; (void)bt; (void)br; (void)bb;
+    const float spanX = (maxx - minx) > 1.f ? (maxx - minx) : 1.f;
+    const float spanY = (maxy - miny) > 1.f ? (maxy - miny) : 1.f;
+
+    int drawn = 0;
+    for (int i = 1; i <= nb; i++) {
+        if (!ok[i]) continue;
+        const int p = par[i];
+        if (p < 1 || p > nb || p == i || !ok[p]) continue;   /* kok (par=0) atlanir */
+        dl->AddLine(sp[i], sp[p], col, th);
+        drawn++;
+    }
+    g_e15_bone_lines = drawn;
+
+    /* TANI: saniyede bir kemik canlilik kaniti (nb/valid/cizgi/kok+mids konum) */
+    {
+        static ULONGLONG tBone = 0;
+        const ULONGLONG nowB = GetTickCount64();
+        if ((nowB - tBone) >= 1000) {
+            tBone = nowB;
+            float w1[3] = { 0,0,0 }, wm[3] = { 0,0,0 };
+            __try {
+                g_e15_vec_for_bone(w1, bent, 1);
+                g_e15_vec_for_bone(wm, bent, nb / 2);
+            } __except (EXCEPTION_EXECUTE_HANDLER) {}
+            e15_log("[BONE] nb=%d valid=%d cizgi=%d ent=0x%llX kok=(%.0f,%.0f,%.0f) orta=(%.0f,%.0f,%.0f) span=(%.0f,%.0f)",
+                    nb, valid, drawn, (unsigned long long)(uintptr_t)ent,
+                    w1[0], w1[1], w1[2], wm[0], wm[1], wm[2],
+                    spanX, spanY);
+        }
+    }
+    return drawn > 0;
 }
 
 /* ================= K3: kafa ustu avatar dokusu =================
@@ -1447,10 +1238,14 @@ static void avatar_tex_release_all(void)
 
 static IDirect3DDevice9* avatar_device(void)
 {
-    uint64_t ev = e15_ev_addr();
+    uint64_t ev = g_r2b_ev;
+    if (!ev) {
+        HMODULE hm = GetModuleHandleA("acknex.dll");
+        if (hm) ev = (uint64_t)(uintptr_t)hm + 0x251770;
+    }
     if (!ev) return nullptr;
     bool ok = false;
-    uint32_t p = lread32((uintptr_t)(ev + E1_EV_PD3DDEV), &ok);
+    uint32_t p = lread32((uintptr_t)(ev + 0xA9C), &ok);
     if (!ok || p < 0x10000) return nullptr;
     return (IDirect3DDevice9*)(uintptr_t)p;
 }
@@ -1566,16 +1361,10 @@ static void load_offsets_key(void)
         while (*end && *end != '\r' && *end != '\n' && *end != ' ' && *end != '\t') end++;
         *end = '\0';
         if (!val[0]) continue;
-        /* Format: FileVersion_SizeOfImage[_suffix]; SizeOfImage ilk '_' ile
-           sonraki '_' (veya satir sonu) arasindaki hex parcadir. */
-        const char* us = strchr(val, '_');
+        const char* us = strrchr(val, '_');
         uint64_t keySize = 0;
-        bool parsed = false;
-        if (us && us[1]) {
-            char* endp = NULL;
-            keySize = _strtoui64(us + 1, &endp, 16);
-            parsed = (endp && endp != us + 1 && (*endp == '\0' || *endp == '_'));
-        }
+        bool parsed = (us && us[1]);
+        if (parsed) keySize = _strtoui64(us + 1, NULL, 16);
         if (parsed && keySize == size)
             e15_log("[R2c] anahtar=%s (SizeOfImage=0x%llX eslesti)", val, (unsigned long long)size);
         else
@@ -1605,7 +1394,7 @@ int   g_e15_stat_circle=0, g_e15_stat_cross=0, g_e15_stat_mono=0;
 int   g_e15_stat_weapon=0, g_e15_stat_arrow=0, g_e15_stat_aim=0;
 int   g_e15_stat_aim_circle=0, g_e15_stat_filt_enemy=0, g_e15_stat_filt_team=0;
 int   g_e15_stat_filt_self=0, g_e15_stat_visfade=0, g_e15_stat_behind=0;
-int   g_e15_stat_hud=0, g_e15_stat_hidemenu=0;
+int   g_e15_stat_hud=0, g_e15_stat_hidemenu=0, g_e15_stat_skel=0;
 int   g_e15_reads_s=0, g_e15_aim_target_ok=0;
 float g_e15_stat_thick=0.f, g_e15_stat_font=0.f, g_e15_stat_namew=0.f;
 float g_e15_stat_circle_r=0.f, g_e15_stat_cross_len=0.f, g_e15_stat_cross_gap=0.f;
@@ -1613,6 +1402,40 @@ float g_e15_stat_h_near=0.f, g_e15_stat_h_far=0.f;
 float g_e15_stat_aim_r=0.f;
 
 static bool g_e15_force_calib = false;
+
+/* M2/M3/M4 tani ve sureklilik durumu */
+static int  g_m2_aday = 0, g_m2_gecen = 0, g_m2_cizilen = 0;
+static const char* g_m2_neden = "yok";
+static int  g_m3_butce_cizim = 0;
+static volatile LONG g_m3_exc_say = 0;
+static int  g_m4_ticks = 0, g_m4_zero = 0, g_m4_sum = 0;
+static ULONGLONG g_m4_last = 0;
+static bool g_m4_started = false, g_m4_done = false;
+static ULONGLONG g_m2_last_zero_log = 0;
+
+static void m4_update(bool active, int aday, int gecen, int cizilen)
+{
+    if (g_m4_done) return;
+    if (!active) return;
+    const ULONGLONG now = GetTickCount64();
+    if (!g_m4_started) {
+        g_m4_started = true;
+        g_m4_last = now;
+        return;
+    }
+    if (now - g_m4_last < 1000) return;
+    g_m4_last = now;
+    g_m4_ticks++;
+    g_m4_sum += cizilen;
+    if (cizilen == 0) g_m4_zero++;
+    e15_log("M4-N n=%d aday=%d gecen=%d cizilen=%d sifir_kare=%d",
+            g_m4_ticks, aday, gecen, cizilen, g_m4_zero);
+    if (g_m4_ticks >= 30) {
+        g_m4_done = true;
+        const double ort = (double)g_m4_sum / (double)g_m4_ticks;
+        e15_log("M4 sifir_kare=%d ort_cizilen=%.1f", g_m4_zero, ort);
+    }
+}
 
 void esp_e15_force_calib_log(void)
 {
@@ -1632,6 +1455,7 @@ static bool  g_g2_est_logged = false;
 
 struct DrawItem {
     int idx;
+    int score;          /* W3/W4: puan (5 px dedupe icin) */
     float dist;
     ImVec2 top;
     ImVec2 bot;
@@ -1639,18 +1463,27 @@ struct DrawItem {
     float botY;
     float h;
     float halfW;
+    bool sphere;        /* bomba: kutu yerine kirmizi top (merkez=top) */
 };
 
 /* ================= K1: entity sinir alani taramasi =================
-   Dugumde 0x00..0x400 arasi 6 ardisik float: min_x,max_x,min_y,max_y,
-   min_z,max_z. Her eksende min<max, x/y span 1..500, z span 80..400.
-   En az 6 dugumde tutan ve ayni modelde +-25% tutarli offset secilir. */
-static uint32_t g_bounds_ofs = 0;
+   Birincil (fixed-point): +0x68..+0x7C, 6 x int32 /1024 =
+   min(x,y,z), max(x,y,z); z ekseni Y_up (dikey).
+   Eski float tarayicisi (0x00..0x400 arasi 6 ardisik float) yalniz
+   yedek/tani olarak korunur ve geometri icin KULLANILMAZ. */
+#define E15_OFS_BOUNDS_FP 0x68u
+static uint32_t g_bounds_ofs = E15_OFS_BOUNDS_FP;
 static int g_bounds_tutan = 0;
 static int g_bounds_model_tutarli = 0;
 static bool g_bounds_scanned = false;
 static ULONGLONG g_bounds_last_scan = 0;
+static int g_bounds_fp_anomali = 0;
+/* Eski float taramasi (yedek/tani) */
+static uint32_t g_bounds_old_ofs = 0;
+static int g_bounds_old_tutan = 0;
+static int g_bounds_old_model_tutarli = 0;
 
+/* Eski float dogrulayici (yedek tarama icin korunur). */
 static bool e15_bounds_valid(const float b[6])
 {
     for (int i = 0; i < 6; i++) if (!isfinite(b[i])) return false;
@@ -1664,11 +1497,50 @@ static bool e15_bounds_valid(const float b[6])
     return true;
 }
 
-static bool e15_bounds_read(const Ent& e, float b[6])
+/* Yeni: fixed-point sinir okuyucusu. Iki 3-vektor:
+   b[0..2]=min(x,y,z), b[3..5]=max(x,y,z). */
+static bool e15_bounds_fp_valid(const int32_t iv[6], float b[6], bool* anomaly)
 {
-    if (!g_bounds_ofs || !e.ptr) return false;
-    if (!lread((uintptr_t)e.ptr + g_bounds_ofs, b, 6 * sizeof(float))) return false;
-    return e15_bounds_valid(b);
+    if (anomaly) *anomaly = false;
+    if (!iv || !b) return false;
+    for (int i = 0; i < 6; i++) {
+        if (iv[i] < -524288 || iv[i] > 524288) {
+            if (anomaly) *anomaly = true;
+            return false;
+        }
+        b[i] = (float)iv[i] / 1024.f;
+        if (!isfinite(b[i])) {
+            if (anomaly) *anomaly = true;
+            return false;
+        }
+    }
+    if (!(b[0] < b[3] && b[1] < b[4] && b[2] < b[5])) {
+        if (anomaly) *anomaly = true;
+        return false;
+    }
+    const float sx = b[3] - b[0];
+    const float sy = b[4] - b[1];
+    const float sz = b[5] - b[2];
+    if (!(sx >= 2.f && sx <= 300.f) ||
+        !(sy >= 2.f && sy <= 300.f) ||
+        !(sz >= 5.f && sz <= 300.f)) {
+        if (anomaly) *anomaly = true;
+        return false;
+    }
+    return true;
+}
+
+static bool e15_bounds_read(const Ent& e, float b[6], bool* anomaly)
+{
+    if (anomaly) *anomaly = false;
+    if (!e.ptr) return false;
+    const uint32_t off = g_bounds_ofs ? g_bounds_ofs : E15_OFS_BOUNDS_FP;
+    int32_t iv[6] = { 0, 0, 0, 0, 0, 0 };
+    if (!lread((uintptr_t)e.ptr + off, iv, sizeof(iv))) {
+        if (anomaly) *anomaly = true;
+        return false;
+    }
+    return e15_bounds_fp_valid(iv, b, anomaly);
 }
 
 struct BoundsGroup {
@@ -1678,7 +1550,8 @@ struct BoundsGroup {
 };
 static BoundsGroup g_bounds_groups[ESP_MAX];
 
-static bool k1_bounds_consistent(int off)
+/* Eski float tarayicisi icin tutarlilik (yalniz yedek/tani). */
+static bool k1_bounds_old_consistent(int off)
 {
     int gn = 0;
     for (int i = 0; i < g_nE; i++) {
@@ -1713,6 +1586,72 @@ static bool k1_bounds_consistent(int off)
     return true;
 }
 
+struct BoundsFPGroup {
+    char name[48];
+    float zmin, zmax, zspan;
+};
+
+/* Fixed-point sinirlarda ayni modelin dikey araligi +-25% (en az 5 birim)
+   icinde mi? Yatay aralik model/poz varyantinda degisebilir. */
+static bool k1_fp_bounds_consistent(int off)
+{
+    BoundsFPGroup groups[ESP_MAX];
+    int gn = 0;
+    for (int i = 0; i < g_nE; i++) {
+        const Ent& e = g_e[i];
+        if (!e.ptr || !e.isChar || !e.name[0]) continue;
+        int32_t iv[6];
+        float b[6];
+        if (!lread((uintptr_t)e.ptr + (uintptr_t)off, iv, sizeof(iv))) continue;
+        if (!e15_bounds_fp_valid(iv, b, nullptr)) continue;
+        int gi = -1;
+        for (int k = 0; k < gn; k++) {
+            if (strncmp(groups[k].name, e.name, 47) == 0) { gi = k; break; }
+        }
+        const float zmin = b[2], zmax = b[5], zspan = zmax - zmin;
+        if (gi < 0) {
+            if (gn >= ESP_MAX) continue;
+            gi = gn++;
+            memset(&groups[gi], 0, sizeof(groups[gi]));
+            strncpy(groups[gi].name, e.name, sizeof(groups[gi].name) - 1);
+            groups[gi].zmin = zmin;
+            groups[gi].zmax = zmax;
+            groups[gi].zspan = zspan;
+        } else {
+            const float refz = groups[gi].zspan;
+            float tol = 0.25f * (refz > 1.f ? refz : 1.f);
+            if (tol < 5.f) tol = 5.f;
+            if (fabsf(zmin - groups[gi].zmin) > tol ||
+                fabsf(zmax - groups[gi].zmax) > tol ||
+                fabsf(zspan - refz) > tol) return false;
+        }
+    }
+    return gn > 0;
+}
+
+static void k1_fp_log_samples(void)
+{
+    int shown = 0;
+    for (int i = 0; i < g_nE && shown < 4; i++) {
+        const Ent& e = g_e[i];
+        if (!e.isChar || !e.ptr) continue;
+        int32_t iv[6] = { 0, 0, 0, 0, 0, 0 };
+        float b[6] = { 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+        bool ok = false, an = false;
+        if (lread((uintptr_t)e.ptr + E15_OFS_BOUNDS_FP, iv, sizeof(iv)))
+            ok = e15_bounds_fp_valid(iv, b, &an);
+        else
+            an = true;
+        const float sx = b[3] - b[0];
+        const float sy = b[4] - b[1];
+        const float sz = b[5] - b[2];
+        e15_log("K1-FP ptr=0x%llX name=%s ok=%d anom=%d z=%.2f..%.2f span=(%.2f,%.2f,%.2f)",
+                (unsigned long long)e.ptr, e.name, ok ? 1 : 0, an ? 1 : 0,
+                b[2], b[5], sx, sy, sz);
+        shown++;
+    }
+}
+
 static void k1_bounds_update(void)
 {
     const ULONGLONG now = GetTickCount64();
@@ -1720,48 +1659,108 @@ static void k1_bounds_update(void)
     g_bounds_scanned = true;
     g_bounds_last_scan = now;
 
-    g_bounds_ofs = 0;
+    g_bounds_ofs = E15_OFS_BOUNDS_FP;
     g_bounds_tutan = 0;
     g_bounds_model_tutarli = 0;
-    if (g_nE < 6) return;
+    g_bounds_fp_anomali = 0;
+    g_bounds_old_ofs = 0;
+    g_bounds_old_tutan = 0;
+    g_bounds_old_model_tutarli = 0;
+    if (g_nE < 1) return;
 
     static int counts[257];
+    static int fp_counts[257];
     memset(counts, 0, sizeof(counts));
-    static float blk[0x400 / 4 + 6];
+    memset(fp_counts, 0, sizeof(fp_counts));
+    static uint8_t blk[0x400 + 24];
     const size_t blkBytes = 0x400 + 24;
     for (int i = 0; i < g_nE; i++) {
         const Ent& e = g_e[i];
         if (!e.ptr) continue;
         if (!lread((uintptr_t)e.ptr, blk, blkBytes)) continue;
         for (int oi = 0; oi <= 0x400 / 4; oi++) {
-            if (e15_bounds_valid(&blk[oi])) counts[oi]++;
+            float bf[6];
+            memcpy(bf, blk + oi * 4, sizeof(bf));
+            if (e15_bounds_valid(bf)) counts[oi]++;
+            if (e.isChar) {
+                int32_t iv[6];
+                memcpy(iv, blk + oi * 4, sizeof(iv));
+                float bf6[6];
+                if (e15_bounds_fp_valid(iv, bf6, nullptr)) fp_counts[oi]++;
+            }
         }
     }
+
+    /* Eski float yedek taramasi: yalniz tani/kanit. */
     int cand[257], cn = 0;
     for (int oi = 0; oi <= 0x400 / 4; oi++)
         if (counts[oi] >= 6) cand[cn++] = oi;
-    if (cn == 0) return;
-    for (int a = 1; a < cn; a++) {
-        const int v = cand[a];
-        int b = a - 1;
-        while (b >= 0 && counts[cand[b]] < counts[v]) {
-            cand[b + 1] = cand[b];
-            b--;
+    if (cn > 0) {
+        for (int a = 1; a < cn; a++) {
+            const int v = cand[a];
+            int b = a - 1;
+            while (b >= 0 && counts[cand[b]] < counts[v]) {
+                cand[b + 1] = cand[b];
+                b--;
+            }
+            cand[b + 1] = v;
         }
-        cand[b + 1] = v;
-    }
-    g_bounds_ofs = (uint32_t)(cand[0] * 4);
-    g_bounds_tutan = counts[cand[0]];
-    g_bounds_model_tutarli = 0;
-    for (int a = 0; a < cn && a < 64; a++) {
-        const int off = cand[a] * 4;
-        if (k1_bounds_consistent(off)) {
-            g_bounds_ofs = (uint32_t)off;
-            g_bounds_tutan = counts[cand[a]];
-            g_bounds_model_tutarli = 1;
-            return;
+        g_bounds_old_ofs = (uint32_t)(cand[0] * 4);
+        g_bounds_old_tutan = counts[cand[0]];
+        g_bounds_old_model_tutarli = 0;
+        for (int a = 0; a < cn && a < 64; a++) {
+            const int off = cand[a] * 4;
+            if (k1_bounds_old_consistent(off)) {
+                g_bounds_old_ofs = (uint32_t)off;
+                g_bounds_old_tutan = counts[cand[a]];
+                g_bounds_old_model_tutarli = 1;
+                break;
+            }
         }
     }
+
+    /* Birincil fixed-point taramasi: bilinen +0x68 adayi once denenir. */
+    const int knownOi = (int)(E15_OFS_BOUNDS_FP / 4u);
+    if (fp_counts[knownOi] >= 1 &&
+        k1_fp_bounds_consistent((int)E15_OFS_BOUNDS_FP)) {
+        g_bounds_ofs = E15_OFS_BOUNDS_FP;
+        g_bounds_tutan = fp_counts[knownOi];
+        g_bounds_model_tutarli = 1;
+    } else {
+        int fpcand[257], fcn = 0;
+        for (int oi = 0; oi <= 0x400 / 4; oi++)
+            if (fp_counts[oi] >= 1) fpcand[fcn++] = oi;
+        for (int a = 1; a < fcn; a++) {
+            const int v = fpcand[a];
+            int b = a - 1;
+            while (b >= 0 && fp_counts[fpcand[b]] < fp_counts[v]) {
+                fpcand[b + 1] = fpcand[b];
+                b--;
+            }
+            fpcand[b + 1] = v;
+        }
+        for (int a = 0; a < fcn && a < 64; a++) {
+            const int off = fpcand[a] * 4;
+            if (k1_fp_bounds_consistent(off)) {
+                g_bounds_ofs = (uint32_t)off;
+                g_bounds_tutan = fp_counts[fpcand[a]];
+                g_bounds_model_tutarli = 1;
+                break;
+            }
+        }
+    }
+    if (!g_bounds_tutan) {
+        g_bounds_ofs = E15_OFS_BOUNDS_FP;
+        g_bounds_tutan = fp_counts[knownOi];
+    }
+
+    for (int i = 0; i < g_nE; i++) {
+        if (!g_e[i].isChar || !g_e[i].ptr) continue;
+        float b[6];
+        bool an = false;
+        if (!e15_bounds_read(g_e[i], b, &an) && an) g_bounds_fp_anomali++;
+    }
+    k1_fp_log_samples();
 }
 
 /* K2/K3 kanit durumu */
@@ -1769,15 +1768,12 @@ static bool g_k2_path_bounds = false;
 static int  g_k2_bounds_items = 0, g_k2_fallback_items = 0;
 static int  g_avatar_drawn = 0;
 static float g_avatar_last_size = 28.f;
+static int  g_nade_warn = 0;        /* bu karede verilen bomba uyarisi sayisi */
 
-/* E-ESP1 renkleri: dusman #EF4444, takim #4ADE80, bilinmeyen #8B5CF6 */
-static const int kE15Enemy[3] = { 0xEF, 0x44, 0x44 };
-static const int kE15Team[3]  = { 0x4A, 0xDE, 0x80 };
-static const int kE15Unk[3]   = { 0x8B, 0x5C, 0xF6 };
-static const uint32_t E15_TEAM_BIT = 0x100u;   /* +0x34: takim biti adayi */
-static const uint32_t E15_VIS_BIT  = 0x200u;   /* +0x34: gorunurluk bayragi */
-
-static uint32_t g_e15_hp_ofs = 0x74;           /* can alani (Z6 tani ile dogrulanir) */
+/* E-ESP1 renkleri (N) artik cfg.colEnemy/colTeamC/colUnkC'den okunur;
+   menuden degistirilebilir. Varsayilanlar #D9614F / #7FB98A / #9A9AA0. */
+static const uint32_t E15_TEAM_BIT = 0x100u;   /* +0x34: eski aday (kullanilmiyor) */
+static const uint32_t E15_VIS_BIT  = 0x100u;   /* F: gorunurluk biti ayri (actor=0x200) */
 
 enum E15Kind { E15_UNK = 0, E15_ENEMY = 1, E15_TEAM = 2 };
 
@@ -1788,19 +1784,783 @@ static ImU32 e15_rgba(const int c[3], int a)
 
 static const int* e15_kind_rgb(int kind)
 {
-    if (kind == E15_ENEMY) return kE15Enemy;
-    if (kind == E15_TEAM)  return kE15Team;
-    return kE15Unk;
+    /* Menude secilen gercek RGB (cfg.colEnemy/colTeamC/colUnkC) kullanilir.
+       Sabit palet yerine kullanici renkleri gecerli olur. */
+    static int s_enemy[3], s_team[3], s_unk[3];
+    const float* c = (kind == E15_ENEMY) ? cfg.colEnemy
+                   : (kind == E15_TEAM)  ? cfg.colTeamC
+                                         : cfg.colUnkC;
+    int* d = (kind == E15_ENEMY) ? s_enemy
+           : (kind == E15_TEAM)  ? s_team
+                                 : s_unk;
+    for (int i = 0; i < 3; i++) {
+        float f = c[i];
+        if (!isfinite(f) || f < 0.f) f = 0.f;
+        if (f > 1.f) f = 1.f;
+        d[i] = (int)(f * 255.f + 0.5f);
+    }
+    return d;
+}
+
+/* W1: hp == 0 okunabilir (ceset); 1..150 gecerli, digerleri yok sayilir. */
+static bool e15_hp_raw(const Ent& e, int32_t* out)
+{
+    if (!out || !g_w1_hp_ofs || !e.ptr) return false;
+    int32_t v = 0;
+    if (!lread((uintptr_t)e.ptr + g_w1_hp_ofs, &v, sizeof(v))) return false;
+    if (v < 0 || v > W1_HP_MAX) return false;
+    *out = v;
+    return true;
 }
 
 static bool e15_hp_read(const Ent& e, int32_t* out)
 {
-    if (!out || !g_e15_hp_ofs || !e.ptr) return false;
     int32_t v = 0;
-    if (!lread((uintptr_t)e.ptr + g_e15_hp_ofs, &v, sizeof(v))) return false;
-    if (v <= 0 || v > 200) return false;
+    if (!e15_hp_raw(e, &v) || v <= 0) return false;
     *out = v;
     return true;
+}
+
+/* ================= TEAM CHECK =================
+   P1: player (EV+0x9B4) dogrulama (null/heap/actor/model). Gecmezse
+       kontrol kapali, tum actor'lar cizilir.
+   P2: aday alan secimi (farkli>=1, esit<toplam, kendi 1..8, sabit,
+       oran 0.20..0.80). Reddedilirse model; model de olmazsa kapali.
+   P3: yon dogrulamasi (cizilen==farkli), ters ise cevir.
+   P4: bekci (actor>0 && cizilen==0 -> 3 kare -> 60 kare kapali, yeniden dene).
+   D1-D5/P6 degismezleri uygulanir. */
+#define TC_FIELDS 0x200            /* 0x800 / 4 */
+#define TC_BYTES  0x800
+#define TC_MAXN   64
+#define TC_SCAN_MS 500
+
+static uint32_t g_tc_player_ptr = 0;
+static uint32_t g_tc_team_ofs = 0;
+static int      g_tc_own_team = 0;
+static int      g_tc_source = 0;   /* 0=kapali, 1=alan, 2=model */
+static int      g_tc_range_ok = 0;
+static int      g_tc_scans = 0;
+static char     g_tc_prefix[32] = { 0 };
+static ULONGLONG g_tc_last_scan = 0;
+static int      g_tc_invert = 0;   /* P3: yon ters (deterministik modda kullanilmaz) */
+
+/* DETERMINISTIK KILIT: dogrulanan (offset, kendi deger) bir kez kilitlenir;
+   kilitli iken yeniden taranmaz ve karar takla atmaz. Yalnizca yerel oyuncu
+   pointer'i degisince VEYA kilitli alan kalici okunamaz hale gelince sifirlanir. */
+static int      g_tc_lock = 0;          /* 1: kilitli */
+static int      g_tc_lock_streak = 0;   /* ardisik ayni (ofs,own) dogrulama sayaci */
+static uint32_t g_tc_lock_ofs = 0;      /* kilitli offset */
+static int      g_tc_lock_own = 0;      /* kilitli kendi takim degeri */
+static uint32_t g_tc_cand_ofs = 0;      /* streak adayi offset */
+static int      g_tc_cand_own = 0;      /* streak adayi own */
+static int      g_p3_read_ok = 0;       /* bu karede kilitli alandan gecerli okuma */
+static int      g_p3_read_bad = 0;      /* bu karede kilitli alandan gecersiz okuma */
+#define TC_LOCK_CONFIRM 3               /* kilit icin ardisik dogrulama sayisi */
+
+static int      g_p1_valid = 0;
+static int      g_p1_control = 0;  /* 1 aktif, 0 kapali */
+static uint32_t g_p1_player = 0;
+
+static int      g_p2_farkli = 0;
+static int      g_p2_esit = 0;
+static char     g_p2_aday[256] = { 0 };
+static char     g_p2dbg[240] = { 0 };    /* P2 tani: pv 1..8 alanlar + red nedeni */
+static char     g_p2dbg8c[160] = { 0 };  /* P2 tani: 0x8C degerleri (idx0 + adaylar) */
+static int      g_p2dbg_n = 0;
+
+static int      g_p3_cizilen = 0;
+static int      g_p3_beklenen = 0;
+static const char* g_p3_yon = "dogru";
+static int      g_p3_draw_esit = 0;
+static int      g_p3_draw_farkli = 0;
+static int      g_p3_ters_streak = 0;   /* P3: ard arda ters gorunum kare sayaci */
+static int      g_p3_tutar_streak = 0;  /* P3: ard arda tutarsizlik kare sayaci */
+
+/* P3 histerezis: tek kare sapmasi yon cevirmez / kontrolu kapatmaz. */
+#define P3_INVERT_FRAMES 8
+#define P3_TUTAR_FRAMES  20
+
+static int      g_p4_sifir_kare = 0;
+static int      g_p4_devre_disi = 0; /* kalan kare */
+static int      g_p4_deneme = 0;
+static int      g_p4_zero_streak = 0;
+static ULONGLONG g_p4_window_start = 0; /* P4: 30 sn penceresi */
+static int      g_p4_window_retries = 0; /* P4: pencere basina en fazla 2 deneme */
+
+static int      g_p6_self_dusen = 0;
+static int      g_p6_self_cizilen = 0;
+
+struct TcSnap { uint32_t ptr; uint8_t buf[TC_BYTES]; };
+static TcSnap  g_tc_snap[TC_MAXN];
+static int     g_tc_snap_n = 0;
+static uint8_t g_tc_cur[TC_MAXN][TC_BYTES];
+static uint8_t g_tc_prev[TC_MAXN][TC_BYTES];
+static uint32_t g_tc_ptrs[TC_MAXN];
+
+static bool tc_ptr_ok(uint32_t p)
+{
+    if (p < 0x10000u) return false;
+    uint32_t model = 0;
+    return lread((uintptr_t)p + E1_OFS_MODEL, &model, sizeof(model)) &&
+           model >= 0x10000u;
+}
+
+static bool p1_heap_ok(uint32_t p)
+{
+    if (p < 0x10000u) return false;
+    MEMORY_BASIC_INFORMATION mbi{};
+    __try {
+        if (!VirtualQuery((LPCVOID)(uintptr_t)p, &mbi, sizeof(mbi))) return false;
+        if (mbi.State != MEM_COMMIT) return false;
+        if (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) return false;
+        /* heap/module icinde: okunabilir herhangi bir commitli bolge kabul */
+        return (mbi.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+                               PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE |
+                               PAGE_EXECUTE_WRITECOPY)) != 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+static bool p1_validate_player(uint32_t p)
+{
+    if (!p) return false;
+    if (!p1_heap_ok(p)) return false;
+    uint32_t model = 0;
+    if (!lread((uintptr_t)p + E1_OFS_MODEL, &model, sizeof(model))) return false;
+    if (model == 0) return false; /* model (+0x0C, gercek alan) != 0 */
+    uint32_t flags = 0;
+    if (!lread((uintptr_t)p + E1_OFS_FLAGS, &flags, sizeof(flags))) return false;
+    if ((flags & G3_ACTOR_BIT) == 0) return false;
+    return true;
+}
+
+static bool tc_seen_char_ptr(uint32_t p)
+{
+    if (!p) return false;
+    for (int i = 0; i < g_nE; i++)
+        if (g_e[i].isChar && g_e[i].ptr == (uint64_t)p) return true;
+    return false;
+}
+
+/* Yerel oyuncunun GOVDE (CHAR_*) mesh dugumu. Yerel oyuncunun FPS_* dugumu
+   FARKLI struct tipindedir; takim alani (0x8C) orada 0 kalir ve alan taramasi
+   index0'i ayni tipte karsilastirmadigindan hicbir aday bulamaz (kaynak=kapali)
+   -> tum oyuncular UNK olur ve takim filtresi devre disi kalir. Karakter adlari
+   bir macta tekil oldugundan FPS_<X> -> CHAR_<X> eslemesi guvenlidir. */
+static uint32_t tc_local_body_ptr(uint32_t selfPtr)
+{
+    if (!selfPtr) return 0;
+    const char* sn = 0;
+    for (int i = 0; i < g_nE; i++)
+        if (g_e[i].ptr == (uint64_t)selfPtr) { sn = g_e[i].name; break; }
+    if (!sn || !*sn) return 0;
+    if (strncmp(sn, "FPS_", 4) != 0) return 0;   /* FPS degilse donusum gerekmez */
+    const char* tok = sn + 4;
+    const char* cut = strstr(tok, "_MESH");
+    size_t tl = cut ? (size_t)(cut - tok) : strlen(tok);
+    if (tl == 0 || tl > 32) return 0;
+    char want[48];
+    int wn = snprintf(want, sizeof(want), "CHAR_%.*s", (int)tl, tok);
+    if (wn <= 0) return 0;
+    for (int i = 0; i < g_nE; i++) {
+        if (!g_e[i].isChar) continue;
+        if (strncmp(g_e[i].name, want, (size_t)wn) == 0)
+            return (uint32_t)g_e[i].ptr;
+    }
+    return 0;
+}
+
+static uint32_t tc_local_char_ptr(void)
+{
+    /* Oncelik 1: self isaretli yerel mesh dugumu. Self dugumu FPS_* ise ayni
+       karakterin CHAR_* govde dugumu tercih edilir (takim alani icin dogru
+       struct). Oncelik 2: kameraya/yerel BBOX'a en yakin CHAR dugumu (45 birim). */
+    for (int i = 0; i < g_nE; i++) {
+        if (g_e[i].isChar && g_e[i].self && !g_e[i].zeroPos) {
+            uint32_t sp = (uint32_t)g_e[i].ptr;
+            uint32_t body = tc_local_body_ptr(sp);
+            return body ? body : sp;
+        }
+    }
+
+    /* Oncelik 2: kameraya / yerel BBOX'a en yakin CHAR dugumu (45 birim). */
+    int best = -1;
+    float bestD = 1.e30f;
+    if (!g_cam_ok && !g_local_ok) return 0;
+    for (int i = 0; i < g_nE; i++) {
+        if (!g_e[i].isChar || g_e[i].zeroPos) continue;
+        /* Yerel govde kameraya / yerel BBOX'a cok yakin olmalidir. Uzak
+           bir dusmani "kendi oyuncu" sanmak D1/D2'yi bozdigindan 45 birim
+           siniri asan adaylar reddedilir. */
+        float dcam = g_e[i].hasCamDist ? g_e[i].camDist : 1.e30f;
+        float dloc = 1.e30f;
+        if (g_local_ok) {
+            float dx = g_e[i].p[0] - g_local_pos[0];
+            float dy = g_e[i].p[1] - g_local_pos[1];
+            float dz = g_e[i].p[2] - g_local_pos[2];
+            dloc = sqrtf(dx * dx + dy * dy + dz * dz);
+        }
+        float d = dcam < dloc ? dcam : dloc;
+        if (!isfinite(d) || d > G1_CAM_DIST) continue;
+        if (d < bestD) { bestD = d; best = i; }
+    }
+    if (best < 0) return 0;
+    {
+        uint32_t rp = (uint32_t)g_e[best].ptr;
+        uint32_t body = tc_local_body_ptr(rp);
+        return body ? body : rp;
+    }
+}
+
+static uint32_t tc_resolve_player(void)
+{
+    /* P1: once yerel CHAR mesh dugumu (self), sonra EV+0x9B4. Alan taramasi
+       index0'i diger mesh dugumleriyle karsilastirdigindan index0 mesh
+       dugumu olmalidir; EV+0x9B4 konteyneri farkli struct oldugundan alan
+       eslesmez. Bu yuzden mesh dugumu oncelikli denenir. */
+    uint32_t lp = tc_local_char_ptr();
+    if (lp && p1_validate_player(lp)) {
+        g_p1_player = lp;
+        g_p1_valid = 1;
+        return lp;
+    }
+
+    /* Yedek: dogrulanmis EV+0x9B4 oyuncu pointeri. */
+    uint32_t p = g_g1_plr_ptr;
+    if (p && p1_validate_player(p)) {
+        g_p1_player = p;
+        g_p1_valid = 1;
+        return p;
+    }
+
+    if (!g_p1_player) g_p1_player = p ? p : lp;
+    g_p1_valid = 0;
+    return 0;
+}
+
+static void tc_model_prefix(const char* name, char* out, size_t n)
+{
+    if (!out || n < 2) return;
+    out[0] = 0;
+    if (!name || !*name || !e15_is_char_player(name)) return;
+    const char* cut = strstr(name, "_MESH");
+    size_t len = cut ? (size_t)(cut - name) : strlen(name);
+    if (len >= n) len = n - 1;
+    memcpy(out, name, len);
+    out[len] = 0;
+}
+
+static void tc_read_prefix_from(uint32_t ptr, char* out, size_t n)
+{
+    if (!out || n < 2) return;
+    out[0] = 0;
+    if (!ptr) return;
+    bool ok = false;
+    uint32_t model = lread32((uintptr_t)ptr + E1_OFS_MODEL, &ok);
+    if (!ok || model < 0x10000u) return;
+    char nm[48] = { 0 };
+    if (!e15_model_name(model, nm, sizeof(nm))) return;
+    tc_model_prefix(nm, out, n);
+}
+
+static void team_check_update(void)
+{
+    if (!g_discovery_done) return;
+    const ULONGLONG now = GetTickCount64();
+    if (g_tc_last_scan && (now - g_tc_last_scan) < TC_SCAN_MS) return;
+    g_tc_last_scan = now;
+    g_tc_scans++;
+
+    uint32_t playerPtr = tc_resolve_player();
+    /* P1 kanit durumu */
+    g_p1_control = (g_p1_valid && g_p4_devre_disi <= 0) ? 1 : 0;
+
+    /* DETERMINISTIK KILIT (hizli yol): offset/own bir kez dogrulanip
+       kilitlenince yeniden TARANMAZ; karar sabit kalir. Yerel oyuncu
+       pointer'i degisirse kilit sifirlanip yeniden ogrenilir. */
+    if (g_tc_lock && g_tc_lock_ofs) {
+        if (playerPtr && playerPtr != g_tc_player_ptr) {
+            g_tc_player_ptr = playerPtr;
+            g_tc_lock = 0; g_tc_lock_streak = 0;
+            g_tc_lock_ofs = 0; g_tc_lock_own = 0;
+            g_tc_cand_ofs = 0; g_tc_cand_own = 0;
+            g_tc_team_ofs = 0; g_tc_own_team = 0; g_tc_source = 0;
+            g_tc_range_ok = 0; g_tc_snap_n = 0;
+        } else {
+            g_tc_team_ofs = g_tc_lock_ofs;
+            g_tc_own_team = g_tc_lock_own;
+            g_tc_source = 1;
+            g_tc_range_ok = 1;
+            g_p1_control = 1;
+            return;
+        }
+    }
+
+    /* D4 icin ogrenilen yerel oyuncu (mesh) pointer. Boylece tarama
+       anlik goruntuleri (snap) her taramada sifirlanmaz ve P2 dogrulamasi
+       kararli kalir. Ham EV+0x9B4 konteyneri D4'te ayrica kontrol edilir. */
+    if (playerPtr) g_tc_player_ptr = playerPtr;
+    else if (!g_tc_player_ptr && g_g1_plr_ptr) g_tc_player_ptr = g_g1_plr_ptr;
+
+    /* P1 gecmezse: kanit yok -> takim kontrolu kapat, cizim devam.
+       P4 devre disi ise: ogrenilen offset/source KORUNUR; yalniz tarama
+       atlanir (yeniden tetiklenme engellenir). Boylece devre disi kareler
+       bitince aninda geri doner, yeniden ogrenme beklemesi olmaz. */
+    if (g_p4_devre_disi > 0) {
+        return;
+    }
+    if (!g_p1_valid) {
+        g_tc_team_ofs = 0;
+        g_tc_own_team = 0;
+        g_tc_source = 0;
+        g_tc_range_ok = 0;
+        g_tc_prefix[0] = 0;
+        g_tc_snap_n = 0;
+        g_p2_farkli = 0; g_p2_esit = 0;
+        snprintf(g_p2_aday, sizeof(g_p2_aday), "(yok)");
+        return;
+    }
+
+    if (playerPtr && playerPtr != g_tc_player_ptr) {
+        g_tc_player_ptr = playerPtr;
+        g_tc_snap_n = 0;
+        g_tc_team_ofs = 0;
+        g_tc_own_team = 0;
+        g_tc_source = 0;
+        g_tc_range_ok = 0;
+        g_tc_prefix[0] = 0;
+        g_tc_scans = 1;
+    }
+
+    int n = 0;
+    if (playerPtr && n < TC_MAXN &&
+        lread((uintptr_t)playerPtr, g_tc_cur[n], TC_BYTES)) {
+        g_tc_ptrs[n++] = playerPtr;
+    }
+    for (int i = 0; i < g_nE && n < TC_MAXN; i++) {
+        if (!g_aday[i] || !g_e[i].isChar || g_e[i].zeroPos || g_e[i].self) continue;
+        if (!e15_is_primary_node(g_e[i].name)) continue;   /* bas/_HED haric */
+        if (g_e[i].ptr == (uint64_t)playerPtr) continue;
+        bool dup = false;
+        for (int k = 0; k < n; k++)
+            if (g_tc_ptrs[k] == (uint32_t)g_e[i].ptr) { dup = true; break; }
+        if (dup) continue;
+        if (lread((uintptr_t)g_e[i].ptr, g_tc_cur[n], TC_BYTES))
+            g_tc_ptrs[n++] = (uint32_t)g_e[i].ptr;
+    }
+
+    bool prevOk[TC_MAXN];
+    memset(prevOk, 0, sizeof(prevOk));
+    for (int k = 0; k < n; k++) {
+        for (int s = 0; s < g_tc_snap_n; s++) {
+            if (g_tc_snap[s].ptr == g_tc_ptrs[k]) {
+                memcpy(g_tc_prev[k], g_tc_snap[s].buf, TC_BYTES);
+                prevOk[k] = true;
+                break;
+            }
+        }
+    }
+
+    /* Model yolu onegi (yedek siniflandirma) her taramada tazelenir. */
+    char pref[32] = { 0 };
+    if (n > 0 && g_tc_ptrs[0] == playerPtr)
+        tc_read_prefix_from(playerPtr, pref, sizeof(pref));
+    memcpy(g_tc_prefix, pref, sizeof(g_tc_prefix));
+
+    struct Cand { uint32_t ofs; int own; int same; int diff; long score; float oran; int v0; int v1; };
+    Cand cands[3]; int cN = 0;
+    uint32_t bestOfs = 0;
+    int bestOwn = 0, bestSame = 0, bestDiff = 0;
+    long bestScore = -1;
+    if (n >= 2) { /* player + en az 1 diger oyuncu */
+        for (int fi = 0; fi < TC_FIELDS; fi++) {
+            const int off = fi * 4;
+            int32_t pv = 0;
+            memcpy(&pv, g_tc_cur[0] + off, sizeof(pv));
+            /* Takim alani boolean (0/1) olabilir: 0 degerini de degerlendir.
+               Aralik genis tutulur (takim id buyuk olabilir); yalnizca
+               "tam 2 farkli deger" ureten alan kabul edildigi icin
+               pozisyon gibi cok-degerli alanlar otomatik elenir. */
+            if (pv < 0 || pv > 65535) continue;
+
+            int same = 0, diff = 0, confirmed = 0;
+            int vals[16], vn = 0;
+            bool ok = true, unstable = false;
+
+            if (prevOk[0]) {
+                int32_t p0 = 0;
+                memcpy(&p0, g_tc_prev[0] + off, sizeof(p0));
+                if (p0 != pv) unstable = true; else confirmed++;
+            }
+            for (int k = 1; k < n; k++) {
+                int32_t v = 0;
+                memcpy(&v, g_tc_cur[k] + off, sizeof(v));
+                if (v < 0 || v > 65535) { ok = false; break; }
+                if (v == pv) same++; else diff++;
+                bool found = false;
+                for (int u = 0; u < vn; u++) if (vals[u] == v) { found = true; break; }
+                if (!found && vn < 16) vals[vn++] = v;
+                if (prevOk[k]) {
+                    int32_t pv2 = 0;
+                    memcpy(&pv2, g_tc_prev[k] + off, sizeof(pv2));
+                    if (pv2 != v) unstable = true; else confirmed++;
+                }
+            }
+            const int toplam = n - 1;
+            const int siniflanan = same + diff;
+            const float oran = (siniflanan > 0) ? (float)same / (float)siniflanan : 0.f;
+            const char* why = 0;
+            if (!ok)                  why = "range";
+            else if (unstable)        why = "unstable";
+            else if (diff < 1)        why = "diff0";
+            else if (same >= toplam)  why = "sameAll";
+            else if (siniflanan <= 0) why = "noclass";
+            else if (oran > 0.80f || oran < 0.20f) why = "oran";
+            else if (g_tc_snap_n > 0 && confirmed < 1) why = "confirm";
+            /* P2 tani: pv 1..8 olan ilk 6 alani red nedeniyle kaydet */
+            if (g_p2dbg_n < 6) {
+                int wo2 = (int)strlen(g_p2dbg);
+                if (wo2 < (int)sizeof(g_p2dbg) - 48)
+                    snprintf(g_p2dbg + wo2, sizeof(g_p2dbg) - (size_t)wo2,
+                             "%s0x%X:pv=%d/s=%d/f=%d/%s",
+                             g_p2dbg_n ? "," : "", off, (int)pv, same, diff,
+                             why ? why : "kabul");
+                g_p2dbg_n++;
+            }
+            if (why) continue;
+
+            int distinct = vn;
+            /* DETERMINISTIK: gercek takim alani tam 2 farkli deger uretir
+               (kendi takim degeri + rakip takim degeri). Aksi halde aday
+               reddedilir; boylece yanlis alan secilip takim karismaz. */
+            if (distinct != 2) continue;
+            /* {0,1} ikilisi boolean takim alani icin guclu isarettir. */
+            const bool boolPair = (vn == 2 &&
+                                   ((vals[0] == 0 && vals[1] == 1) ||
+                                    (vals[0] == 1 && vals[1] == 0)));
+            long score = (long)confirmed * 1000L
+                       + (long)(same < diff ? same : diff) * 25L
+                       + (distinct == 2 ? 120L : 0L)
+                       + (boolPair ? 60L : 0L)
+                       - (long)distinct * 5L;
+            if (cN < 3) { cands[cN++] = { (uint32_t)off, (int)pv, same, diff, score, oran, vals[0], vals[1] }; }
+            if (score > bestScore) {
+                bestScore = score;
+                bestOfs = (uint32_t)off;
+                bestOwn = (int)pv;
+                bestSame = same;
+                bestDiff = diff;
+            }
+        }
+    }
+
+    /* P2 aday ozeti */
+    {
+        char* w = g_p2_aday; size_t rem = sizeof(g_p2_aday); int wo = 0;
+        wo += snprintf(w + wo, (rem > (size_t)wo)?rem-(size_t)wo:0, "(");
+        for (int i = 0; i < cN; i++) {
+            wo += snprintf(w + wo, (rem > (size_t)wo)?rem-(size_t)wo:0,
+                           "%s0x%X:s=%d/f=%d/o=%.2f/v=%d,%d", (i?",":""), (unsigned)cands[i].ofs,
+                           cands[i].same, cands[i].diff, (double)cands[i].oran,
+                           cands[i].v0, cands[i].v1);
+        }
+        if (cN == 0) wo += snprintf(w + wo, (rem > (size_t)wo)?rem-(size_t)wo:0, "yok");
+        snprintf(w + wo, (rem > (size_t)wo)?rem-(size_t)wo:0, ")");
+    }
+
+    if (bestOfs) {
+        g_tc_team_ofs = bestOfs;
+        g_tc_own_team = bestOwn;
+        g_tc_source = 1;
+        g_tc_range_ok = 1;
+        g_p2_farkli = bestDiff;
+        g_p2_esit = bestSame;
+        g_p1_control = 1;
+        /* KILIT: ayni offset + ayni own degeri ardisik TC_LOCK_CONFIRM
+           tarama boyunca tutarli ise kilitle. Boylece secim oturmadan
+           karar takla atmaz; kilit sonrasi yeniden tarama olmaz. */
+        if (bestOfs == g_tc_cand_ofs && bestOwn == g_tc_cand_own) {
+            g_tc_lock_streak++;
+        } else {
+            g_tc_cand_ofs = bestOfs; g_tc_cand_own = bestOwn;
+            g_tc_lock_streak = 1;
+        }
+        if (g_tc_lock_streak >= TC_LOCK_CONFIRM) {
+            g_tc_lock = 1;
+            g_tc_lock_ofs = bestOfs;
+            g_tc_lock_own = bestOwn;
+        }
+    } else {
+        /* aday yok/kisa sureli: streak KORUNUR (bos tarama kilidi sifirlamaz) */
+        /* P2: uc aday da reddedilirse kaynak=model; model de tutmazsa kapali */
+        g_tc_team_ofs = 0;
+        g_tc_own_team = 0;
+        /* D: onek gecerli mi? <8 karakter veya %80'den fazla eslesme ise red */
+        bool prefOk = false;
+        if (pref[0]) {
+            size_t pl = strlen(pref);
+            if (pl >= 8) {
+                int match = 0, total = 0;
+                for (int i = 0; i < g_nE; i++) {
+                    if (!g_aday[i] || !g_e[i].isChar || g_e[i].zeroPos) continue;
+                    total++;
+                    if (strncmp(g_e[i].name, pref, pl) == 0) match++;
+                }
+                /* %80'den fazlasi ise red; hic eslesme yoksa da red */
+                if (total > 0 && match > 0) {
+                    float mr = (float)match / (float)total;
+                    if (mr <= 0.80f) prefOk = true;
+                }
+            }
+        }
+        if (prefOk) {
+            g_tc_source = 2;
+            g_tc_range_ok = 1;
+        } else {
+            g_tc_source = 0; /* kapali: herkes unk */
+            g_tc_range_ok = 0;
+            g_tc_prefix[0] = 0;
+        }
+        g_p2_farkli = 0; g_p2_esit = 0;
+        g_p1_control = (g_tc_source != 0) ? 1 : 0;
+    }
+
+    g_tc_snap_n = 0;
+    for (int k = 0; k < n && g_tc_snap_n < TC_MAXN; k++) {
+        g_tc_snap[g_tc_snap_n].ptr = g_tc_ptrs[k];
+        memcpy(g_tc_snap[g_tc_snap_n].buf, g_tc_cur[k], TC_BYTES);
+        g_tc_snap_n++;
+    }
+}
+
+static bool tc_read_node_team(const Ent& e, int* out)
+{
+    if (!out || !g_tc_team_ofs || !e.ptr) return false;
+    int32_t v = 0;
+    if (!lread((uintptr_t)e.ptr + g_tc_team_ofs, &v, sizeof(v))) return false;
+    if (v < 0 || v > 8) return false;
+    *out = (int)v;
+    return true;
+}
+
+/* ================= W4: konum kapilari (dugum bazli) =================
+   1) sentinel / |x|,|y|,|z| < 100000
+   2) dikey z kamera z'sinin -400..+400 disindaysa dus
+   3) ayni dugum onceki kareye gore 300 birimden fazla sicradisa o kare atlanir
+   4) 5 px icindeki ayni ekran noktasi dedupe'i cizim asamasinda yapilir */
+#define W4_TRACK_N 128
+#define W4_JUMP_LIM 300.f
+#define W4_Z_BAND   400.f
+struct W4Track { uint64_t ptr; float p[3]; };
+static W4Track g_w4_track[W4_TRACK_N];
+static int g_w4_track_n = 0, g_w4_rr = 0;
+
+static void w4_node_gates(void)
+{
+    g_w4_height = 0;
+    g_w4_jump = 0;
+    for (int i = 0; i < g_nE; i++) {
+        if (!g_aday[i]) continue;
+        Ent& e = g_e[i];
+        if (w4_sentinel_raw(e.raw) || e.zeroPos ||
+            !isfinite(e.p[0]) || !isfinite(e.p[1]) || !isfinite(e.p[2]) ||
+            fabsf(e.p[0]) >= 100000.f || fabsf(e.p[1]) >= 100000.f ||
+            fabsf(e.p[2]) >= 100000.f) {
+            g_aday[i] = false;
+            g_w4_sentinel++;
+            continue;
+        }
+        /* 2) yukseklik: p[1] = Y_up (dikey z). Bomba icin uygulanmaz:
+           havaya atilan bomba kamera bandinin disina cikabilir. */
+        if (g_cam_ok && !e.isNade && fabsf(e.p[1] - g_cam_pos[1]) > W4_Z_BAND) {
+            g_aday[i] = false;
+            g_w4_height++;
+            continue;
+        }
+        /* 3) sicrama. Bomba hizli hareket eder; sicrama kapisi uygulanmaz. */
+        int ti = -1;
+        for (int k = 0; k < g_w4_track_n; k++)
+            if (g_w4_track[k].ptr == e.ptr) { ti = k; break; }
+        if (ti >= 0) {
+            float dx = e.p[0] - g_w4_track[ti].p[0];
+            float dy = e.p[1] - g_w4_track[ti].p[1];
+            float dz = e.p[2] - g_w4_track[ti].p[2];
+            float d = sqrtf(dx * dx + dy * dy + dz * dz);
+            g_w4_track[ti].p[0] = e.p[0];
+            g_w4_track[ti].p[1] = e.p[1];
+            g_w4_track[ti].p[2] = e.p[2];
+            if (isfinite(d) && d > W4_JUMP_LIM && !e.isNade) {
+                g_aday[i] = false;
+                g_w4_jump++;
+                continue;
+            }
+        } else {
+            if (g_w4_track_n < W4_TRACK_N) ti = g_w4_track_n++;
+            else ti = (g_w4_rr++) % W4_TRACK_N;
+            g_w4_track[ti].ptr = e.ptr;
+            g_w4_track[ti].p[0] = e.p[0];
+            g_w4_track[ti].p[1] = e.p[1];
+            g_w4_track[ti].p[2] = e.p[2];
+        }
+    }
+    g_aday_n = 0;
+    for (int i = 0; i < g_nE; i++) if (g_aday[i]) g_aday_n++;
+}
+
+/* ================= W1: HP_OFS taramasi ve dogrulama =================
+   Actor düğümlerinde 0x00..0x200 int32 alanlar taranir. Aday: tum
+   düğümlerde 0..150, en az 5 düğümde 1..150 dolu, en az 5 düğüm
+   2 ardışık karede sabit. En yuksek kararlilik puani HP_OFS olur;
+   bulunamazsa hp yok sayilir. */
+#define W1_OFS_MAX 0x200u
+#define W1_FIELDS  (W1_OFS_MAX / 4)
+#define W1_MAXN    64
+static uint8_t g_w1_cur[W1_MAXN][W1_OFS_MAX];
+static uint8_t g_w1_prev[W1_MAXN][W1_OFS_MAX];
+static uint32_t g_w1_ptrs[W1_MAXN], g_w1_prevPtrs[W1_MAXN];
+static int g_w1_n = 0, g_w1_prevN = 0;
+static int g_w1_kararli = 0, g_w1_kapsam = 0, g_w1_total = 0;
+
+static void w1_hp_scan(void)
+{
+    int n = 0;
+    /* once actor biti (0x200) olan düğümler; 5'ten azsa tum adaylar */
+    for (int pass = 0; pass < 2 && n < 5; pass++) {
+        n = 0;
+        for (int i = 0; i < g_nE && n < W1_MAXN; i++) {
+            if (!g_aday[i]) continue;
+            if (pass == 0 && (g_e[i].flags & G3_ACTOR_BIT) == 0) continue;
+            if (!lread((uintptr_t)g_e[i].ptr, g_w1_cur[n], W1_OFS_MAX)) continue;
+            g_w1_ptrs[n] = (uint32_t)g_e[i].ptr;
+            n++;
+        }
+    }
+    g_w1_total = n;
+    g_w1_hp_ofs = 0; g_w1_kararli = 0; g_w1_kapsam = 0;
+
+    int prevIdx[W1_MAXN];
+    for (int k = 0; k < n; k++) {
+        prevIdx[k] = -1;
+        for (int p = 0; p < g_w1_prevN; p++) {
+            if (g_w1_prevPtrs[p] == g_w1_ptrs[k]) { prevIdx[k] = p; break; }
+        }
+    }
+
+    long bestScore = -1;
+    uint32_t bestOfs = 0;
+    int bestStable = 0, bestFilled = 0;
+
+    if (n >= 5 && g_w1_prevN >= 5) {
+        uint8_t seen[W1_HP_MAX + 1];
+        for (int fi = 0; fi < W1_FIELDS; fi++) {
+            const int off = fi * 4;
+            memset(seen, 0, sizeof(seen));
+            int filled = 0, stableFilled = 0, distinct = 0;
+            long sum = 0;
+            bool inRange = true;
+            for (int k = 0; k < n; k++) {
+                int32_t v = 0;
+                memcpy(&v, g_w1_cur[k] + off, 4);
+                if (v < 0 || v > W1_HP_MAX) { inRange = false; break; }
+                sum += v;
+                if (v >= 1) filled++;
+                if (!seen[v]) { seen[v] = 1; distinct++; }
+                int p = prevIdx[k];
+                if (p >= 0 && v >= 1) {
+                    int32_t pv = 0;
+                    memcpy(&pv, g_w1_prev[p] + off, 4);
+                    if (pv == v) stableFilled++;
+                }
+            }
+            if (!inRange || filled < 5 || stableFilled < 5) continue;
+            /* GERCEK CAN alani: tum oyuncularda ust degere (max can ~200)
+               yakin ve YUKSEK ortalama. Eski kural "en kararli" alani
+               seciyordu -> 0x60 gibi sabit-kucuk bir alan yanlislikla HP
+               saniiliyor ve olumde hic 0'a dusmedigi icin ceset ANINDA
+               tespit edilemiyordu. Ortalamayi one alinca gercek can alani
+               (~200) secilir; olumde 0'a dusunce hp==0 ile aninda duser. */
+            const long mean = sum / (long)n;
+            long sc = mean * 1000L + (long)stableFilled * 20L
+                    + (long)filled * 10L - (long)distinct * 5L - (long)fi;
+            if (sc > bestScore) {
+                bestScore = sc; bestOfs = (uint32_t)off;
+                bestStable = stableFilled; bestFilled = filled;
+            }
+        }
+    }
+    if (bestOfs) {
+        g_w1_hp_ofs = bestOfs;
+        g_w1_kararli = bestStable;
+        g_w1_kapsam = bestFilled;
+    }
+    for (int k = 0; k < n; k++) {
+        memcpy(g_w1_prev[k], g_w1_cur[k], W1_OFS_MAX);
+        g_w1_prevPtrs[k] = g_w1_ptrs[k];
+    }
+    g_w1_prevN = n;
+}
+
+/* ================= W3: puanli kimlik =================
+   team 1..8 +3 · hp 1..150 +3 · NAME_OK +2 · model char mesh +1 ·
+   mesafe 5..30000 +1. Oyuncu = puan >= 4; hp == 0 her kosulda ceset. */
+static int g_w3_oyuncu = 0, g_w3_dusen = 0, g_w3_ceset = 0;
+static int g_w3_dist[11] = { 0 };
+static int g_w2_ok = 0;
+static char g_w2_sample[24] = "(yok)";
+static int g_w5_label = 0;
+
+static void w3_score_update(void)
+{
+    g_w3_oyuncu = g_w3_dusen = g_w3_ceset = g_w2_ok = 0;
+    memset(g_w3_dist, 0, sizeof(g_w3_dist));
+    bool sampleSet = false;
+    snprintf(g_w2_sample, sizeof(g_w2_sample), "(yok)");
+
+    for (int i = 0; i < g_nE; i++) {
+        if (!g_aday[i]) continue;
+        Ent& e = g_e[i];
+        if (e.nameOk) {
+            g_w2_ok++;
+            if (!sampleSet) {
+                snprintf(g_w2_sample, sizeof(g_w2_sample), "%s", e.nameOkStr);
+                sampleSet = true;
+            }
+        }
+        int tv = 0;
+        int sc = 0;
+        if (tc_read_node_team(e, &tv) && tv >= 1 && tv <= 8) sc += 3;
+        int32_t hp = -1;
+        const bool hpRead = e15_hp_raw(e, &hp);
+        e.w3Hp0 = (hpRead && hp == 0);
+        if (hpRead && hp >= 1 && hp <= W1_HP_MAX) sc += 3;
+        if (e.nameOk) sc += 2;
+        if (e.isChar) sc += 1;
+        if (e.hasCamDist && isfinite(e.camDist) &&
+            e.camDist >= 5.f && e.camDist <= 30000.f) sc += 1;
+        e.w3Score = sc;
+        if (sc >= 0 && sc <= 10) g_w3_dist[sc]++;
+
+        if (e.w3Hp0 && !e.isNade) {
+            g_aday[i] = false;
+            g_w3_dusen++;
+            g_w3_ceset++;
+            continue;
+        }
+        /* Gercek oyuncu (isChar + G3 dogrulamasi) puan yetersiz olsa da
+           cizilir. Aksi halde takim/HP/isim offsetleri bulunamadiginda
+           (W1 HP_OFS=0x0, TEAM_OFS=0x0) hicbir aday gecmiyor ve ESP
+           tamamen kayboluyordu (kanit: W3 puan_dagilim=(2=3) oyuncu=0
+           dusen=3 -> [KANIT] itN=0 cizilen=0). Yalnizca ne oyuncu ne de
+           bomba olan gurultu dugumleri elenir. */
+        if (!e.isChar && !e.isNade && sc < 4) {
+            g_aday[i] = false;
+            g_w3_dusen++;
+            continue;
+        }
+        g_w3_oyuncu++;
+    }
+    g_aday_n = g_w3_oyuncu;
 }
 
 static void e15_short_name(const char* src, char* out, size_t n)
@@ -1871,7 +2631,9 @@ static float e15_p5(void)
 }
 
 /* Z6: ham entity alani dokumu (HP/takim offset dogrulamasi, 3 sn'de bir).
-   Ilk 2 aday + kameraya en yakin PLAYER_BBOX; 0x00..0xFC 4 baytlik. */
+   Ilk 4 aday + kameraya en yakin PLAYER_BBOX; 0x00..0x3FC 4 baytlik. Ayrica
+   her dugumun isaret ettigi oyuncu (actor) entity'si bulunup dokup loglanir;
+   takim alani gövde dugumunde degil, isaret ettigi entity'de olabilir. */
 static void z6_raw_dump(void)
 {
     static ULONGLONG last = 0;
@@ -1879,22 +2641,22 @@ static void z6_raw_dump(void)
     if (last && (now - last) < 3000) return;
     last = now;
 
-    int picks[3] = { -1, -1, -1 };
+    int picks[5] = { -1, -1, -1, -1, -1 };
     int n = 0;
-    for (int i = 0; i < g_nE && n < 2; i++) if (g_aday[i]) picks[n++] = i;
+    for (int i = 0; i < g_nE && n < 4; i++) if (g_aday[i]) picks[n++] = i;
     int lb = -1; float ld = 1.e30f;
     for (int i = 0; i < g_nE; i++) {
         if (!g_e[i].isBbox || g_e[i].zeroPos || !g_e[i].hasCamDist) continue;
         if (g_e[i].camDist < ld) { ld = g_e[i].camDist; lb = i; }
     }
-    if (lb >= 0 && n < 3) picks[n++] = lb;
+    if (lb >= 0 && n < 5) picks[n++] = lb;
 
     for (int p = 0; p < n; p++) {
         const Ent& e = g_e[picks[p]];
         e15_log("[Z6] ptr=0x%llX name=%s flags=0x%X dist=%.0f p=(%.1f,%.1f,%.1f)",
                 (unsigned long long)e.ptr, e.name, e.flags, e.camDist,
                 e.p[0], e.p[1], e.p[2]);
-        for (int off = 0; off < 0x200; off += 16) {
+        for (int off = 0; off < 0x400; off += 16) {
             int32_t iv[4] = { 0, 0, 0, 0 };
             float fv[4] = { 0.f, 0.f, 0.f, 0.f };
             if (!lread((uintptr_t)e.ptr + off, iv, 16)) break;
@@ -1902,6 +2664,25 @@ static void z6_raw_dump(void)
             e15_log("[Z6]  +%02X i=%d,%d,%d,%d f=%.4g,%.4g,%.4g,%.4g",
                     off, iv[0], iv[1], iv[2], iv[3],
                     fv[0], fv[1], fv[2], fv[3]);
+        }
+        /* Isaretci adaylari: 0x00..0x200 araliginda gecerli gorunen ilk 6
+           slot ve hedeflerinin 0x00..0xFC dokumu. Boylece gövde dugumunun
+           bagli oldugu oyuncu entity'si (takim alani orada olabilir) gorulur. */
+        int pnt = 0;
+        for (int off = 0; off < 0x200 && pnt < 6; off += 4) {
+            uint32_t v = 0;
+            if (!lread((uintptr_t)e.ptr + off, &v, sizeof(v))) continue;
+            if (v < 0x10000u || v >= 0x7F000000u) continue;
+            int32_t probe = 0;
+            if (!lread((uintptr_t)v + 0x34, &probe, sizeof(probe))) continue;
+            e15_log("[Z6P] src=0x%llX +%02X -> dst=0x%08X",
+                    (unsigned long long)e.ptr, off, (unsigned)v);
+            for (int o2 = 0; o2 < 0x100; o2 += 16) {
+                int32_t iv[4] = { 0, 0, 0, 0 };
+                if (!lread((uintptr_t)v + o2, iv, 16)) break;
+                e15_log("[Z6P]   +%02X i=%d,%d,%d,%d", o2, iv[0], iv[1], iv[2], iv[3]);
+            }
+            pnt++;
         }
     }
 }
@@ -2606,6 +3387,7 @@ void esp_e15_frame(void)
     g_e15_stat_proj = g_e15_stat_box = g_e15_stat_fill = g_e15_stat_snap = 0;
     g_e15_stat_name = g_e15_stat_dist = g_e15_stat_hp = g_e15_stat_hp_valid = 0;
     g_e15_stat_dot = g_e15_stat_head = g_e15_stat_shadow = g_e15_stat_dash = 0;
+    g_nade_warn = 0;
     g_e15_stat_team = g_e15_stat_enemy = g_e15_stat_unk = g_e15_stat_noviz = 0;
     g_e15_stat_circle = g_e15_stat_cross = g_e15_stat_mono = 0;
     g_e15_stat_weapon = g_e15_stat_arrow = g_e15_stat_aim = 0;
@@ -2620,20 +3402,61 @@ void esp_e15_frame(void)
     g_k2_path_bounds = false;
     g_k2_bounds_items = g_k2_fallback_items = 0;
     g_avatar_drawn = 0;
+    g_m2_aday = 0; g_m2_gecen = 0; g_m2_cizilen = 0; g_m2_neden = "yok";
+    g_diag_drawN = 0;
 
-    if (g_r2b_gate != 1) {
+    /* M3-2: gate yalniz kesif bitene kadar cizimi durdurur. */
+    if (!g_discovery_done) {
         QueryPerformanceCounter(&q1);
         double hookMs = (s_freq.QuadPart > 0)
             ? (1000.0 * (double)(q1.QuadPart - q0.QuadPart) / (double)s_freq.QuadPart) : 0.0;
         g_e15_last_ms = (float)hookMs;
         g_e15_nodes = 0;
         g_e15_drawn = 0;
+        g_m2_aday = 0; g_m2_gecen = 0; g_m2_cizilen = 0; g_m2_neden = "kapi";
         return;
     }
 
     const bool yLog = y_log_due();
-    h1_probe();                    /* H1: yeni ofset dogrulama + heap sinirlari */
+    float vpX = 0.f, vpY = 0.f, vpW = 2560.f, vpH = 1440.f;
+    float vp[16] = { 0.f };
+    bool matOk = false, doDraw = false, espOn = false, frameExc = false;
+    float fscale = 1.f;
+    ImDrawList* dl = nullptr;
+    DrawItem items[ESP_MAX];
+    int itemN = 0;
+    int drawableN = 0;
+    int e4Gecerli = 0, e4Cizilen = 0, e4Kucuk = 0, e4Sinir = 0;
+    g_diag_g3red = g_diag_projfail = g_diag_offscreen = 0;
+    g_diag_maxdist = g_diag_teamskip = g_diag_enemyskip = 0;
+    g_diag_selfptr = g_diag_budgetcut = g_diag_kucuk = 0;
+    g_p3_draw_esit = 0;
+    g_p3_draw_farkli = 0;
+    g_p3_read_ok = 0;
+    g_p3_read_bad = 0;
+    g_p6_self_dusen = 0;
+    g_p6_self_cizilen = 0;
+    g_w4_sentinel = g_w4_height = g_w4_jump = g_w4_dedupe = 0;
+    g_w5_label = 0;
+    if (g_p4_devre_disi > 0) {
+        g_p4_devre_disi--;
+        if (g_p4_devre_disi == 0) {
+            /* yeniden dene */
+            e15_log("P4 sifir_kare=0 devre_disi=0 deneme=%d", g_p4_deneme);
+        }
+    }
+
+    /* M3-4: istisna yalniz bu kareyi atlar; kalici devre disi birakma yok. */
+    __try {
+
     collect_entities();
+    g_g_gecen = g_char_n;
+    if (g_g_gecen == 0) {
+        g_g_kural = "kapali";
+        e15_log("G gecen=0 kural=kapali uyari=model_suzgeci_bos");
+    } else {
+        g_g_kural = "gevsek";
+    }
     avatar_ensure_texture(devLost);/* K3: doku yol/cihaz onbellegi */
     k1_bounds_update();            /* K1: dugum sinir offset taramasi */
     if (yLog) {
@@ -2641,15 +3464,19 @@ void esp_e15_frame(void)
                 g_nE, g_nE, g_char_n, g_bbox_n, 0);
         z1_log();
     }
-    h3_cluster_and_filter();       /* H3: model adi kumeleme + oyuncu modeli suzgeci */
     g3_validate();                 /* G3: her karede flags/model/pozisyon dogrula */
-    h4_detect_team();              /* H4: takim alani otomatik tespiti */
-    z_select_candidates(yLog);     /* G1 + G3 + H3 + H6 suzgeci uygulanir */
+    z_select_candidates(yLog);     /* G1 + G3 suzgeci uygulanir */
+    w4_node_gates();               /* W4: sentinel / yukseklik / sicrama */
+    w1_hp_scan();                  /* W1: HP_OFS taramasi (2 kare sabit) */
+    w3_score_update();             /* W3: puanli kimlik + ceset temizligi */
+    team_check_update();           /* TEAM CHECK: P1/P2/P3/P4 */
+    /* P6: kendi dusen sayisi (G1 mesafe+ptr + self). Cizimde ekstra D4 de sayilir. */
+    g_p6_self_dusen = g_self_n + g_g1_dusen_mesafe + g_g1_dusen_ptr;
     if (yLog) z5_dump();
     if (g_aday_n > 0) z6_raw_dump();
 
-    const bool espOn = cfg.esp;
-    y4_flags_write(espOn);
+    espOn = cfg.esp;
+    y4_flags_write(espOn, cfg.whFlag);
 
     /* okuma/s sayaci (1 sn pencere) */
     {
@@ -2664,25 +3491,19 @@ void esp_e15_frame(void)
         } else if (!lastR) { lastR = nowR; lastV = curV; }
     }
 
-    float vpX = 0.f, vpY = 0.f, vpW = 2560.f, vpH = 1440.f;
     esp_e15_get_viewport(&vpX, &vpY, &vpW, &vpH);
     if (!(vpW > 1.f)) vpW = 2560.f;
     if (!(vpH > 1.f)) vpH = 1440.f;
 
-    float vp[16];
-    const bool matOk = e15_matrix(vp, vpX, vpY, vpW, vpH);
+    matOk = e15_matrix(vp);
     /* A1-A6 aim: her karede Present icinde (oyun fare islemesinden sonra),
        yalnizca pan/tilt yazimi; menude/tus yokken yazim yok. */
     aim_tick(matOk && !devLost, vpX, vpY, vpW, vpH);
     if (espOn && cfg.hideEspMenu && g_open) g_e15_stat_hidemenu = 1;
-    const bool doDraw = espOn && matOk && !devLost && !(cfg.hideEspMenu && g_open);
-    const float fscale = (cfg.fontScale >= 50.f && cfg.fontScale <= 250.f) ? (cfg.fontScale / 100.f) : 1.f;
+    doDraw = espOn && matOk && !devLost && !(cfg.hideEspMenu && g_open);
+    fscale = (cfg.fontScale >= 50.f && cfg.fontScale <= 250.f) ? (cfg.fontScale / 100.f) : 1.f;
 
-    ImDrawList* dl = ImGui::GetForegroundDrawList();
-    DrawItem items[ESP_MAX];
-    int itemN = 0;
-    int e4Gecerli = 0, e4Cizilen = 0;
-    int e4Kucuk = 0, e4Sinir = 0;
+    dl = ImGui::GetForegroundDrawList();
 
     if (matOk) {
         const float us = ui::S > 0.05f ? ui::S : 1.f;
@@ -2724,35 +3545,68 @@ void esp_e15_frame(void)
         if (g2Ratio > 0.60f) g2Ratio = 0.60f;
         g_g2_h_used = g2H;
         g_g2_ratio_used = g2Ratio;
-        const bool boundsOk = (g_bounds_ofs != 0 && g_bounds_tutan >= 6 &&
+        const bool boundsOk = (g_bounds_ofs != 0 && g_bounds_tutan >= 1 &&
                                g_bounds_model_tutarli != 0);
 
         for (int i = 0; i < g_nE; i++) {
             if (!g_aday[i]) continue;
             const Ent& e = g_e[i];
-            if (!isfinite(e.p[0]) || !isfinite(e.p[1]) || !isfinite(e.p[2])) continue;
+            if (!isfinite(e.p[0]) || !isfinite(e.p[1]) || !isfinite(e.p[2])) {
+                g_diag_projfail++;
+                continue;
+            }
 
-            /* K2: BOUNDS_OFS gecerliyse ust/alt = pos + max_z/min_z.
-               Aksi halde YEDEK: ust = pos + 10, H slider, oran 0.42. */
+            /* BOMBA/GRENADE: kutu/is­kelet geometrisi hesaplanmaz. Dugumun
+               kendi dunya konumu dogrudan ekrana izdusurulur; cizim
+               asamasinda kirmizi top olarak gosterilir. */
+            if (e.isNade) {
+                ImVec2 sc{};
+                if (!e15_w2s(vp, e.p, vpX, vpY, vpW, vpH, sc)) { g_diag_projfail++; continue; }
+                if (sc.x < vpX - 80.f || sc.x > vpX + vpW + 80.f ||
+                    sc.y < vpY - 400.f || sc.y > vpY + vpH + 400.f) { g_diag_offscreen++; continue; }
+                if (itemN < ESP_MAX) {
+                    DrawItem nd;
+                    nd.idx = i;
+                    nd.score = 0;
+                    nd.dist = e.hasCamDist ? e.camDist : 0.f;
+                    nd.top = sc; nd.bot = sc;
+                    nd.topY = sc.y; nd.botY = sc.y;
+                    nd.h = 0.f; nd.halfW = 0.f;
+                    nd.sphere = true;
+                    items[itemN++] = nd;
+                }
+                continue;
+            }
+
+            /* K2: fixed-point sinirlar (+0x68) gecerliyse ust/alt =
+               pos + max_z/min_z. Aksi halde YEDEK: ust = pos + 10,
+               H slider, oran cfg.boxRatio. */
             float bnd[6] = { 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
-            const bool haveBounds = boundsOk && e15_bounds_read(e, bnd);
+            bool haveBounds = e15_bounds_read(e, bnd, nullptr);
+            if (haveBounds) {
+                /* Eksik kutu duzeltmesi: cok kisa/kirpik dikey sinir (Y_up)
+                   govde sayilmaz -> sabit H yedegine dus (kutu yarim kalmasin). */
+                const float szBnd = bnd[5] - bnd[2];
+                if (!isfinite(szBnd) || szBnd < 25.f) haveBounds = false;
+            }
             float topP[3], botP[3];
             if (haveBounds) {
                 topP[0] = e.p[0]; topP[1] = e.p[1] + bnd[5]; topP[2] = e.p[2];
-                botP[0] = e.p[0]; botP[1] = e.p[1] + bnd[4]; botP[2] = e.p[2];
+                botP[0] = e.p[0]; botP[1] = e.p[1] + bnd[2]; botP[2] = e.p[2];
             } else {
                 topP[0] = e.p[0]; topP[1] = e.p[1] + E15_BODY_TOP; topP[2] = e.p[2];
                 botP[0] = e.p[0]; botP[1] = e.p[1] + E15_BODY_TOP - g2H; botP[2] = e.p[2];
             }
             ImVec2 top{}, bot{};
-            if (!e15_w2s(vp, topP, vpX, vpY, vpW, vpH, top)) continue;
-            if (!e15_w2s(vp, botP, vpX, vpY, vpW, vpH, bot)) continue;
+            if (!e15_w2s(vp, topP, vpX, vpY, vpW, vpH, top)) { g_diag_projfail++; continue; }
+            if (!e15_w2s(vp, botP, vpX, vpY, vpW, vpH, bot)) { g_diag_projfail++; continue; }
             e4Gecerli++;
             if (haveBounds) g_k2_bounds_items++;
             else g_k2_fallback_items++;
 
             if (top.x < vpX - 80.f || top.x > vpX + vpW + 80.f ||
                 top.y < vpY - 400.f || top.y > vpY + vpH + 400.f) {
+                g_diag_offscreen++;
                 /* ekran disi ok (offscreen arrow) */
                 if (cfg.offscreenArrow && doDraw && dl) {
                     const float ccx = vpX + vpW * 0.5f, ccy = vpY + vpH * 0.5f;
@@ -2764,7 +3618,7 @@ void esp_e15_frame(void)
                         const float ax = ccx + ux * rad, ay = ccy + uy * rad;
                         const float pxv = -uy, pyv = ux;
                         const float sz = 10.f * us;
-                        const ImU32 ac = IM_COL32(0x8B, 0x5C, 0xF6, 220);
+                        const ImU32 ac = IM_COL32(0xE8, 0xE8, 0xEA, 220);
                         dl->AddTriangleFilled({ ax + ux * sz, ay + uy * sz },
                                               { ax - ux * sz * 0.4f + pxv * sz * 0.5f, ay - uy * sz * 0.4f + pyv * sz * 0.5f },
                                               { ax - ux * sz * 0.4f - pxv * sz * 0.5f, ay - uy * sz * 0.4f - pyv * sz * 0.5f }, ac);
@@ -2777,15 +3631,18 @@ void esp_e15_frame(void)
             float topY = top.y, botY = bot.y;
             if (botY < topY) { float tmp = topY; topY = botY; botY = tmp; }
             float h = botY - topY;
-            if (!isfinite(h) || h < 0.05f) continue;
+            if (!isfinite(h) || h < 0.05f) { g_diag_projfail++; continue; }
             float halfW = 2.f;
             if (haveBounds) {
-                const float zspan = bnd[5] - bnd[4];
-                const float wx = bnd[1] - bnd[0];
-                const float wy = bnd[3] - bnd[2];
-                const float wspan = wx > wy ? wx : wy;
-                float ratio = (zspan > 0.01f) ? (wspan / zspan) : g2Ratio;
+                /* Iki vektor: min=(b0,b1,b2), max=(b3,b4,b5); z dikey. */
+                const float sx = bnd[3] - bnd[0];
+                const float sy = bnd[4] - bnd[1];
+                const float sz = bnd[5] - bnd[2];
+                const float wspan = sx > sy ? sx : sy;
+                float ratio = (sz > 0.01f && wspan > 0.01f) ? (wspan / sz) : g2Ratio;
                 if (!isfinite(ratio) || ratio <= 0.f) ratio = g2Ratio;
+                if (ratio < 0.05f) ratio = 0.05f;
+                if (ratio > 2.00f) ratio = 2.00f;
                 halfW = h * ratio * 0.5f;
             } else {
                 halfW = h * g2Ratio * 0.5f; /* yedek: genislik = oran * yukseklik */
@@ -2795,16 +3652,34 @@ void esp_e15_frame(void)
             if (halfW > 500.f) halfW = 500.f;
 
             if (itemN < ESP_MAX) {
-                DrawItem& it = items[itemN];
-                it.idx = i;
-                it.dist = e.hasCamDist ? e.camDist : 0.f;
-                it.top = top;
-                it.bot = bot;
-                it.topY = topY;
-                it.botY = botY;
-                it.h = h;
-                it.halfW = halfW;
-                itemN++;
+                DrawItem nd;
+                nd.idx = i;
+                nd.score = e.w3Score;
+                nd.dist = e.hasCamDist ? e.camDist : 0.f;
+                nd.top = top;
+                nd.bot = bot;
+                nd.topY = topY;
+                nd.botY = botY;
+                nd.h = h;
+                nd.halfW = halfW;
+                nd.sphere = false;
+                /* W4-4: cok yakin ekran noktasi -> en yuksek puanli kalir.
+                   Eksik kutu duzeltmesi: esik 5px -> 3px; iki yakin oyuncu
+                   tek kutuda birlesmesin (kutu 'eksik' gorunmesin). */
+                const float ncx = (top.x + bot.x) * 0.5f;
+                const float ncy = (topY + botY) * 0.5f;
+                bool dup = false;
+                for (int k = 0; k < itemN; k++) {
+                    const float dx = ncx - (items[k].top.x + items[k].bot.x) * 0.5f;
+                    const float dy = ncy - (items[k].topY + items[k].botY) * 0.5f;
+                    if (dx * dx + dy * dy <= 9.f) {
+                        g_w4_dedupe++;
+                        dup = true;
+                        if (nd.score > items[k].score) items[k] = nd;
+                        break;
+                    }
+                }
+                if (!dup) items[itemN++] = nd;
             }
         }
 
@@ -2813,8 +3688,10 @@ void esp_e15_frame(void)
                       [](const DrawItem& a, const DrawItem& b) {
                           return a.dist < b.dist;
                       });
-        g_k2_path_bounds = boundsOk && (g_k2_bounds_items > 0 || itemN == 0);
+        g_k2_path_bounds = (g_k2_bounds_items > 0) || (itemN == 0 && boundsOk);
         g_e15_stat_proj = itemN;
+        g_m2_aday = g_aday_n;
+        g_m2_gecen = itemN;
 
         if (itemN > 0) {
             g_e15_stat_h_near = items[0].h;
@@ -2841,21 +3718,33 @@ void esp_e15_frame(void)
 
         if (doDraw && dl) {
             int maxDraw = cfg.maxTargets;
-            if (maxDraw < 1) maxDraw = 1;
+            if (maxDraw < 1) maxDraw = 10;   /* M3-1: gecersiz/bitmis butce -> 10 */
             if (maxDraw > 64) maxDraw = 64;
             int drawN = itemN;
-            if (drawN > maxDraw) { e4Sinir = itemN - maxDraw; drawN = maxDraw; }
-
-            /* Yerel takim biti: kameraya en yakin PLAYER_BBOX.MDL (+0x34) */
-            int localB = -1;
-            float localD = 1.e30f;
-            for (int i = 0; i < g_nE; i++) {
-                if (!g_e[i].isBbox || g_e[i].zeroPos || !g_e[i].hasCamDist) continue;
-                if (g_e[i].camDist < localD) { localD = g_e[i].camDist; localB = i; }
+            g_m3_butce_cizim = 0;
+            g_diag_drawN = drawN;
+            if (drawN > maxDraw) {
+                e4Sinir = itemN - maxDraw;
+                if (cfg.noFilterDraw) {
+                    /* A: suzgecsiz ciz - butceyi asma, yine de guvenli ust sinir yok */
+                    g_m3_butce_cizim = 0;
+                    g_diag_budgetcut = 0;
+                    g_diag_drawN = drawN;
+                } else {
+                    /* Eksik kutu duzeltmesi: kare butcesi cfg.maxTargets'e baglidir;
+                       sabit 10 tavani kaldirildi (aksi halde 10+ adayda kutular
+                       sessizce kirpilip 'eksik' gorunuyordu). Ust sinir 64. */
+                    int cap = maxDraw;
+                    if (cap < 1) cap = 40;
+                    if (cap > 64) cap = 64;
+                    if (cap > itemN) cap = itemN;
+                    drawN = cap;
+                    g_m3_butce_cizim = drawN;
+                    g_diag_budgetcut = itemN - drawN;
+                    g_diag_drawN = drawN;
+                }
             }
-            const bool localKnown = (localB >= 0 && localD < LOCAL_BBOX_RANGE);
-            const bool localBit = localKnown
-                ? ((g_e[localB].flags & E15_TEAM_BIT) != 0) : false;
+
             if (!cfg.filtSelf) g_e15_stat_filt_self = g_self_n;
 
             const float maxDistU = (cfg.maxDistM > 0.f ? cfg.maxDistM : 300.f) * 1000.f;
@@ -2867,27 +3756,114 @@ void esp_e15_frame(void)
             for (int k = 0; k < drawN; k++) {
                 const DrawItem& it = items[k];
                 const Ent& e = g_e[it.idx];
-                if (maxDistU > 0.f && it.dist > maxDistU) continue;
+                if (!cfg.noFilterDraw && maxDistU > 0.f && it.dist > maxDistU) { g_diag_maxdist++; continue; }
 
-                /* H4 takim rengi/suzgeci: once otomatik takim alani sonucu.
-                   Dusman #EF4444 / takim #4ADE80 / bilinmeyen #8B5CF6 */
-                int kind = E15_UNK;
-                if (g_h4_ok && e.hasTeam) {
-                    kind = e.sameTeam ? E15_TEAM : E15_ENEMY;
-                } else if (cfg.teamColor && localKnown) {
-                    const bool eb = (e.flags & E15_TEAM_BIT) != 0;
-                    kind = (eb == localBit) ? E15_TEAM : E15_ENEMY;
+                /* D4/P6: kendi govdesi asla cizilmez (takim kontrolunden bagimsiz) */
+                if ((g_g1_cam_ptr && e.ptr == (uint64_t)g_g1_cam_ptr) ||
+                    (g_g1_me_ptr  && e.ptr == (uint64_t)g_g1_me_ptr)  ||
+                    (g_g1_plr_ptr && e.ptr == (uint64_t)g_g1_plr_ptr) ||
+                    (g_tc_player_ptr && e.ptr == (uint64_t)g_tc_player_ptr) ||
+                    (g_cam_ok && e.hasCamDist && isfinite(e.camDist) && e.camDist < G1_CAM_DIST)) {
+                    g_diag_selfptr++;
+                    g_p6_self_dusen++;
+                    continue;
                 }
+
+                /* BOMBA/GRENADE: kutu, iskelet, isim, mesafe YOK. Takim/dusman
+                   filtresinden ve menu renklerinden bagimsiz; yalnizca sabit
+                   kirmizi top. ESP'yi kirletmez. */
+                if (it.sphere) {
+                    /* Kendi govde/yerel oyuncu asla bomba olarak gosterilmez
+                       (olunce uzerinde yanlis "BOMBA" uyarisi cikmasin). */
+                    if ((g_g1_cam_ptr && e.ptr == (uint64_t)g_g1_cam_ptr) ||
+                        (g_g1_me_ptr  && e.ptr == (uint64_t)g_g1_me_ptr)  ||
+                        (g_g1_plr_ptr && e.ptr == (uint64_t)g_g1_plr_ptr) ||
+                        (g_tc_player_ptr && e.ptr == (uint64_t)g_tc_player_ptr) ||
+                        (g_cam_ok && e.hasCamDist && isfinite(e.camDist) && e.camDist < G1_CAM_DIST)) {
+                        continue;
+                    }
+                    const float scx = it.top.x, scy = it.top.y;
+                    float dm = it.dist / 100.f;
+                    if (!isfinite(dm) || dm < 0.01f) dm = 0.01f;
+                    float rad = 90.f / dm;                 /* ~0.9 m nesne varsayimi */
+                    if (rad < 2.5f * us) rad = 2.5f * us;
+                    if (rad > 9.f * us) rad = 9.f * us;
+                    dl->AddCircleFilled({ scx, scy }, rad, IM_COL32(255, 0, 0, 235), 20);
+                    dl->AddCircle({ scx, scy }, rad, IM_COL32(90, 0, 0, 255), 20, 1.2f * us);
+                    g_e15_stat_dot++;
+
+                    /* BOMBA UYARISI: bomba menzile girdigi (yakin oldugu) an
+                       nabiz atan kirmizi halka + "BOMBA" etiketi + mesafe.
+                       Bomba her zaman cizilir; uyari yalniz esik altinda. */
+                    float mNade = it.dist / 1000.f;        /* mm -> m */
+                    if (!isfinite(mNade) || mNade < 0.f) mNade = 0.f;
+                    if (mNade <= 35.f) {
+                        const float tt = (float)ImGui::GetTime();
+                        const float pulse = 0.5f + 0.5f * sinf(tt * 9.f);   /* 0..1 */
+                        const float wr = rad + (6.f + 10.f * pulse) * us;
+                        const int   wa = (int)(150.f + 105.f * pulse);
+                        dl->AddCircle({ scx, scy }, wr, IM_COL32(255, 40, 40, wa), 32, 2.0f * us);
+                        dl->AddCircle({ scx, scy }, wr + 3.f * us,
+                                      IM_COL32(255, 40, 40, wa / 2), 32, 1.0f * us);
+                        char bl[32];
+                        snprintf(bl, sizeof(bl), "BOMBA %dm", (int)(mNade + 0.5f));
+                        const ImVec2 bsz = e15_text_size(13.f, bl);
+                        const ImVec2 bpos = { scx - bsz.x * 0.5f,
+                                              scy - wr - bsz.y - 4.f * us };
+                        dl->AddRectFilled({ bpos.x - 4.f * us, bpos.y - 2.f * us },
+                                          { bpos.x + bsz.x + 4.f * us, bpos.y + bsz.y + 2.f * us },
+                                          IM_COL32(24, 0, 0, 205), 3.f * us);
+                        e15_text(dl, 13.f, bpos, IM_COL32(255, 70, 70, 255), bl);
+                        g_nade_warn++;
+                    }
+                    continue;
+                }
+
+                /* TEAM CHECK (P2): alan/model/kapali. D5: gecersizse cizim devam, unk isaret. */
+                int kind = E15_UNK;
+                bool kindKnown = false;
+                if (g_tc_source == 1 && g_tc_team_ofs) {
+                    int tv = 0;
+                    /* tv==0 gecerli bir takim degeri olabilir (boolean takim);
+                       okuma basarisi yeterlidir, sifir "okunamadi" sayilmaz. */
+                    if (tc_read_node_team(e, &tv)) {
+                        const bool sameTeam = (tv == g_tc_own_team);
+                        if (!g_tc_invert)
+                            kind = sameTeam ? E15_TEAM : E15_ENEMY;
+                        else
+                            kind = sameTeam ? E15_ENEMY : E15_TEAM;
+                        kindKnown = true;
+                        g_p3_read_ok++;
+                    } else {
+                        g_p3_read_bad++;   /* kilitli alan okunamadi -> izle */
+                    }
+                } else if (g_tc_source == 2 && g_tc_prefix[0] && e.name[0]) {
+                    const size_t pl = strlen(g_tc_prefix);
+                    const bool same = (pl > 0 && strncmp(e.name, g_tc_prefix, pl) == 0);
+                    kind = same ? E15_TEAM : E15_ENEMY;
+                    kindKnown = true;
+                }
+                /* D5: kontrol kapali/gecersiz -> unk, cizim devam */
+                if (!kindKnown) kind = E15_UNK;
+
+                const bool noFilt = cfg.noFilterDraw;
                 if (kind == E15_ENEMY) {
                     g_e15_stat_enemy++;
-                    if (!cfg.filtEnemy) { g_e15_stat_filt_enemy++; continue; }
+                    if (!noFilt && !cfg.filtEnemy) { g_e15_stat_filt_enemy++; g_diag_enemyskip++; continue; }
                 } else if (kind == E15_TEAM) {
                     g_e15_stat_team++;
-                    if (!cfg.filtTeam) { g_e15_stat_filt_team++; continue; }
+                    /* P5/D1: varsayilan kapali -> kendi takim cizilmez. Aciksa ciz. */
+                    const bool showTeam = cfg.showOwnTeam || cfg.filtTeam;
+                    if (!noFilt && !showTeam) { g_e15_stat_filt_team++; g_diag_teamskip++; continue; }
                 } else {
                     g_e15_stat_unk++;
+                    /* P5: belirsizleri gizle (varsayilan kapali) */
+                    if (!noFilt && cfg.hideUnknown) { g_e15_stat_filt_enemy++; continue; }
                 }
                 if ((e.flags & E15_VIS_BIT) == 0) g_e15_stat_noviz++;
+                drawableN++;
+                if (kind == E15_TEAM) g_p3_draw_esit++;
+                else if (kind == E15_ENEMY) g_p3_draw_farkli++;
 
                 const int* kindRgb = e15_kind_rgb(kind);
                 int boxRgb[3] = { kindRgb[0], kindRgb[1], kindRgb[2] };
@@ -2897,6 +3873,23 @@ void esp_e15_frame(void)
                     const ImVec4& cn = ui::palette_color(cfg.colName);
                     boxRgb[0] = (int)(cb.x * 255.f + 0.5f); boxRgb[1] = (int)(cb.y * 255.f + 0.5f); boxRgb[2] = (int)(cb.z * 255.f + 0.5f);
                     nameRgb[0] = (int)(cn.x * 255.f + 0.5f); nameRgb[1] = (int)(cn.y * 255.f + 0.5f); nameRgb[2] = (int)(cn.z * 255.f + 0.5f);
+                }
+                /* P5: belirsiz dugum kendi renginde (cfg.colUnkC) + kesikli */
+                if (kind == E15_UNK) {
+                    boxRgb[0] = kindRgb[0]; boxRgb[1] = kindRgb[1]; boxRgb[2] = kindRgb[2];
+                    nameRgb[0] = kindRgb[0]; nameRgb[1] = kindRgb[1]; nameRgb[2] = kindRgb[2];
+                }
+                /* Dusman kutusu her zaman sabit kirmizi; menu kutu renginden
+                   (cfg.colBox) bagimsizdir, boylece menu rengiyle karismaz. */
+                if (kind == E15_ENEMY) {
+                    boxRgb[0] = 255; boxRgb[1] = 0; boxRgb[2] = 0;
+                }
+                /* N: snapline ayni hedef renk ailesinde kalir */
+                int snapRgb[3] = { palSnap[0], palSnap[1], palSnap[2] };
+                if (cfg.teamColor || kind == E15_UNK) {
+                    snapRgb[0] = kindRgb[0];
+                    snapRgb[1] = kindRgb[1];
+                    snapRgb[2] = kindRgb[2];
                 }
 
                 const float cx = (it.top.x + it.bot.x) * 0.5f;
@@ -2912,7 +3905,7 @@ void esp_e15_frame(void)
                 int alpha = 255;
                 if (!rawVis && cfg.visFade) { alpha = 140; g_e15_stat_visfade++; }
                 if (behind) { alpha = 185; g_e15_stat_behind++; }
-                const bool dashed = (!rawVis && !cfg.behindWall && !cfg.visFade && cfg.flags);
+                const bool dashed = (kind == E15_UNK) || (!rawVis && !cfg.behindWall && !cfg.visFade && cfg.flags);
                 const ImU32 colFull = e15_rgba(boxRgb, alpha);
                 const ImU32 colName = e15_rgba(nameRgb, alpha);
 
@@ -2925,6 +3918,7 @@ void esp_e15_frame(void)
                     if (cfg.nm) {
                         char nm[32];
                         e15_short_name(e.name, nm, sizeof(nm));
+                        if (kind == E15_UNK) { size_t _nl = strlen(nm); if (_nl + 2 < sizeof(nm)) { nm[_nl] = '?'; nm[_nl+1] = 0; } }
                         const float base = 11.f * fscale;
                         const ImVec2 ts = e15_text_size(base, nm);
                         const ImVec2 np = { cx - ts.x * 0.5f, t - ts.y - 4.f * us };
@@ -2955,17 +3949,17 @@ void esp_e15_frame(void)
                         : ImVec2(vpX + vpW * 0.5f, vpY + vpH);
                     const ImVec2 snapDst = (cfg.snapPos == 1) ? ImVec2(cx, t) : ImVec2(cx, b);
                     dl->AddLine(snapSrc, snapDst,
-                                e15_rgba(palSnap, (int)(255.f * E15_SNAP_ALPHA + 0.5f)),
+                                e15_rgba(snapRgb, (int)(255.f * E15_SNAP_ALPHA + 0.5f)),
                                 1.f * us);
                     g_e15_stat_snap++;
                 }
 
-                /* HP: dogrulanmis alan 1..200; gecersizse cubuk cizilmez */
+                /* HP: W1 ile dogrulanmis alan 1..150; gecersizse cubuk cizilmez */
                 int32_t hpVal = 0;
                 const bool hpValid = e15_hp_read(e, &hpVal);
                 if (hpValid) g_e15_stat_hp_valid++;
                 if (cfg.hpBar && hpValid) {
-                    const float ratio = (float)hpVal / 200.f;
+                    const float ratio = (float)hpVal / (float)W1_HP_MAX;
                     const float bw = 3.f * us;
                     const float bx = l - bw - 3.f * us;
                     dl->AddRectFilled({ bx, t }, { bx + bw, b },
@@ -3007,10 +4001,77 @@ void esp_e15_frame(void)
                 }
                 g_e15_stat_thick = th;
 
+                /* ISKELET (kutudan turetilmis): bas, omuz-gogus-pelvis hatti,
+                   kol ve bacak. Kemik matrisi okumaz; kutu geometrisi + sabit
+                   oranlarla cizilir. Renk cfg.colSkel. */
+                if (cfg.skeleton) {
+                    const int skRgb[3] = {
+                        (int)(cfg.colSkel[0] * 255.f + 0.5f),
+                        (int)(cfg.colSkel[1] * 255.f + 0.5f),
+                        (int)(cfg.colSkel[2] * 255.f + 0.5f)
+                    };
+                    const ImU32 skCol = e15_rgba(skRgb, alpha);
+                    const float skTh = 2.0f * us;
+                    /* GERCEK kemik takibi: oyuncunun kendi kemik hiyerarsisi
+                       (her kemik -> ust kemik) okunur; bas/kol/bacak pozisyonu
+                       oyuncunun gercek animasyonuna gore hareket eder.
+                       Kemik API okunamazsa eski sabit sekle dusulur. */
+                    e15_bone_resolve();
+                    bool boneDrawn = false;
+                    if (g_e15_bone_resolved == 1)
+                        boneDrawn = e15_draw_bone_skeleton(
+                            dl, (void*)(uintptr_t)e.ptr, vp,
+                            vpX, vpY, vpW, vpH, l, t, r, b, skCol, skTh);
+                    /* Iskelet kutuya sigdirilir: tum noktalar [l,r] x [t,b] icinde
+                       kalir, kutu sinirlarini tasmaz. */
+                    if (!boneDrawn) {
+                    const float pad = 1.f * us;
+                    const float halfAvail = (r - l) * 0.5f - pad;  /* kutu ici yari genislik */
+                    const float topAvail = t + pad;
+                    const float botAvail = b - pad;
+                    const float hAvail = botAvail - topAvail;
+                    const float shoHW   = halfAvail * 0.80f;
+                    const float hipHW   = halfAvail * 0.50f;
+                    const float armX    = halfAvail * 0.98f;   /* el/dirsek max yatay */
+                    const float headY   = topAvail + hAvail * 0.09f;
+                    const float neckY   = topAvail + hAvail * 0.20f;
+                    const float shoY    = topAvail + hAvail * 0.22f;
+                    const float chestY  = topAvail + hAvail * 0.34f;
+                    const float pelvisY = topAvail + hAvail * 0.52f;
+                    const float kneeY   = topAvail + hAvail * 0.74f;
+                    const float footY   = botAvail;
+                    float headR = hAvail * 0.07f;
+                    if (headR < 2.f * us) headR = 2.f * us;
+                    if (headR > halfAvail) headR = halfAvail;      /* yatay tasma yok */
+                    if (headY - headR < topAvail) headR = headY - topAvail; /* dikey tasma yok */
+                    if (headR < 0.5f) headR = 0.5f;
+                    /* bas */
+                    dl->AddCircle({ cx, headY }, headR, skCol, 16, skTh);
+                    /* omuz hatti + gogus/pelvis */
+                    dl->AddLine({ cx - shoHW, shoY }, { cx + shoHW, shoY }, skCol, skTh);
+                    dl->AddLine({ cx, neckY }, { cx, pelvisY }, skCol, skTh);
+                    /* kol: omuz -> dirsek -> el (armX kutu icinde kalir) */
+                    const float elbowY = chestY + hAvail * 0.14f;
+                    const float handY  = pelvisY + hAvail * 0.02f;
+                    dl->AddLine({ cx - shoHW, shoY }, { cx - armX, elbowY }, skCol, skTh);
+                    dl->AddLine({ cx - armX, elbowY }, { cx - armX, handY }, skCol, skTh);
+                    dl->AddLine({ cx + shoHW, shoY }, { cx + armX, elbowY }, skCol, skTh);
+                    dl->AddLine({ cx + armX, elbowY }, { cx + armX, handY }, skCol, skTh);
+                    /* bacak: kalca -> diz -> ayak */
+                    const float kneeHW = hipHW * 0.9f;
+                    dl->AddLine({ cx - hipHW, pelvisY }, { cx - kneeHW, kneeY }, skCol, skTh);
+                    dl->AddLine({ cx - kneeHW, kneeY }, { cx - kneeHW, footY }, skCol, skTh);
+                    dl->AddLine({ cx + hipHW, pelvisY }, { cx + kneeHW, kneeY }, skCol, skTh);
+                    dl->AddLine({ cx + kneeHW, kneeY }, { cx + kneeHW, footY }, skCol, skTh);
+                    } /* !boneDrawn: kemik okunamazsa sabit sekil */
+                    g_e15_stat_skel++;
+                }
+
                 /* isim: 11px, kutu ustu 4px */
                 if (cfg.nm) {
                     char nm[32];
                     e15_short_name(e.name, nm, sizeof(nm));
+                    if (kind == E15_UNK) { size_t _nl = strlen(nm); if (_nl + 2 < sizeof(nm)) { nm[_nl] = '?'; nm[_nl+1] = 0; } }
                     const float base = 11.f * fscale;
                     const ImVec2 ts = e15_text_size(base, nm);
                     const ImVec2 np = { cx - ts.x * 0.5f, t - ts.y - 4.f * us };
@@ -3023,6 +4084,21 @@ void esp_e15_frame(void)
                     g_e15_stat_name++;
                     if (g_e15_stat_namew <= 0.f) g_e15_stat_namew = ts.x;
                     g_e15_stat_font = cfg.fontScale;
+                }
+
+                /* W5: "s=<puan>" kutunun sag ustu (anahtar: puan goster) */
+                if (cfg.showScore) {
+                    char sb[16];
+                    snprintf(sb, sizeof(sb), "s=%d", e.w3Score);
+                    const float base = 10.f * fscale;
+                    const ImVec2 ss = e15_text_size(base, sb);
+                    const ImVec2 sp = { r - ss.x - 3.f * us, t + 2.f * us };
+                    if (cfg.textShadow) {
+                        e15_text(dl, base, { sp.x + 1.f * us, sp.y + 1.f * us },
+                                 IM_COL32(0, 0, 0, 190), sb);
+                    }
+                    e15_text(dl, base, sp, IM_COL32(0xED, 0xED, 0xEE, alpha), sb);
+                    g_w5_label++;
                 }
 
                 /* mesafe: 10px, kutu alti "12m" bicimi */
@@ -3056,46 +4132,41 @@ void esp_e15_frame(void)
                     g_e15_stat_weapon++;
                 }
 
-                /* K3: kutu ustu 8px yukarisi, yatay orta, yuvarlak avatar.
-                   Boyut = clamp(1200 / dist_m, 20..64) * (ayar / 28). */
+                /* K3: kutu ustune yuvarlak avatar. Boyut, kutu yuksekligine
+                   (h) ORANTILI -> mesafeyle tutarli kalir, kutudan kopmaz.
+                   Doku hazir degilken daire icinde donen YUKLEME halkasi. */
                 if (cfg.avatar) {
-                    float dm = it.dist / 100.f;
-                    if (!isfinite(dm) || dm < 0.01f) dm = 0.01f;
-                    float baseSz = 1200.f / dm;
-                    if (baseSz < 20.f) baseSz = 20.f;
-                    if (baseSz > 64.f) baseSz = 64.f;
-                    float mult = cfg.avatarSize / 28.f;
+                    float mult = cfg.avatarSize / 28.f;   /* 16..64 -> 0.57..2.29 */
                     if (!isfinite(mult) || mult <= 0.f) mult = 1.f;
-                    float asz = baseSz * mult;
-                    if (asz < 8.f) asz = 8.f;
-                    if (asz > 160.f) asz = 160.f;
+                    float asz = h * 0.46f * mult;
+                    if (!isfinite(asz) || asz < 6.f) asz = 6.f;
+                    if (asz > 128.f) asz = 128.f;
                     const float rad = asz * 0.5f;
                     const float acx = cx;
                     const float acy = t - 8.f * us - rad;
                     g_avatar_last_size = asz;
+                    dl->AddCircleFilled({ acx, acy }, rad + 1.f,
+                                        IM_COL32(8, 10, 14, 235), 32);
                     if (g_avatar_tex_ok && g_avatar_tex) {
-                        dl->AddCircleFilled({ acx, acy }, rad + 1.f,
-                                            IM_COL32(8, 10, 14, 235), 32);
                         dl->AddImageRounded(
                             ImTextureRef((ImTextureID)(uintptr_t)g_avatar_tex),
                             { acx - rad, acy - rad }, { acx + rad, acy + rad },
                             { 0.f, 0.f }, { 1.f, 1.f },
                             IM_COL32_WHITE, rad, ImDrawFlags_RoundAll);
                     } else {
-                        char nm[32];
-                        e15_short_name(e.name, nm, sizeof(nm));
-                        char ch[2] = { nm[0] ? nm[0] : '?', 0 };
-                        if (ch[0] >= 'a' && ch[0] <= 'z')
-                            ch[0] = (char)(ch[0] - 32);
-                        dl->AddCircleFilled({ acx, acy }, rad + 1.f,
-                                            IM_COL32(8, 10, 14, 235), 32);
+                        /* YUKLENIYOR: daire icinde donen halka (spinner). */
                         dl->AddCircleFilled({ acx, acy }, rad,
-                                            e15_rgba(boxRgb, 210), 32);
-                        const float baseF = asz * 0.5f;
-                        const ImVec2 ts = e15_text_size(baseF, ch);
-                        e15_text(dl, baseF,
-                                 { acx - ts.x * 0.5f, acy - ts.y * 0.5f },
-                                 IM_COL32(255, 255, 255, 245), ch);
+                                            IM_COL32(20, 22, 28, 220), 32);
+                        const float spin = (float)(ImGui::GetTime() * 5.0);
+                        const float ar = rad * 0.62f;
+                        const int   seg = 20;
+                        const float sweep = 3.14159265f * 2.f * 0.78f;
+                        dl->PathClear();
+                        for (int si = 0; si <= seg; ++si) {
+                            const float a = spin + sweep * (float)si / (float)seg;
+                            dl->PathLineTo({ acx + cosf(a) * ar, acy + sinf(a) * ar });
+                        }
+                        dl->PathStroke(IM_COL32(232, 232, 234, 235), 0, rad * 0.16f);
                     }
                     g_avatar_drawn++;
                 }
@@ -3103,6 +4174,7 @@ void esp_e15_frame(void)
                 e4Cizilen++;
             }
 
+            g_diag_kucuk = e4Kucuk;
             /* ekran ortasi yardimci cizimler: eski FOV cemberi */
             const ImVec2 center = { vpX + vpW * 0.5f, vpY + vpH * 0.5f };
             if (cfg.circle) {
@@ -3113,7 +4185,7 @@ void esp_e15_frame(void)
                 float rad = tanf(deg * 0.5f * 3.14159265358979f / 180.f) * p5 * (vpH * 0.5f);
                 if (rad < 4.f * us) rad = 4.f * us;
                 if (rad > vpW) rad = vpW;
-                dl->AddCircle(center, rad, IM_COL32(0x8B, 0x5C, 0xF6, 170), 96, 1.5f * us);
+                dl->AddCircle(center, rad, IM_COL32(0xE8, 0xE8, 0xEA, 170), 96, 1.5f * us);
                 g_e15_stat_circle = 1;
                 g_e15_stat_circle_r = rad;
             }
@@ -3132,7 +4204,7 @@ void esp_e15_frame(void)
             if (gap > 40.f * us) gap = 40.f * us;
             if (len < 2.f * us) len = 2.f * us;
             if (len > 60.f * us) len = 60.f * us;
-            const ImU32 cc = IM_COL32(0xE6, 0xE8, 0xEC, 230);
+            const ImU32 cc = IM_COL32(0xED, 0xED, 0xEE, 230);
             if (cfg.crossStyle == 0) {
                 dl->AddCircleFilled(center, 2.f * us, cc, 16);
             } else {
@@ -3152,7 +4224,7 @@ void esp_e15_frame(void)
             if (ar > 400.f) ar = 400.f;
             ar *= us;
             if (cfg.aimFovCircle) {
-                dl->AddCircle(center, ar, IM_COL32(0x8B, 0x5C, 0xF6, 190), 96, 1.5f * us);
+                dl->AddCircle(center, ar, IM_COL32(0xE8, 0xE8, 0xEA, 190), 96, 1.5f * us);
                 g_e15_stat_aim_circle = 1;
             }
             g_e15_stat_aim_r = ar;
@@ -3194,7 +4266,7 @@ void esp_e15_frame(void)
                 const float bx1 = cx + it.halfW + 4.f * us + jx;
                 const float by0 = it.topY - 4.f * us + jy;
                 const float by1 = it.botY + 4.f * us + jy;
-                const ImU32 ac = IM_COL32(0x8B, 0x5C, 0xF6, 235);
+                const ImU32 ac = IM_COL32(0xE8, 0xE8, 0xEA, 235);
                 const float cl = (bx1 - bx0) * 0.18f;
                 dl->AddLine({ bx0, by0 }, { bx0 + cl, by0 }, ac, 1.5f * us);
                 dl->AddLine({ bx0, by0 }, { bx0, by0 + cl }, ac, 1.5f * us);
@@ -3206,7 +4278,7 @@ void esp_e15_frame(void)
                 dl->AddLine({ bx1, by1 }, { bx1, by1 - cl }, ac, 1.5f * us);
                 if (cfg.aimCurve) {
                     const float cr = ar * (0.25f + 0.5f * (1.f - sm / 100.f));
-                    dl->AddCircle(center, cr, IM_COL32(0x8B, 0x5C, 0xF6, 70), 48, 1.f * us);
+                    dl->AddCircle(center, cr, IM_COL32(0xE8, 0xE8, 0xEA, 70), 48, 1.f * us);
                 }
                 g_e15_stat_aim = 1;
                 g_e15_aim_target_ok = 1;
@@ -3214,17 +4286,135 @@ void esp_e15_frame(void)
         }
 
         if (cfg.fpsHud) {
-            char hb[64];
-            snprintf(hb, sizeof(hb), "FPS %.0f  %.2f ms", ImGui::GetIO().Framerate, g_e15_last_ms);
+            char hb[96];
+            snprintf(hb, sizeof(hb), "FPS %.0f  %.2f ms  takim=%d",
+                     ImGui::GetIO().Framerate, g_e15_last_ms, g_e15_stat_filt_team);
             const ImVec2 ts = e15_text_size(11.f, hb);
             const float hx = vpX + 12.f * us, hy = vpY + 12.f * us;
             dl->AddRectFilled({ hx - 6.f * us, hy - 3.f * us },
                               { hx + ts.x + 6.f * us, hy + ts.y + 3.f * us },
-                              IM_COL32(0x0B, 0x0C, 0x0F, 160), 4.f * us);
-            e15_text(dl, 11.f, { hx, hy }, IM_COL32(0xE6, 0xE8, 0xEC, 230), hb);
+                              IM_COL32(0x0A, 0x0A, 0x0B, 160), 4.f * us);
+            e15_text(dl, 11.f, { hx, hy }, IM_COL32(0xED, 0xED, 0xEE, 230), hb);
             g_e15_stat_hud = 1;
         }
     }
+
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        /* M3-4: yalniz bu kare atlanir; sonraki kare normal devam eder. */
+        frameExc = true;
+        InterlockedIncrement(&g_m3_exc_say);
+        e4Cizilen = 0;
+        if (itemN == 0 && g_aday_n > 0) itemN = g_aday_n;
+    }
+
+    g_m2_aday = g_discovery_done ? g_aday_n : 0;
+    g_m2_gecen = itemN;
+    g_m2_cizilen = e4Cizilen;
+    g_p6_self_cizilen = 0; /* D4/P6: draw loop kendi'yi zaten atlar */
+
+    /* P3 (DETERMINISTIK): yon TAKLA ATMASI YOK. Offset bir kez kilitlenince
+       cizim karari sabittir (self -> atla; deger==own -> TAKIM -> atla;
+       aksi -> DUSMAN -> ciz). Otomatik ters-cevirme kaldirildi. Yalnizca
+       kilitli alan kalici olarak okunamaz hale gelirse (ard arda hic gecerli
+       okuma yok) kilidi sifirlayip yeniden ogreniriz; bu tek guvenli tepkidir. */
+    g_p3_cizilen = g_p3_draw_farkli;
+    g_p3_beklenen = g_p2_farkli;
+    g_p3_ters_streak = 0;
+    if (g_tc_source == 1 && g_tc_team_ofs && !cfg.noFilterDraw) {
+        if (g_p3_read_ok == 0 && g_p3_read_bad > 0) {
+            g_p3_tutar_streak++;
+            if (g_p3_tutar_streak >= P3_TUTAR_FRAMES) {
+                /* alan gecersizlesti: kilidi birak, sonraki taramada yeniden ogren */
+                g_tc_lock = 0; g_tc_lock_streak = 0;
+                g_tc_lock_ofs = 0; g_tc_lock_own = 0;
+                g_tc_cand_ofs = 0; g_tc_cand_own = 0;
+                g_tc_last_scan = 0;
+                g_p3_tutar_streak = 0;
+                e15_log("P3 kilitli alan okunamadi, yeniden ogren (bad=%d)", g_p3_read_bad);
+            }
+            g_p3_yon = "bekliyor";
+        } else {
+            g_p3_tutar_streak = 0;
+            g_p3_yon = g_tc_lock ? "kilitli" : "ogreniyor";
+        }
+    } else {
+        g_p3_tutar_streak = 0;
+        g_p3_yon = (g_tc_lock && g_tc_source == 1) ? "kilitli" : "bekliyor";
+    }
+    {
+        const char* neden = "yok";
+        if (g_m2_cizilen == 0 && g_m2_gecen > 0) {
+            const int skipped = g_diag_maxdist + g_diag_teamskip + g_diag_enemyskip;
+            if (frameExc) neden = "istisna";
+            else if (!doDraw) neden = "kapi";
+            else if (g_diag_drawN <= 0) neden = "ust_sinir";
+            else if (g_diag_budgetcut > 0 && skipped < g_diag_drawN) neden = "kare_butcesi";
+            else if (skipped >= g_diag_drawN) neden = "dedupe";
+            else if (g_m2_gecen <= 0) neden = "bos_liste";
+            else neden = "dedupe";
+            g_m2_neden = neden;
+            const ULONGLONG nowM2 = GetTickCount64();
+            if (!g_m2_last_zero_log || (nowM2 - g_m2_last_zero_log) >= 200) {
+                g_m2_last_zero_log = nowM2;
+                e15_log("M2 aday=%d gecen=%d cizilen=%d neden=%s",
+                        g_m2_aday, g_m2_gecen, g_m2_cizilen, neden);
+            }
+        } else {
+            g_m2_neden = "yok";
+        }
+    }
+
+    /* P4: bekci - actor>0 && cizilen==0 -> 3 kare -> 60 kare devre disi.
+       Devre disi karelerde sayaç ilerlemez; 30 sn penceresinde en fazla
+       2 yeniden deneme yapilir; D4 (kendi govdesi) asla geri gelmez. */
+    if (g_p4_devre_disi > 0) {
+        g_p4_zero_streak = 0;
+        g_p4_sifir_kare = 0;
+    } else if (doDraw && g_m2_aday > 0) {
+        if (e4Cizilen == 0) g_p4_zero_streak++;
+        else g_p4_zero_streak = 0;
+        g_p4_sifir_kare = g_p4_zero_streak;
+        if (g_p4_zero_streak >= 3) {
+            const ULONGLONG nowP4 = GetTickCount64();
+            if (g_p4_window_start && (nowP4 - g_p4_window_start) >= 30000) {
+                g_p4_window_start = 0;
+                g_p4_window_retries = 0;
+            }
+            if (g_p4_window_retries >= 2) {
+                /* 30 sn icindeki 2 deneme sinirina ulasildi: bekle */
+                g_p4_zero_streak = 0;
+                g_p4_sifir_kare = 0;
+            } else {
+                if (!g_p4_window_start) g_p4_window_start = nowP4;
+                g_p4_window_retries++;
+                g_p4_devre_disi = 60;
+                g_p4_deneme++;
+                g_p4_sifir_kare = g_p4_zero_streak;
+                g_p4_zero_streak = 0;
+                /* Duzeltme: ogrenilen offset/kaynak SIFIRLANMAZ. Yalniz
+                   devre_disi sayaci ile yeniden tetiklenme 60 kare
+                   engellenir; team_check sifirlamaz (bkz. team_check_update).
+                   Boylece kendi takim gizlemede offset kaybolup yeniden
+                   ogrenme beklemesinden dogan bozulma olmaz. D4 (kendi)
+                   zaten ayri ele alinir. */
+                g_p3_yon = "bekle";
+                e15_log("P4 sifir_kare=%d devre_disi=60 deneme=%d (offset korundu)",
+                        g_p4_sifir_kare, g_p4_deneme);
+            }
+        }
+    } else {
+        g_p4_zero_streak = 0;
+        g_p4_sifir_kare = 0;
+    }
+
+    /* M4: 30 sn boyunca saniyede bir ornek; cizilen==0 ornek sayisi.
+       Lobide/aday yokken olcum baslamaz; gercek hedef varken cizim
+       surekliligi olculur. */
+    /* M4: yalniz cizilebilir (filtre sonrasi) hedef varken ornekle;
+       boylece takim filtresi/odayan bos kareler sahte sifir sayilmaz. */
+    m4_update(doDraw && drawableN > 0 && g_m2_aday > 0,
+              g_m2_aday, g_m2_gecen, g_m2_cizilen);
 
     QueryPerformanceCounter(&q1);
     double hookMs = (s_freq.QuadPart > 0)
@@ -3249,27 +4439,117 @@ void esp_e15_frame(void)
                     g_e15_stat_hud, g_e15_stat_filt_enemy, g_e15_stat_filt_team,
                     g_e15_stat_visfade, g_e15_stat_behind, g_e15_stat_hidemenu,
                     g_e15_reads_s);
-            /* H1-H6 zorunlu kanit satirlari */
-            e15_log("H1 first=0x%X heap_icinde=%d model=0x%X isim_ok=%d",
-                    (unsigned)g_h1.first, g_h1.heap_icinde ? 1 : 0,
-                    (unsigned)g_h1.model, g_h1.isim_ok ? 1 : 0);
-            e15_log("H2 yol=%s merkez=%.1f yon=%s",
-                    g_h2_yol, g_h2_merkez, g_h2_yon ? "ok" : "fail");
-            if (g_h3_line[0]) e15_log("%s", g_h3_line);
-            e15_log("H4 TEAM_OFS=0x%X kendi=%d ayni=%d farkli=%d",
-                    (unsigned)g_h4_team_ofs, (int)g_h4_kendi,
-                    g_h4_ayni, g_h4_farkli);
-            e15_log("H5 anahtar=12 kayit=%s", h5_config_ok() ? "ok" : "eksik");
-            e15_log("H6 heap_disi=%d ceset=%d kendi=%d",
-                    g_h6_heap_disi, g_h6_ceset, g_h6_kendi);
+            {
+                const bool aralikOk = (g_tc_range_ok != 0) &&
+                                      g_e15_stat_filt_team >= 0 &&
+                                      g_e15_stat_filt_team <= 7;
+                e15_log("TEAM_OFS=0x%X kaynak=%s gizlenen=%d dusman=%d aralik=%s",
+                        (unsigned)g_tc_team_ofs,
+                        (g_tc_source == 1) ? "alan" : (g_tc_source == 2 ? "model" : "kapali"),
+                        g_e15_stat_filt_team, g_e15_stat_enemy,
+                        aralikOk ? "ok" : "sapma");
+            }
+            /* P1-P6 kanit satirlari */
+            e15_log("P1 plr=0x%08X gecerli=%d kontrol=%s",
+                    (unsigned)g_p1_player, g_p1_valid ? 1 : 0,
+                    (g_p1_control && g_tc_source != 0) ? "aktif" : "kapali");
+            e15_log("P2 aday=%s secilen=0x%X kaynak=%s",
+                    g_p2_aday[0] ? g_p2_aday : "(yok)",
+                    (unsigned)g_tc_team_ofs,
+                    (g_tc_source == 1) ? "alan" : (g_tc_source == 2 ? "model" : "kapali"));
+            e15_log("P2-DBG n=%d %s", g_p2dbg_n ? g_p2dbg_n : 0,
+                    g_p2dbg[0] ? g_p2dbg : "(bos)");
+            e15_log("P3 cizilen=%d beklenen=farkli yon=%s",
+                    g_p3_cizilen, g_p3_yon ? g_p3_yon : "dogru");
+            e15_log("P4 sifir_kare=%d devre_disi=%d deneme=%d",
+                    g_p4_sifir_kare, g_p4_devre_disi, g_p4_deneme);
+            e15_log("P6 kendi_dusen=%d kendi_cizilen=%d",
+                    g_p6_self_dusen, g_p6_self_cizilen);
+            /* W1-W5 kanit satirlari */
+            e15_log("W1 HP_OFS=0x%X kararli=%d kapsam=%d/%d",
+                    (unsigned)g_w1_hp_ofs, g_w1_kararli, g_w1_kapsam, g_w1_total);
+            /* HP-DBG: her adayin secilen can alani degeri. Olumde bir oyuncu
+               icine hp=0 gorunursa o an kutu aninda kalkar (kanit). */
+            {
+                char hb[256] = { 0 };
+                int hi = 0;
+                for (int i = 0; i < g_nE && hi < (int)sizeof(hb) - 32; i++) {
+                    if (!g_aday[i]) continue;
+                    int32_t hv = -1;
+                    const bool ok = e15_hp_raw(g_e[i], &hv);
+                    hi += snprintf(hb + hi, sizeof(hb) - (size_t)hi, "%s%.10s=%d",
+                                   hi ? "," : "", g_e[i].name, ok ? (int)hv : -1);
+                }
+                e15_log("HP-DBG ofs=0x%X vals=(%s)", (unsigned)g_w1_hp_ofs, hb);
+            }
+            e15_log("W2 name_ok=%d ornek=(%s)", g_w2_ok, g_w2_sample);
+            {
+                char distB[192] = { 0 };
+                int di = 0;
+                for (int s = 0; s <= 10 && di < (int)sizeof(distB) - 24; s++) {
+                    if (!g_w3_dist[s]) continue;
+                    di += snprintf(distB + di, sizeof(distB) - (size_t)di, "%s%d=%d",
+                                   di ? "," : "", s, g_w3_dist[s]);
+                }
+                e15_log("W3 puan_dagilim=(%s) oyuncu=%d dusen=%d ceset=%d",
+                        distB, g_w3_oyuncu, g_w3_dusen, g_w3_ceset);
+            }
+            e15_log("W4 sentinel=%d yukseklik=%d sicrama=%d dedupe=%d",
+                    g_w4_sentinel, g_w4_height, g_w4_jump, g_w4_dedupe);
+            e15_log("W5 puan_etiket=%s cizilen=%d anahtar=%s",
+                    (cfg.showScore && g_w5_label > 0) ? "ok" : "yok",
+                    g_w5_label, cfg.showScore ? "acik" : "kapali");
+            /* MASTER-2 ek kanitlari */
+            e15_log("B gecerli=%d kontrol=%s", g_p1_valid ? 1 : 0,
+                    (g_p1_control && g_tc_source != 0) ? "aktif" : "kapali");
+            e15_log("C aday=%s oran=%.2f karar=%s kaynak=%s",
+                    g_p2_aday[0] ? g_p2_aday : "(yok)",
+                    (g_p2_esit + g_p2_farkli) > 0 ? (double)g_p2_esit / (double)(g_p2_esit + g_p2_farkli) : 0.0,
+                    (g_tc_source == 1) ? "kabul" : "red",
+                    (g_tc_source == 1) ? "alan" : (g_tc_source == 2 ? "model" : "kapali"));
+            e15_log("D onek=(%s) uzunluk=%u eslesme=%s karar=%s",
+                    g_tc_prefix, (unsigned)strlen(g_tc_prefix),
+                    g_tc_prefix[0] ? "var" : "yok",
+                    (g_tc_source == 2) ? "kabul" : (g_tc_source == 1 ? "atlanmis" : "red"));
+            e15_log("E cizilen=%d beklenen=%d yon=%s sifir_kare=%d devre_disi=%d",
+                    g_p3_cizilen, g_p2_farkli, g_p3_yon ? g_p3_yon : "dogru",
+                    g_p4_sifir_kare, g_p4_devre_disi);
+            e15_log("H dusen=%d uyari=%d",
+                    g_p6_self_dusen, (g_p1_valid ? 0 : 1));
+            e15_log("F visfade=%d behind=%d kesik=%d",
+                    g_e15_stat_visfade, g_e15_stat_behind, g_e15_stat_dash);
+            e15_log("G gecen=%d kural=%s", g_g_gecen, g_g_kural ? g_g_kural : "gevsek");
+            e15_log("J yol=%s h_yakin=%.1f h_uzak=%.1f mono=%d",
+                    g_k2_path_bounds ? "bounds" : "yedek",
+                    g_e15_stat_h_near, g_e15_stat_h_far, g_e15_stat_mono);
+            e15_log("K doku=%s cizilen=%d",
+                    (g_avatar_tex_ok && g_avatar_tex) ? "yuklendi" : "hata",
+                    g_avatar_drawn);
+            e15_log("NADE uyari=%d nokta=%d", g_nade_warn, g_e15_stat_dot);
+            e15_log("A actor=%d kendi=%d takim=%d dusman=%d mesafe=%d proj=%d g3=%d cizilen=%d suzgecsiz=%d",
+                    g_m2_aday, g_p6_self_dusen, g_diag_teamskip, g_diag_enemyskip,
+                    g_diag_maxdist, g_diag_projfail, g_diag_g3red, g_m2_cizilen,
+                    cfg.noFilterDraw ? 1 : 0);
+            /* M2/M3/M4 kanit satirlari */
+            e15_log("M2 aday=%d gecen=%d cizilen=%d neden=%s",
+                    g_m2_aday, g_m2_gecen, g_m2_cizilen, g_m2_neden);
+            e15_log("M2D g3red=%d proj_fail=%d ekran_disi=%d kucuk=%d maxdist=%d kendi=%d takim=%d dusman=%d butce_kis=%d drawN=%d",
+                    g_diag_g3red, g_diag_projfail, g_diag_offscreen,
+                    g_diag_kucuk, g_diag_maxdist, g_diag_selfptr,
+                    g_diag_teamskip, g_diag_enemyskip,
+                    g_diag_budgetcut, g_diag_drawN);
+            e15_log("M3 butce_cizim=10 kapi=etkisiz tampon=cift istisna=devam");
             /* K1-K3 zorunlu kanit satirlari */
-            e15_log("K1 BOUNDS_OFS=0x%X tutan=%d model_tutarli=%d",
+            e15_log("K1 BOUNDS_OFS=0x%X tutan=%d model_tutarli=%d anomali=%d eski=0x%X eski_tutan=%d eski_tutarli=%d",
                     (unsigned)g_bounds_ofs, g_bounds_tutan,
-                    g_bounds_model_tutarli);
-            e15_log("K2 yol=%s h_yakin=%.1f h_uzak=%.1f mono=%d",
+                    g_bounds_model_tutarli, g_bounds_fp_anomali,
+                    (unsigned)g_bounds_old_ofs, g_bounds_old_tutan,
+                    g_bounds_old_model_tutarli);
+            e15_log("K2 yol=%s h_yakin=%.1f h_uzak=%.1f mono=%d bnd=%d yedek=%d",
                     g_k2_path_bounds ? "bounds" : "yedek",
                     g_e15_stat_h_near, g_e15_stat_h_far,
-                    g_e15_stat_mono);
+                    g_e15_stat_mono, g_k2_bounds_items,
+                    g_k2_fallback_items);
             {
                 const int kn = itemN < 3 ? itemN : 3;
                 for (int j = 0; j < kn; j++)

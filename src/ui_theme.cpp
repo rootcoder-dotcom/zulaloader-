@@ -16,17 +16,22 @@ float A = 1.f;
 float px(float n) { return n * S; }
 
 namespace col {
-/* T1 palet - sabit, yeni renk eklenmez */
-const ImVec4 bg        = {  11/255.f,  12/255.f,  15/255.f, 1.00f }; /* #0B0C0F pencere */
-const ImVec4 panel     = {  19/255.f,  21/255.f,  25/255.f, 1.00f }; /* #131519 sol ray / kart basligi */
-const ImVec4 card      = {  16/255.f,  18/255.f,  22/255.f, 1.00f }; /* #101216 kart govdesi */
-const ImVec4 border    = {  30/255.f,  32/255.f,  39/255.f, 1.00f }; /* #1E2027 1px */
-const ImVec4 text      = { 230/255.f, 232/255.f, 236/255.f, 1.00f }; /* #E6E8EC */
-const ImVec4 muted     = { 138/255.f, 143/255.f, 153/255.f, 1.00f }; /* #8A8F99 */
-const ImVec4 accent    = { 139/255.f,  92/255.f, 246/255.f, 1.00f }; /* #8B5CF6 tek vurgu */
-const ImVec4 accentDim = { 139/255.f,  92/255.f, 246/255.f, 0.12f }; /* #8B5CF6 %12 */
-const ImVec4 ok        = {  74/255.f, 222/255.f, 128/255.f, 1.00f }; /* #4ADE80 */
-const ImVec4 warn      = { 251/255.f, 191/255.f,  36/255.f, 1.00f }; /* #FBBF24 */
+/* N palet - notr gri/siyah, sabit tokenlar (mor yok). */
+const ImVec4 bg           = {  10/255.f,  10/255.f,  11/255.f, 1.00f }; /* #0A0A0B pencere */
+const ImVec4 panel        = {  18/255.f,  18/255.f,  19/255.f, 1.00f }; /* #121213 sol ray / kart basligi */
+const ImVec4 card         = {  15/255.f,  15/255.f,  16/255.f, 1.00f }; /* #0F0F10 kart govdesi */
+const ImVec4 border       = {  31/255.f,  31/255.f,  33/255.f, 1.00f }; /* #1F1F21 1px */
+const ImVec4 borderStrong = {  42/255.f,  42/255.f,  45/255.f, 1.00f }; /* #2A2A2D hover/secili dolgu */
+const ImVec4 text         = { 237/255.f, 237/255.f, 238/255.f, 1.00f }; /* #EDEDEE */
+const ImVec4 muted        = { 139/255.f, 139/255.f, 143/255.f, 1.00f }; /* #8B8B8F */
+const ImVec4 dim          = {  94/255.f,  94/255.f,  99/255.f, 1.00f }; /* #5E5E63 devre disi metin */
+const ImVec4 accent       = { 232/255.f, 232/255.f, 234/255.f, 1.00f }; /* #E8E8EA parlak vurgu */
+const ImVec4 accentDim    = { 255/255.f, 255/255.f, 255/255.f, 0.08f }; /* #FFFFFF %8 vurgu dolgu */
+const ImVec4 ok           = { 127/255.f, 185/255.f, 138/255.f, 1.00f }; /* #7FB98A */
+const ImVec4 warn         = { 201/255.f, 169/255.f, 106/255.f, 1.00f }; /* #C9A96A */
+const ImVec4 enemy        = { 217/255.f,  97/255.f,  79/255.f, 1.00f }; /* #D9614F */
+const ImVec4 team         = { 127/255.f, 185/255.f, 138/255.f, 1.00f }; /* #7FB98A */
+const ImVec4 unknown      = { 154/255.f, 154/255.f, 160/255.f, 1.00f }; /* #9A9AA0 */
 
 /* Geriye uyum adlari: hepsi yukaridaki sabit palete eslenir. */
 const ImVec4 rail      = panel;
@@ -39,7 +44,6 @@ const ImVec4 accentHi  = accent;
 const ImVec4 clear     = { 0.f, 0.f, 0.f, 0.f };
 const ImVec4 scroll    = { text.x, text.y, text.z, 0.14f };
 const ImVec4 scrollH   = { text.x, text.y, text.z, 0.24f };
-const ImVec4 dim       = { bg.x, bg.y, bg.z, 0.55f };
 }
 
 ImFont* f20  = nullptr;
@@ -95,7 +99,7 @@ static void set_colors()
 {
     ImVec4* c = ImGui::GetStyle().Colors;
     c[ImGuiCol_Text]                 = col::text;
-    c[ImGuiCol_TextDisabled]         = col::muted;
+    c[ImGuiCol_TextDisabled]         = col::dim;
     c[ImGuiCol_WindowBg]             = col::bg;
     c[ImGuiCol_ChildBg]              = col::clear;
     c[ImGuiCol_PopupBg]              = col::card;
@@ -122,7 +126,7 @@ static void set_colors()
     c[ImGuiCol_TitleBg]              = col::bg;
     c[ImGuiCol_TitleBgActive]        = col::bg;
     c[ImGuiCol_MenuBarBg]            = col::panel;
-    c[ImGuiCol_ModalWindowDimBg]     = col::dim;
+    c[ImGuiCol_ModalWindowDimBg]     = { col::bg.x, col::bg.y, col::bg.z, 0.55f };
     c[ImGuiCol_PlotHistogram]        = col::accent;
     c[ImGuiCol_DragDropTarget]       = col::accent;
     c[ImGuiCol_NavCursor]            = col::clear;
@@ -143,13 +147,12 @@ static const char* palNameEn[7] = { "Accent", "Success", "Warning", "Enemy", "Te
 
 const ImVec4& palette_color(int idx)
 {
-    static const ImVec4 enemy = { 0xEF / 255.f, 0x44 / 255.f, 0x44 / 255.f, 1.f };
     if (idx < 0 || idx > 6) idx = 0;
     switch (idx) {
     case 1: return ui::col::ok;
     case 2: return ui::col::warn;
-    case 3: return enemy;
-    case 4: return ui::col::ok;
+    case 3: return ui::col::enemy;
+    case 4: return ui::col::team;
     case 5: return ui::col::text;
     case 6: return ui::col::muted;
     default: return ui::col::accent;
@@ -166,13 +169,7 @@ void ui_cfg_save()
 {
     std::ofstream f(UI_CFG_PATH, std::ios::trunc);
     if (!f) return;
-    f << "box=" << bi(cfg.box) << "\n"
-      << "nm=" << bi(cfg.nm) << "\n"
-      << "dist=" << bi(cfg.dist) << "\n"
-      << "hpBar=" << bi(cfg.hpBar) << "\n"
-      << "teamColor=" << bi(cfg.teamColor) << "\n"
-      << "snapline=" << bi(cfg.snapline) << "\n"
-      << "fill=" << bi(cfg.fill) << "\n"
+    f << "fill=" << bi(cfg.fill) << "\n"
       << "chamfer=" << bi(cfg.chamfer) << "\n"
       << "snapPos=" << cfg.snapPos << "\n"
       << "weaponName=" << bi(cfg.weaponName) << "\n"
@@ -191,10 +188,28 @@ void ui_cfg_save()
       << "avatarSize=" << cfg.avatarSize << "\n"
       << "offscreenArrow=" << bi(cfg.offscreenArrow) << "\n"
       << "behindWall=" << bi(cfg.behindWall) << "\n"
+      << "whFlag=" << bi(cfg.whFlag) << "\n"
+      << "showOwnTeam=" << bi(cfg.showOwnTeam) << "\n"
+      << "hideUnknown=" << bi(cfg.hideUnknown) << "\n"
+      << "noFilterDraw=" << bi(cfg.noFilterDraw) << "\n"
+      << "showScore=" << bi(cfg.showScore) << "\n"
       << "colBox=" << cfg.colBox << "\n"
       << "colName=" << cfg.colName << "\n"
       << "colSnap=" << cfg.colSnap << "\n"
       << "colHp=" << cfg.colHp << "\n"
+      << "colEnemyR=" << cfg.colEnemy[0] << "\n"
+      << "colEnemyG=" << cfg.colEnemy[1] << "\n"
+      << "colEnemyB=" << cfg.colEnemy[2] << "\n"
+      << "colTeamR=" << cfg.colTeamC[0] << "\n"
+      << "colTeamG=" << cfg.colTeamC[1] << "\n"
+      << "colTeamB=" << cfg.colTeamC[2] << "\n"
+      << "colUnkR=" << cfg.colUnkC[0] << "\n"
+      << "colUnkG=" << cfg.colUnkC[1] << "\n"
+      << "colUnkB=" << cfg.colUnkC[2] << "\n"
+      << "colSkelR=" << cfg.colSkel[0] << "\n"
+      << "colSkelG=" << cfg.colSkel[1] << "\n"
+      << "colSkelB=" << cfg.colSkel[2] << "\n"
+      << "skeleton=" << bi(cfg.skeleton) << "\n"
       << "flags=" << bi(cfg.flags) << "\n"
       << "aimKeyMode=" << cfg.aimKeyMode << "\n"
       << "aimPoint=" << cfg.aimPoint << "\n"
@@ -242,13 +257,7 @@ void ui_cfg_load()
         std::string v = line.substr(eq + 1);
         std::istringstream is(v);
         int t = 0;
-        if (k == "box") { is >> t; cfg.box = (t != 0); }
-        else if (k == "nm") { is >> t; cfg.nm = (t != 0); }
-        else if (k == "dist") { is >> t; cfg.dist = (t != 0); }
-        else if (k == "hpBar") { is >> t; cfg.hpBar = (t != 0); }
-        else if (k == "teamColor") { is >> t; cfg.teamColor = (t != 0); }
-        else if (k == "snapline") { is >> t; cfg.snapline = (t != 0); }
-        else if (k == "fill") { is >> t; cfg.fill = (t != 0); }
+        if (k == "fill") { is >> t; cfg.fill = (t != 0); }
         else if (k == "chamfer") { is >> t; cfg.chamfer = (t != 0); }
         else if (k == "snapPos") { is >> cfg.snapPos; }
         else if (k == "weaponName") { is >> t; cfg.weaponName = (t != 0); }
@@ -273,10 +282,28 @@ void ui_cfg_load()
         else if (k == "avatarSize") { is >> cfg.avatarSize; }
         else if (k == "offscreenArrow") { is >> t; cfg.offscreenArrow = (t != 0); }
         else if (k == "behindWall") { is >> t; cfg.behindWall = (t != 0); }
+        else if (k == "whFlag") { is >> t; cfg.whFlag = (t != 0); }
+        else if (k == "showOwnTeam") { is >> t; cfg.showOwnTeam = (t != 0); }
+        else if (k == "hideUnknown") { is >> t; cfg.hideUnknown = (t != 0); }
+        else if (k == "noFilterDraw") { is >> t; cfg.noFilterDraw = (t != 0); }
+        else if (k == "showScore") { is >> t; cfg.showScore = (t != 0); }
         else if (k == "colBox") { is >> cfg.colBox; }
         else if (k == "colName") { is >> cfg.colName; }
         else if (k == "colSnap") { is >> cfg.colSnap; }
         else if (k == "colHp") { is >> cfg.colHp; }
+        else if (k == "colEnemyR") { is >> cfg.colEnemy[0]; }
+        else if (k == "colEnemyG") { is >> cfg.colEnemy[1]; }
+        else if (k == "colEnemyB") { is >> cfg.colEnemy[2]; }
+        else if (k == "colTeamR") { is >> cfg.colTeamC[0]; }
+        else if (k == "colTeamG") { is >> cfg.colTeamC[1]; }
+        else if (k == "colTeamB") { is >> cfg.colTeamC[2]; }
+        else if (k == "colUnkR") { is >> cfg.colUnkC[0]; }
+        else if (k == "colUnkG") { is >> cfg.colUnkC[1]; }
+        else if (k == "colUnkB") { is >> cfg.colUnkC[2]; }
+        else if (k == "colSkelR") { is >> cfg.colSkel[0]; }
+        else if (k == "colSkelG") { is >> cfg.colSkel[1]; }
+        else if (k == "colSkelB") { is >> cfg.colSkel[2]; }
+        else if (k == "skeleton") { is >> t; cfg.skeleton = (t != 0); }
         else if (k == "flags") { is >> t; cfg.flags = (t != 0); }
         else if (k == "aimKeyMode") { is >> cfg.aimKeyMode; }
         else if (k == "aimPoint") { is >> cfg.aimPoint; }
@@ -374,7 +401,6 @@ void ui_init()
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
 
     ui_cfg_load();
-    ui_cfg_save();   /* H5: 12 anahtar ilk acilista da dosyaya yazilir */
 
     const bool hasReg = font_exists("segoeui.ttf");
     const bool hasBld = font_exists("segoeuib.ttf");

@@ -63,6 +63,8 @@ void info_row(const char* k, const char* v, const ImVec4& vc);
 void color_row(const char* label, const char* desc, const ImVec4& c);
 bool color_pick(const char* id, const char* label, int* v,
                 const char* desc = nullptr);
+bool color_edit3(const char* id, const char* label, float col[3],
+                 const char* desc = nullptr);
 void logo_block(float x, float y, float w);
 void row_next();
 void row_set(float y);

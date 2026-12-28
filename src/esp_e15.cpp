@@ -1857,6 +1857,20 @@ static int      g_p3_read_ok = 0;       /* bu karede kilitli alandan gecerli oku
 static int      g_p3_read_bad = 0;      /* bu karede kilitli alandan gecersiz okuma */
 #define TC_LOCK_CONFIRM 3               /* kilit icin ardisik dogrulama sayisi */
 
+/* ================= KANITLI teamOff + guven sayaci =================
+   offsets.ini teamOff=<hex> yalnizca 1 bayt hizali 3 yonlu diff + T1-T5
+   kanitiyla yazilir. Kanit yoksa g_team_safe=1: takim filtresi KAPALI,
+   hatali renk basilmz. Guven duserse otomatik guvenli moda doner. */
+static uint32_t g_proven_team_off = 0;
+static int      g_proven_team_w   = 1;    /* 1 / 2 / 4 bayt */
+static int      g_team_trust      = 0;
+static int      g_team_safe       = 1;    /* 1 = guvenli mod (filtre kapali) */
+static int32_t  g_team_own_val    = -1;
+static bool     g_team_ini_read   = false;
+#define TEAM_TRUST_MAX 10
+#define TEAM_TRUST_ON  3
+static void v0_log(const char* fmt, ...);
+
 static int      g_p1_valid = 0;
 static int      g_p1_control = 0;  /* 1 aktif, 0 kapali */
 static uint32_t g_p1_player = 0;
@@ -2337,11 +2351,170 @@ static void team_check_update(void)
 static bool tc_read_node_team(const Ent& e, int* out)
 {
     if (!out || !g_tc_team_ofs || !e.ptr) return false;
-    int32_t v = 0;
-    if (!lread((uintptr_t)e.ptr + g_tc_team_ofs, &v, sizeof(v))) return false;
-    if (v < 0 || v > 8) return false;
+    uint32_t v = 0;
+    const int w = g_proven_team_off ? g_proven_team_w : 4;
+    if (w == 1) {
+        uint8_t b = 0;
+        if (!lread((uintptr_t)e.ptr + g_tc_team_ofs, &b, 1)) return false;
+        v = b;
+    } else if (w == 2) {
+        uint16_t b = 0;
+        if (!lread((uintptr_t)e.ptr + g_tc_team_ofs, &b, 2)) return false;
+        v = b;
+    } else {
+        if (!lread((uintptr_t)e.ptr + g_tc_team_ofs, &v, 4)) return false;
+    }
+    if (g_proven_team_off) {
+        if (v > 32) return false;   /* A+B+C+D: deger <= 32 */
+    } else if (v > 8) return false; /* eski otomatik tarama siniri */
     *out = (int)v;
     return true;
+}
+
+/* offsets.ini'den yalnizca kanitlanmis teamOff okunur; bos/0 ise kapali. */
+static void team_proven_load(void)
+{
+    if (g_team_ini_read) return;
+    g_team_ini_read = true;
+    FILE* f = fopen("C:\\zula\\offsets.ini", "r");
+    if (!f) return;
+    char line[256];
+    while (fgets(line, sizeof(line), f)) {
+        char* eq = strchr(line, '=');
+        if (!eq) continue;
+        *eq = 0;
+        const char* k = line;
+        while (*k == ' ' || *k == '\t') k++;
+        const char* v = eq + 1;
+        while (*v == ' ' || *v == '\t') v++;
+        if (!strcmp(k, "teamOff")) {
+            unsigned long o = strtoul(v, NULL, 0);
+            g_proven_team_off = (o > 0 && o < 0x2000u) ? (uint32_t)o : 0;
+        } else if (!strcmp(k, "teamWidth")) {
+            unsigned long w = strtoul(v, NULL, 0);
+            g_proven_team_w = (w == 2 || w == 4) ? (int)w : 1;
+        }
+    }
+    fclose(f);
+}
+
+static bool team_read_val(uint32_t ptr, uint32_t* out)
+{
+    if (!out || !ptr || !g_proven_team_off) return false;
+    uint32_t v = 0;
+    if (g_proven_team_w == 1) {
+        uint8_t b = 0;
+        if (!lread((uintptr_t)ptr + g_proven_team_off, &b, 1)) return false;
+        v = b;
+    } else if (g_proven_team_w == 2) {
+        uint16_t b = 0;
+        if (!lread((uintptr_t)ptr + g_proven_team_off, &b, 2)) return false;
+        v = b;
+    } else {
+        if (!lread((uintptr_t)ptr + g_proven_team_off, &v, 4)) return false;
+    }
+    if (v > 32) return false;
+    *out = v;
+    return true;
+}
+
+/* teamDebug=1: kutu yaninda "T=<deger>". Kanitlanmis offset yoksa
+   DOGRULANMAMIS alandan deger okunmaz, notr "T=?" basilir. */
+static bool team_debug_label(const Ent& e, char* out, size_t n)
+{
+    if (!cfg.teamDebug || !out || n < 4) return false;
+    if (!g_team_safe && g_proven_team_off && e.ptr) {
+        int tv = 0;
+        if (tc_read_node_team(e, &tv)) {
+            snprintf(out, n, "T=%d", tv);
+            return true;
+        }
+    }
+    snprintf(out, n, "T=?");
+    return true;
+}
+
+/* Guven sayaci: kendi degeri sabit + yeterli sayida tutarli/esit olmayan
+   okuma varsa guven artar; okuma hatasi / deger degismesi / ayrim kaybi
+   guveni dusurur. Esik altina inince otomatik guvenli moda doner. */
+static void team_trust_update(void)
+{
+    team_proven_load();
+    if (!g_proven_team_off) {
+        g_team_safe = 1;
+        g_team_trust = 0;
+        g_team_own_val = -1;
+        g_tc_source = 0;
+        g_tc_team_ofs = 0;
+        g_tc_lock = 0;
+        static ULONGLONG s_unres = 0;
+        const ULONGLONG now = GetTickCount64();
+        if (!s_unres || now - s_unres > 5000) {
+            s_unres = now;
+            v0_log("[V0][ON-KOSUL] team unresolved (teamOff=0x0) -> takim filtresi KAPALI");
+        }
+        return;
+    }
+
+    int delta = 0;
+    uint32_t ownPtr = tc_resolve_player();
+    if (!ownPtr) ownPtr = g_tc_player_ptr;
+    uint32_t ownVal = 0;
+    bool ownOk = team_read_val(ownPtr, &ownVal);
+    if (!ownOk) {
+        delta -= 2;
+    } else {
+        if (g_team_own_val >= 0 && (int32_t)ownVal != g_team_own_val) {
+            delta -= 3;    /* kendi takim degeri degisti: guven sarsildi */
+            g_team_own_val = (int32_t)ownVal;
+        } else {
+            delta += 1;
+            g_team_own_val = (int32_t)ownVal;
+        }
+    }
+
+    int seen = 0, distinct = 0, bad = 0;
+    uint32_t vals[64];
+    for (int i = 0; i < g_nE && seen < 64; i++) {
+        if (!g_aday[i] || !g_e[i].isChar || !g_e[i].ptr || g_e[i].ptr == (uint64_t)ownPtr) continue;
+        uint32_t v = 0;
+        if (!team_read_val((uint32_t)g_e[i].ptr, &v)) { bad++; continue; }
+        bool dup = false;
+        for (int j = 0; j < distinct; j++) if (vals[j] == v) { dup = true; break; }
+        if (!dup && distinct < 64) vals[distinct++] = v;
+        seen++;
+    }
+    delta -= bad;
+    if (seen >= 3 && distinct < 2) delta -= 2;  /* tum oyuncular ayni deger: ayrim yok */
+    if (seen < 3) delta -= 1;                   /* yeterli ornek yok */
+
+    g_team_trust += delta;
+    if (g_team_trust < 0) g_team_trust = 0;
+    if (g_team_trust > TEAM_TRUST_MAX) g_team_trust = TEAM_TRUST_MAX;
+
+    if (g_team_trust >= TEAM_TRUST_ON && ownOk) {
+        if (g_team_safe) {
+            g_team_safe = 0;
+            v0_log("[V0][GUVEN] AKTIF teamOff=0x%X w=%d own=%d trust=%d",
+                   (unsigned)g_proven_team_off, g_proven_team_w, (int)ownVal, g_team_trust);
+        }
+        g_tc_source = 1;
+        g_tc_team_ofs = g_proven_team_off;
+        g_tc_own_team = (int)ownVal;
+        g_tc_lock = 1;
+        g_tc_lock_ofs = g_proven_team_off;
+        g_tc_lock_own = (int)ownVal;
+    } else {
+        if (!g_team_safe) {
+            g_team_safe = 1;
+            v0_log("[V0][GUVEN] dusuk trust=%d -> OTOMATIK GUVENLI MOD (takim filtresi KAPALI)",
+                   g_team_trust);
+        }
+        g_team_own_val = -1;
+        g_tc_source = 0;
+        g_tc_team_ofs = 0;
+        g_tc_lock = 0;
+    }
 }
 
 /* ================= W4: konum kapilari (dugum bazli) =================
@@ -2596,6 +2769,15 @@ static void e15_text(ImDrawList* dl, float base, ImVec2 pos, ImU32 col,
     const float us = ui::S > 0.05f ? ui::S : 1.f;
     if (ui::f11) dl->AddText(ui::f11, base * us, pos, col, s);
     else         dl->AddText(pos, col, s);
+}
+
+/* teamDebug=1: kutu saginda "T=<deger>", cozulmemisse "T=?" (notr renk). */
+static void team_debug_draw(ImDrawList* dl, const Ent& e, float rx, float ty,
+                            float us, float fscale, ImU32 col)
+{
+    char tb[16];
+    if (!team_debug_label(e, tb, sizeof(tb))) return;
+    e15_text(dl, 10.f * fscale, { rx + 4.f * us, ty + 2.f * us }, col, tb);
 }
 
 /* kesik cerceve: gorunurluk bayragi kapaliysa kesikli cizgi */
@@ -3370,6 +3552,277 @@ static void aim_tick(bool matOk, float vpX, float vpY, float vpW, float vpH)
     g_aim_lock_age++;
 }
 
+/* ================= V0: zorunlu dogrulama (tahmin yasak) =================
+   Ayrintili kanit: C:\zula\v0_verify.log; ozet: C:\zula\cheat.log.
+   Tetik: ilk kare veya C:\zula\v0_probe.on.
+   Anlik dumpler: C:\zula\v0_snap.on -> v0_snap1/2/3.txt
+   (dogum / hasar /olum asamalari icin; degisim otomatik de izlenir). */
+static int g_v0_cheat_lines = 0;
+static void v0_log(const char* fmt, ...)
+{
+    char b[1024];
+    va_list a; va_start(a, fmt); vsnprintf(b, sizeof(b), fmt, a); va_end(a);
+    FILE* f = fopen("C:\\zula\\v0_verify.log", "a");
+    if (f) {
+        SYSTEMTIME t; GetLocalTime(&t);
+        fprintf(f, "[%02d:%02d:%02d] %s\n", t.wHour, t.wMinute, t.wSecond, b);
+        fclose(f);
+    }
+    if (g_v0_cheat_lines < 120) {
+        FILE* c = fopen("C:\\zula\\cheat.log", "a");
+        if (c) {
+            SYSTEMTIME t; GetLocalTime(&t);
+            fprintf(c, "[V0 %02d:%02d:%02d] %s\n", t.wHour, t.wMinute, t.wSecond, b);
+            fclose(c);
+        }
+        g_v0_cheat_lines++;
+    }
+}
+
+typedef void (__cdecl *v0_vec_to_screen_t)(float* v);
+typedef float* (__cdecl *v0_vec_for_ent_t)(float* dest, void* ent, const float* src);
+typedef float* (__cdecl *v0_vec_for_vertex_t)(float* dest, void* ent, int vertex);
+typedef int (__cdecl *v0_ent_fn_t)(void* ent);
+
+static void v0_write_dump(const char* path, uint32_t ep, const char* name)
+{
+    FILE* f = fopen(path, "w");
+    if (!f) return;
+    fprintf(f, "# ptr=0x%08X name=%s\n", ep, name ? name : "?");
+    fprintf(f, "# offset : dword  float\n");
+    for (uint32_t o = 0; o < 0x180; o += 4) {
+        int32_t d = 0; float fl = 0.f;
+        if (lread((uintptr_t)ep + o, &d, 4)) {
+            memcpy(&fl, &d, 4);
+            fprintf(f, "0x%03X : %11d  %12.4f\n", o, d, fl);
+        }
+    }
+    fclose(f);
+}
+
+static void esp_v0_verify(void)
+{
+    static bool done = false;
+    static ULONGLONG lastDiff = 0;
+    static int snapN = 0;
+    if (!g_acknex_base || g_r2b_gate != 1) return;
+
+    HMODULE hm = GetModuleHandleA("acknex.dll");
+    if (!hm) return;
+
+    /* Tetik dosyasi: yeniden dogrulama istegi */
+    bool force = false;
+    if (GetFileAttributesA("C:\\zula\\v0_probe.on") != INVALID_FILE_ATTRIBUTES) {
+        force = true;
+        DeleteFileA("C:\\zula\\v0_probe.on");
+    }
+    if (done && !force) {
+        /* Pasif differansiyel izleme: 100->0 giden alan (hp adayi) */
+        ULONGLONG now = GetTickCount64();
+        if (now - lastDiff < 300) return;
+        lastDiff = now;
+        struct V0Track { uint32_t ptr; int32_t d[0x140 / 4]; };
+        static V0Track trk[12];
+        static int trkN = 0;
+        uint32_t heapMin = lread32((uintptr_t)(g_acknex_base + 0x273E84), nullptr);
+        uint32_t heapMax = lread32((uintptr_t)(g_acknex_base + 0x273E88), nullptr);
+        uint32_t cur = lread32((uintptr_t)(g_acknex_base + 0x273E80), nullptr);
+        int seen = 0;
+        while (cur >= heapMin && cur <= heapMax && seen < 900) {
+            seen++;
+            bool okHdr = false;
+            uint32_t hdr = lread32(cur, &okHdr);
+            if (!okHdr) break;
+            uint32_t nx = lread32(cur + 4, nullptr);
+            uint32_t model = lread32(cur + E1_OFS_MODEL, nullptr);
+            char nm[48] = { 0 };
+            if (model) e15_model_name(model, nm, sizeof(nm));
+            bool pl = (strstr(nm, "CHAR_") || strstr(nm, "FPS_"));
+            if (pl && trkN < 12) {
+                int ti = -1;
+                for (int k = 0; k < trkN; k++) if (trk[k].ptr == cur) { ti = k; break; }
+                if (ti < 0) ti = trkN++;
+                trk[ti].ptr = cur;
+                for (uint32_t o = 0; o < 0x140; o += 4) {
+                    int32_t d = 0;
+                    if (!lread((uintptr_t)cur + o, &d, 4)) continue;
+                    int32_t old = trk[ti].d[o / 4];
+                    if (old >= 1 && old <= 200 && d == 0) {
+                        /* 100 -> 0 gecisi: HP adayi */
+                        v0_log("[V0][S1-aday] ptr=0x%08X name=%s off=0x%03X %d->0",
+                               cur, nm, o, old);
+                        char dp[128];
+                        snprintf(dp, sizeof(dp), "C:\\zula\\v0_death_0x%X.txt", cur);
+                        v0_write_dump(dp, cur, nm);
+                    }
+                    trk[ti].d[o / 4] = d;
+                }
+            }
+            if (!nx || nx == cur) break;
+            cur = nx;
+        }
+        /* Anlik dump tetigi */
+        if (GetFileAttributesA("C:\\zula\\v0_snap.on") != INVALID_FILE_ATTRIBUTES) {
+            DeleteFileA("C:\\zula\\v0_snap.on");
+            snapN++;
+            if (snapN > 3) snapN = 3;
+            uint32_t hp = lread32((uintptr_t)(g_acknex_base + 0x251770 + 0x9B4), nullptr);
+            char p[128];
+            snprintf(p, sizeof(p), "C:\\zula\\v0_snap%d.txt", snapN);
+            v0_write_dump(p, hp, "LOCAL_player");
+            v0_log("[V0][SNAP%d] local ptr=0x%08X -> %s", snapN, hp, p);
+        }
+        return;
+    }
+    done = true;
+    lastDiff = GetTickCount64();
+    g_v0_cheat_lines = 0;
+
+    v0_log("=== V0 DOGRULAMA BASLA ===");
+    /* a) Export envanteri: 9 zorunlu + yardimci */
+    struct V0Exp { const char* name; };
+    static const V0Exp want[] = {
+        { "ent_next" }, { "vec_for_ent" }, { "vec_to_screen" },
+        { "ent_getvertex" }, { "ent_bones" }, { "ent_health" },
+        { "ent_frame" }, { "ent_animate" }, { "proc_local" },
+        { "vec_for_bone" }, { "vec_for_vertex" }, { "ent_vertices" },
+        { "ent_frames" }, { "ent_skins" }, { "ent_boneparent" }
+    };
+    for (int i = 0; i < (int)(sizeof(want) / sizeof(want[0])); i++) {
+        FARPROC fn = GetProcAddress(hm, want[i].name);
+        v0_log("[V0][EXPORT] %-16s %s rva=0x%06X", want[i].name,
+               fn ? "VAR" : "YOK",
+               fn ? (unsigned)((uintptr_t)fn - (uintptr_t)hm) : 0u);
+    }
+    v0_vec_to_screen_t vec_to_screen =
+        (v0_vec_to_screen_t)GetProcAddress(hm, "vec_to_screen");
+    v0_ent_fn_t f_bones  = (v0_ent_fn_t)GetProcAddress(hm, "ent_bones");
+    v0_ent_fn_t f_vtx    = (v0_ent_fn_t)GetProcAddress(hm, "ent_vertices");
+    v0_ent_fn_t f_frm    = (v0_ent_fn_t)GetProcAddress(hm, "ent_frames");
+    v0_ent_fn_t f_skn    = (v0_ent_fn_t)GetProcAddress(hm, "ent_skins");
+
+    uint64_t base = (uint64_t)(uintptr_t)hm;
+    uint64_t ev = base + 0x251770;
+    uint32_t heapMin = lread32((uintptr_t)(base + 0x273E84), nullptr);
+    uint32_t heapMax = lread32((uintptr_t)(base + 0x273E88), nullptr);
+    uint32_t head = lread32((uintptr_t)(base + 0x273E80), nullptr);
+    v0_log("[V0][HEAP] ev=0x%llX min=0x%X max=0x%X head=0x%X",
+           (unsigned long long)ev, heapMin, heapMax, head);
+
+    /* d) Yerel oyuncu: player(EV+0x9B4) / me(EV+0x928) / you(EV+0x92C) */
+    uint32_t plr = lread32((uintptr_t)(ev + 0x9B4), nullptr);
+    uint32_t me  = lread32((uintptr_t)(ev + 0x928), nullptr);
+    uint32_t you = lread32((uintptr_t)(ev + 0x92C), nullptr);
+    uint32_t cam = lread32((uintptr_t)(ev + 0x918), nullptr);
+    bool plrInHeap = plr >= heapMin && plr <= heapMax;
+    int plrInList = 0;
+    {
+        uint32_t c = head; int n = 0;
+        while (c >= heapMin && c <= heapMax && n < 900) {
+            if (c == plr) { plrInList = 1; break; }
+            n++;
+            uint32_t nx = lread32(c + 4, nullptr);
+            if (!nx || nx == c) break;
+            c = nx;
+        }
+    }
+    v0_log("[V0][LOCAL] player=0x%08X me=0x%08X you=0x%08X cam=0x%08X heap=%d listede=%d",
+           plr, me, you, cam, plrInHeap ? 1 : 0, plrInList);
+    if (plrInHeap) {
+        char nm[48] = { 0 };
+        uint32_t md = lread32(plr + E1_OFS_MODEL, nullptr);
+        if (md) e15_model_name(md, nm, sizeof(nm));
+        uint32_t hdr = lread32(plr, nullptr), fl = lread32(plr + E1_OFS_FLAGS, nullptr);
+        int32_t pos[3] = { 0,0,0 };
+        lread(plr + E1_OFS_POS, pos, 12);
+        v0_log("[V0][LOCAL] cls=%u flags=0x%X model=0x%X name=%s pos=(%d,%d,%d)",
+               hdr >> 24, fl, md, nm, pos[0], pos[1], pos[2]);
+        v0_write_dump("C:\\zula\\v0_local.txt", plr, nm);
+    }
+
+    /* b) Oyuncu modeli animasyon tipi */
+    v0_log("[V0][ANIM] ent_health/ent_frame YOK -> hp=offset taramasi, frame=ent_frames/ent_animate");
+    int boneEntities = 0, vertexEntities = 0, charSeen = 0;
+    {
+        uint32_t c = head; int n = 0;
+        while (c >= heapMin && c <= heapMax && n < 900 && charSeen < 12) {
+            n++;
+            bool okHdr = false;
+            uint32_t hdr = lread32(c, &okHdr);
+            if (!okHdr) break;
+            uint32_t nx = lread32(c + 4, nullptr);
+            uint32_t md = lread32(c + E1_OFS_MODEL, nullptr);
+            char nm[48] = { 0 };
+            if (md) e15_model_name(md, nm, sizeof(nm));
+            bool pl = (strstr(nm, "CHAR_") || strstr(nm, "FPS_"));
+            if (pl) {
+                charSeen++;
+                int nb0 = -1, nb64 = -1, nb60 = -1, nv = -1, nf = -1, ns = -1;
+                uint32_t p64 = lread32(c + 0x64, nullptr), p60 = lread32(c + 0x60, nullptr);
+                __try {
+                    if (f_bones) nb0 = f_bones((void*)(uintptr_t)c);
+                    if (f_bones && p64 >= heapMin && p64 <= heapMax)
+                        nb64 = f_bones((void*)(uintptr_t)p64);
+                    if (f_bones && p60 >= heapMin && p60 <= heapMax)
+                        nb60 = f_bones((void*)(uintptr_t)p60);
+                    if (f_vtx) nv = f_vtx((void*)(uintptr_t)c);
+                    if (f_frm) nf = f_frm((void*)(uintptr_t)c);
+                    if (f_skn) ns = f_skn((void*)(uintptr_t)c);
+                } __except (EXCEPTION_EXECUTE_HANDLER) {}
+                bool boneOk = (nb0 >= 2 && nb0 <= 512) ||
+                              (nb64 >= 2 && nb64 <= 512) ||
+                              (nb60 >= 2 && nb60 <= 512);
+                if (boneOk) boneEntities++; else vertexEntities++;
+                v0_log("[V0][MODEL] ptr=0x%08X cls=%u name=%s bones=(%d,%d,%d) vtx=%d frm=%d skn=%d -> %s",
+                       c, hdr >> 24, nm, nb0, nb64, nb60, nv, nf, ns,
+                       boneOk ? "SKELETAL" : "VERTEX");
+                if (charSeen <= 2) {
+                    char dp[128];
+                    snprintf(dp, sizeof(dp), "C:\\zula\\v0_entity%d.txt", charSeen);
+                    v0_write_dump(dp, c, nm);
+                }
+            }
+            if (!nx || nx == c) break;
+            c = nx;
+        }
+    }
+    v0_log("[V0][ANIM-KARAR] skeletal=%d vertex=%d -> %s",
+           boneEntities, vertexEntities,
+           (boneEntities == 0) ? "VERTEX ana yol, bone yedek" :
+           "SKELETAL ana yol, vertex yedek");
+
+    /* 3) Matris: EV+0xA14 pointer slotu */
+    uint32_t vpPtr = lread32((uintptr_t)(ev + 0xA14), nullptr);
+    float m[16] = { 0 };
+    bool mOk = vpPtr >= 0x10000 && lread(vpPtr, m, sizeof(m));
+    v0_log("[V0][MATVP] EV+0xA14 ptr=0x%08X ok=%d row0=(%.3f,%.3f,%.3f,%.3f) row3=(%.3f,%.3f,%.3f,%.3f)",
+           vpPtr, mOk ? 1 : 0, m[0], m[4], m[8], m[12], m[3], m[7], m[11], m[15]);
+
+    if (vec_to_screen && mOk) {
+        float vpX = 0.f, vpY = 0.f, vpW = 2560.f, vpH = 1440.f;
+        esp_e15_get_viewport(&vpX, &vpY, &vpW, &vpH);
+        float cm[16] = { 0 };
+        bool cmOk = e15_matrix(cm);
+        float camPos[3] = { 0, 0, 0 };
+        lread((uintptr_t)(base + 0x27FC6C), camPos, 12);
+        const float off[3][3] = { {0,0,100}, {100,0,100}, {0,100,100} };
+        for (int k = 0; k < 3; k++) {
+            float w[3] = { camPos[0] + off[k][0], camPos[1] + off[k][1], camPos[2] + off[k][2] };
+            ImVec2 man{};
+            bool okMan = e15_w2s(cm, w, vpX, vpY, vpW, vpH, man);
+            float v3[3] = { w[0], w[1], w[2] };
+            __try { vec_to_screen(v3); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+            float dx = v3[0] - man.x, dy = v3[1] - man.y;
+            v0_log("[V0][W2S] k=%d manOk=%d man=(%.1f,%.1f) vts=(%.1f,%.1f) diff=%.2fpx",
+                   k, okMan ? 1 : 0, man.x, man.y, v3[0], v3[1],
+                   sqrtf(dx * dx + dy * dy));
+        }
+        v0_log("[V0][W2S] cmOk=%d vp=(%.0f,%.0f,%.0f,%.0f)",
+               cmOk ? 1 : 0, vpX, vpY, vpW, vpH);
+    }
+    v0_log("=== V0 DOGRULAMA BITTI ===");
+}
+
 void esp_e15_frame(void)
 {
     LARGE_INTEGER q0{}, q1{}, freq{};
@@ -3379,6 +3832,7 @@ void esp_e15_frame(void)
 
     load_offsets_key();
     r2b_discovery();
+    esp_v0_verify();
 
     const bool devLost = g_dev_lost_skip;
     g_dev_lost_skip = false;
@@ -3469,7 +3923,26 @@ void esp_e15_frame(void)
     w4_node_gates();               /* W4: sentinel / yukseklik / sicrama */
     w1_hp_scan();                  /* W1: HP_OFS taramasi (2 kare sabit) */
     w3_score_update();             /* W3: puanli kimlik + ceset temizligi */
-    team_check_update();           /* TEAM CHECK: P1/P2/P3/P4 */
+    team_check_update();           /* TEAM CHECK: P1/P2/P3/P4 (tani) */
+    /* ON KOSUL + GUVEN SAYACI: yalnizca kanitlanmis teamOff ve yeterli guven
+       ile takim filtresi acilir; aksi halde guvenli mod (kapali). */
+    team_trust_update();
+    if (g_team_safe) {
+        static ULONGLONG s_lastUnres = 0;
+        ULONGLONG nowU = GetTickCount64();
+        if (!s_lastUnres || nowU - s_lastUnres > 5000) {
+            s_lastUnres = nowU;
+            v0_log("[V0][ON-KOSUL] team unresolved (teamOff=0x%X trust=%d) -> takim filtresi KAPALI",
+                   (unsigned)g_proven_team_off, g_team_trust);
+        }
+    } else {
+        static uint32_t s_loggedTeamOff = 0;
+        if (s_loggedTeamOff != g_tc_team_ofs) {
+            s_loggedTeamOff = g_tc_team_ofs;
+            v0_log("[V0][ON-KOSUL] team DOGRULANDI teamOff=0x%X own=%d player=0x%08X",
+                   (unsigned)g_tc_team_ofs, g_tc_own_team, g_tc_player_ptr);
+        }
+    }
     /* P6: kendi dusen sayisi (G1 mesafe+ptr + self). Cizimde ekstra D4 de sayilir. */
     g_p6_self_dusen = g_self_n + g_g1_dusen_mesafe + g_g1_dusen_ptr;
     if (yLog) z5_dump();
@@ -3819,46 +4292,43 @@ void esp_e15_frame(void)
                     continue;
                 }
 
-                /* TEAM CHECK (P2): alan/model/kapali. D5: gecersizse cizim devam, unk isaret. */
+                /* TEAM: yalnizca kanitlanmis teamOff + guven sayaci ile
+                   takim/dusman ayrimi yapilir. Isim/clan/skin/rangdan
+                   cikarsama YOK; kanit yoksa tum hedefler notr (unk) cizilir. */
                 int kind = E15_UNK;
-                bool kindKnown = false;
-                if (g_tc_source == 1 && g_tc_team_ofs) {
+                const bool teamProven = (!g_team_safe && g_proven_team_off &&
+                                         g_tc_team_ofs == g_proven_team_off);
+                if (teamProven) {
                     int tv = 0;
-                    /* tv==0 gecerli bir takim degeri olabilir (boolean takim);
-                       okuma basarisi yeterlidir, sifir "okunamadi" sayilmaz. */
+                    /* tv==0 gecerli bir takim degeri olabilir; okuma basarisi yeter. */
                     if (tc_read_node_team(e, &tv)) {
                         const bool sameTeam = (tv == g_tc_own_team);
                         if (!g_tc_invert)
                             kind = sameTeam ? E15_TEAM : E15_ENEMY;
                         else
                             kind = sameTeam ? E15_ENEMY : E15_TEAM;
-                        kindKnown = true;
                         g_p3_read_ok++;
                     } else {
-                        g_p3_read_bad++;   /* kilitli alan okunamadi -> izle */
+                        g_p3_read_bad++;
                     }
-                } else if (g_tc_source == 2 && g_tc_prefix[0] && e.name[0]) {
-                    const size_t pl = strlen(g_tc_prefix);
-                    const bool same = (pl > 0 && strncmp(e.name, g_tc_prefix, pl) == 0);
-                    kind = same ? E15_TEAM : E15_ENEMY;
-                    kindKnown = true;
                 }
-                /* D5: kontrol kapali/gecersiz -> unk, cizim devam */
-                if (!kindKnown) kind = E15_UNK;
 
-                const bool noFilt = cfg.noFilterDraw;
-                if (kind == E15_ENEMY) {
-                    g_e15_stat_enemy++;
-                    if (!noFilt && !cfg.filtEnemy) { g_e15_stat_filt_enemy++; g_diag_enemyskip++; continue; }
-                } else if (kind == E15_TEAM) {
-                    g_e15_stat_team++;
-                    /* P5/D1: varsayilan kapali -> kendi takim cizilmez. Aciksa ciz. */
-                    const bool showTeam = cfg.showOwnTeam || cfg.filtTeam;
-                    if (!noFilt && !showTeam) { g_e15_stat_filt_team++; g_diag_teamskip++; continue; }
-                } else {
-                    g_e15_stat_unk++;
-                    /* P5: belirsizleri gizle (varsayilan kapali) */
-                    if (!noFilt && cfg.hideUnknown) { g_e15_stat_filt_enemy++; continue; }
+                /* teamMode: 0=hepsi, 1=sadece dusman (varsayilan), 2=sadece takim.
+                   cozulmemis durumda filtre kapali, Yanlis renk basilmaz. */
+                int tm = cfg.teamMode;
+                if (tm < 0 || tm > 2) tm = 1;
+                if (kind == E15_ENEMY) g_e15_stat_enemy++;
+                else if (kind == E15_TEAM) g_e15_stat_team++;
+                else g_e15_stat_unk++;
+                if (teamProven) {
+                    if (tm == 1 && kind != E15_ENEMY) {
+                        if (kind == E15_TEAM) { g_e15_stat_filt_team++; g_diag_teamskip++; }
+                        continue;
+                    }
+                    if (tm == 2 && kind != E15_TEAM) {
+                        if (kind == E15_ENEMY) { g_e15_stat_filt_enemy++; g_diag_enemyskip++; }
+                        continue;
+                    }
                 }
                 if ((e.flags & E15_VIS_BIT) == 0) g_e15_stat_noviz++;
                 drawableN++;
@@ -3900,6 +4370,13 @@ void esp_e15_frame(void)
                 const float h = it.h;
                 const ImU32 colFill = e15_rgba(boxRgb, (int)(255.f * E15_FILL_ALPHA + 0.5f));
 
+                /* cozulmemis takim: notr renk zorunlu (yanlis kirmizi/yesil yok) */
+                if (!teamProven) {
+                    boxRgb[0] = nameRgb[0] = snapRgb[0] = kindRgb[0];
+                    boxRgb[1] = nameRgb[1] = snapRgb[1] = kindRgb[1];
+                    boxRgb[2] = nameRgb[2] = snapRgb[2] = kindRgb[2];
+                }
+
                 const bool rawVis = ((e.flags & E15_VIS_BIT) != 0);
                 const bool behind = (!rawVis && cfg.behindWall);
                 int alpha = 255;
@@ -3932,6 +4409,8 @@ void esp_e15_frame(void)
                         if (g_e15_stat_namew <= 0.f) g_e15_stat_namew = ts.x;
                         g_e15_stat_font = cfg.fontScale;
                     }
+                    team_debug_draw(dl, e, cx + 2.f * us, t, us, fscale,
+                                    IM_COL32(0xED, 0xED, 0xEE, 255));
                     e4Cizilen++;
                     continue;
                 }
@@ -4005,11 +4484,17 @@ void esp_e15_frame(void)
                    kol ve bacak. Kemik matrisi okumaz; kutu geometrisi + sabit
                    oranlarla cizilir. Renk cfg.colSkel. */
                 if (cfg.skeleton) {
-                    const int skRgb[3] = {
+                    int skRgb[3] = {
                         (int)(cfg.colSkel[0] * 255.f + 0.5f),
                         (int)(cfg.colSkel[1] * 255.f + 0.5f),
                         (int)(cfg.colSkel[2] * 255.f + 0.5f)
                     };
+                    /* cozulmemis takim: iskelet de notr renkte */
+                    if (!teamProven) {
+                        skRgb[0] = kindRgb[0];
+                        skRgb[1] = kindRgb[1];
+                        skRgb[2] = kindRgb[2];
+                    }
                     const ImU32 skCol = e15_rgba(skRgb, alpha);
                     const float skTh = 2.0f * us;
                     /* GERCEK kemik takibi: oyuncunun kendi kemik hiyerarsisi
@@ -4131,6 +4616,9 @@ void esp_e15_frame(void)
                     e15_text(dl, base, { cx - ws.x * 0.5f, labelBottom + 2.f * us }, colName, wb);
                     g_e15_stat_weapon++;
                 }
+
+                team_debug_draw(dl, e, r, t, us, fscale,
+                                IM_COL32(0xED, 0xED, 0xEE, alpha));
 
                 /* K3: kutu ustune yuvarlak avatar. Boyut, kutu yuksekligine
                    (h) ORANTILI -> mesafeyle tutarli kalir, kutudan kopmaz.
@@ -4287,8 +4775,9 @@ void esp_e15_frame(void)
 
         if (cfg.fpsHud) {
             char hb[96];
-            snprintf(hb, sizeof(hb), "FPS %.0f  %.2f ms  takim=%d",
-                     ImGui::GetIO().Framerate, g_e15_last_ms, g_e15_stat_filt_team);
+            snprintf(hb, sizeof(hb), "FPS %.0f  %.2f ms  takim=%d%s",
+                     ImGui::GetIO().Framerate, g_e15_last_ms, g_e15_stat_filt_team,
+                     g_team_safe ? "  team unresolved" : "");
             const ImVec2 ts = e15_text_size(11.f, hb);
             const float hx = vpX + 12.f * us, hy = vpY + 12.f * us;
             dl->AddRectFilled({ hx - 6.f * us, hy - 3.f * us },
@@ -4321,7 +4810,7 @@ void esp_e15_frame(void)
     g_p3_cizilen = g_p3_draw_farkli;
     g_p3_beklenen = g_p2_farkli;
     g_p3_ters_streak = 0;
-    if (g_tc_source == 1 && g_tc_team_ofs && !cfg.noFilterDraw) {
+    if (!g_team_safe && g_proven_team_off && g_tc_team_ofs == g_proven_team_off) {
         if (g_p3_read_ok == 0 && g_p3_read_bad > 0) {
             g_p3_tutar_streak++;
             if (g_p3_tutar_streak >= P3_TUTAR_FRAMES) {

@@ -802,12 +802,92 @@ void cfg_save();
    Daha once goreli "zula.cfg" + binary dump idi - README ile uyusmuyordu. */
 static const char* CFG_PATH = "C:\\zula\\cheat.ini";
 
+/* ================= tek seferlik teamOnly -> teamMode migasyonu =================
+   ASCII-only: teamMode varsa teamOnly yok sayilir + satir silinir.
+   teamMode yok + teamOnly varsa: teamOnly=1 -> teamMode=2, teamOnly=0 -> 0.
+   Yazim oncesi cheat.ini.bak alinir; migrated=1 ile kilitlenir. */
+static void cfg_migrate_team(void)
+{
+    std::ifstream in(CFG_PATH);
+    if (!in) { cfg.teamMode = 1; return; }
+    std::vector<std::string> lines;
+    std::string line;
+    bool hasMode = false, hasOnly = false, hasMig = false;
+    int onlyVal = 0, modeVal = 1;
+    while (std::getline(in, line)) {
+        while (!line.empty() && line.back() == '\r') line.pop_back();
+        size_t eq = line.find('=');
+        if (eq != std::string::npos) {
+            const std::string k = line.substr(0, eq);
+            const std::string v = line.substr(eq + 1);
+            if (k == "teamMode") {
+                hasMode = true;
+                std::istringstream is(v);
+                is >> modeVal;
+            } else if (k == "teamOnly") {
+                hasOnly = true;
+                int t = 0; std::istringstream is(v); is >> t;
+                onlyVal = (t != 0) ? 1 : 0;
+            } else if (k == "migrated") {
+                int m = 0; std::istringstream is(v); is >> m;
+                hasMig = (m == 1);
+            }
+        }
+        lines.push_back(line);
+    }
+    in.close();
+
+    int newMode = cfg.teamMode;
+    bool needWrite = false;
+    if (hasMode) {
+        newMode = (modeVal >= 0 && modeVal <= 2) ? modeVal : 1;
+        if (hasOnly || !hasMig) needWrite = true;
+    } else if (hasOnly) {
+        newMode = onlyVal ? 2 : 0;
+        needWrite = true;
+    } else {
+        newMode = 1;
+        needWrite = true;
+    }
+    cfg.teamMode = newMode;
+    if (!needWrite) return;
+
+    /* Yazim oncesi yedek: orijinal cheat.ini birebir kopyalanir. */
+    {
+        std::ifstream src(CFG_PATH, std::ios::binary);
+        std::ofstream bak("C:\\zula\\cheat.ini.bak", std::ios::binary | std::ios::trunc);
+        if (src && bak) bak << src.rdbuf();
+    }
+
+    std::ofstream out(CFG_PATH, std::ios::trunc);
+    if (!out) return;
+    bool wroteMode = false;
+    for (size_t i = 0; i < lines.size(); i++) {
+        const std::string& l = lines[i];
+        if (l.compare(0, 9, "teamOnly=") == 0 || l.compare(0, 9, "migrated=") == 0) continue;
+        out << l << "\n";
+        if (!wroteMode && l.compare(0, 4, "esp=") == 0) {
+            out << "teamMode=" << newMode << "\n";
+            wroteMode = true;
+        }
+    }
+    if (!wroteMode) out << "teamMode=" << newMode << "\n";
+    out << "migrated=1\n";
+    out.close();
+
+    if (hasOnly) Note("cfg migrated teamOnly=%d -> teamMode=%d", onlyVal, newMode);
+}
+
 void cfg_save()
 {
     std::ofstream f(CFG_PATH, std::ios::trunc);
     if (!f) return;
+    int tm = cfg.teamMode;
+    if (tm < 0 || tm > 2) tm = 1;
     f << "esp="      << (cfg.esp      ? 1 : 0) << "\n"
-      << "teamOnly=" << (cfg.teamOnly ? 1 : 0) << "\n"
+      << "teamMode=" << tm << "\n"
+      << "teamDebug=" << (cfg.teamDebug ? 1 : 0) << "\n"
+      << "migrated=1\n"
       << "aim="      << (cfg.aim      ? 1 : 0) << "\n"
       << "noRecoil=" << (cfg.noRecoil ? 1 : 0) << "\n"
       << "ammo="     << (cfg.ammo     ? 1 : 0) << "\n"
@@ -851,6 +931,7 @@ void cfg_save()
 
 void cfg_load()
 {
+    cfg_migrate_team();   /* tek seferlik kilidi migration icinde tutar */
     std::ifstream f(CFG_PATH);
     if (!f) return;
     std::string line;
@@ -863,7 +944,8 @@ void cfg_load()
         int t = 0;
         /* bool anahtarlar: tamlama == 1 olan her sey bool olarak okunur */
         if      (k == "esp")       { is >> t; cfg.esp = (t != 0); }
-        else if (k == "teamOnly")  { is >> t; cfg.teamOnly = (t != 0); }
+        else if (k == "teamOnly")  { /* legacy: migration sonrasi yok sayilir */ }
+        else if (k == "teamDebug") { is >> t; cfg.teamDebug = (t != 0); }
         else if (k == "aim")       { is >> t; cfg.aim = (t != 0); }
         else if (k == "noRecoil")  { is >> t; cfg.noRecoil = (t != 0); }
         else if (k == "ammo")      { is >> t; cfg.ammo = (t != 0); }
@@ -884,6 +966,7 @@ void cfg_load()
         else if (k == "posMem")    { is >> t; cfg.posMem = (t != 0); }
         /* wmOn yok sayilir (eski cfg uyumu - alan silindi) */
         /* sayisal anahtarlar */
+        else if (k == "teamMode")  { is >> cfg.teamMode; }
         else if (k == "fov")       { is >> cfg.fov; }
         else if (k == "speedVal")  { is >> cfg.speedVal; }
         else if (k == "espDist")   { is >> cfg.espDist; }
@@ -901,6 +984,7 @@ void cfg_load()
         else if (k == "mx")        { is >> cfg.mx; }
         else if (k == "my")        { is >> cfg.my; }
     }
+    if (cfg.teamMode < 0 || cfg.teamMode > 2) cfg.teamMode = 1;
     if (cfg.menuKey <= 0 || cfg.menuKey > 0xFE) cfg.menuKey = VK_INSERT;
     if (cfg.aimKey  <= 0 || cfg.aimKey  > 0xFE) cfg.aimKey = VK_RBUTTON;
 }

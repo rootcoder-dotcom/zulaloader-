@@ -169,7 +169,9 @@ void ui_cfg_save()
 {
     std::ofstream f(UI_CFG_PATH, std::ios::trunc);
     if (!f) return;
-    f << "fill=" << bi(cfg.fill) << "\n"
+    f << "teamMode=" << cfg.teamMode << "\n"
+      << "teamDebug=" << bi(cfg.teamDebug) << "\n"
+      << "fill=" << bi(cfg.fill) << "\n"
       << "chamfer=" << bi(cfg.chamfer) << "\n"
       << "snapPos=" << cfg.snapPos << "\n"
       << "weaponName=" << bi(cfg.weaponName) << "\n"
@@ -257,7 +259,9 @@ void ui_cfg_load()
         std::string v = line.substr(eq + 1);
         std::istringstream is(v);
         int t = 0;
-        if (k == "fill") { is >> t; cfg.fill = (t != 0); }
+        if (k == "teamMode") { is >> cfg.teamMode; if (cfg.teamMode < 0 || cfg.teamMode > 2) cfg.teamMode = 1; }
+        else if (k == "teamDebug") { is >> t; cfg.teamDebug = (t != 0); }
+        else if (k == "fill") { is >> t; cfg.fill = (t != 0); }
         else if (k == "chamfer") { is >> t; cfg.chamfer = (t != 0); }
         else if (k == "snapPos") { is >> cfg.snapPos; }
         else if (k == "weaponName") { is >> t; cfg.weaponName = (t != 0); }

@@ -273,6 +273,8 @@ static void audit_build(void)
     ad_bool("t_dist", "toggle", &cfg.dist);
     ad_bool("t_hp", "toggle", &cfg.hpBar);
     ad_bool("t_weapon", "toggle", &cfg.weaponName);
+    ad_int("seg_teammode", "segment", &cfg.teamMode, 0, 2);
+    ad_bool("t_teamdebug", "toggle", &cfg.teamDebug);
     ad_bool("t_enemy", "toggle", &cfg.filtEnemy);
     ad_bool("t_team", "toggle", &cfg.filtTeam);
     ad_bool("t_showown", "toggle", &cfg.showOwnTeam);
@@ -632,9 +634,18 @@ static float page_visual(float x, float y, float w)
     }
 
     {
-        const float h = card_h_rows(10);
+        const float h = card_h_rows(12);
         card_begin("filt", L("Filtreler", "Filters"), L("Cizim katmani suzgeci", "Draw layer filter"),
                    IC_TARGET, c.x[0], c.y[0], c.w, h);
+        static const char* tmTr[3] = { "Hepsi", "Sadece dusman", "Sadece takim" };
+        static const char* tmEn[3] = { "All", "Enemy only", "Team only" };
+        if (mark(combo("seg_teammode", L("Takim filtresi", "Team filter"), &cfg.teamMode,
+                       cfg.lang ? (const char* const*)tmEn : (const char* const*)tmTr, 3,
+                       L("0=hepsi / 1=dusman / 2=takim", "0=all / 1=enemy / 2=team")))) {
+            cfg_save(); ui_cfg_save();   /* aninda uygulanir + kaydedilir */
+        }
+        mark(toggle("t_teamdebug", L("T=<deger> etiketi", "T=<value> label"), &cfg.teamDebug,
+                    L("Kutu yaninda ham takim degeri", "Raw team value next to box")));
         mark(toggle("t_enemy", L("Dusman", "Enemy"), &cfg.filtEnemy));
         mark(toggle("t_team", L("Takim arkadaslari", "Teammates"), &cfg.filtTeam,
                     L("Kapali: gizle / Acik: yesil ciz", "Off: hide / On: draw green")));

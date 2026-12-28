@@ -21,7 +21,9 @@ struct Offs {
 struct Cfg {
     /* --- temel / eski anahtarlar (cheat.cpp cfg_save/load bunlari korur) --- */
     bool esp = false;              /* VISUAL ana anahtar: varsayilan KAPALI */
-    bool teamOnly = false;
+    bool teamOnly = false;         /* legacy: tek seferlik teamMode migasyonu */
+    int  teamMode = 1;             /* 0=all, 1=enemy only (default), 2=team only */
+    bool teamDebug = false;        /* draw T=<value> next to box */
     bool aim = false;              /* AIM ana anahtar: varsayilan KAPALI */
     bool noRecoil = false, ammo = false, speed = false;
     float fov = 8.f, speedVal = 2.5f;

@@ -1773,7 +1773,6 @@ static int  g_nade_warn = 0;        /* bu karede verilen bomba uyarisi sayisi */
 /* E-ESP1 renkleri (N) artik cfg.colEnemy/colTeamC/colUnkC'den okunur;
    menuden degistirilebilir. Varsayilanlar #D9614F / #7FB98A / #9A9AA0. */
 static const uint32_t E15_TEAM_BIT = 0x100u;   /* +0x34: eski aday (kullanilmiyor) */
-static const uint32_t E15_VIS_BIT  = 0x100u;   /* F: gorunurluk biti ayri (actor=0x200) */
 
 enum E15Kind { E15_UNK = 0, E15_ENEMY = 1, E15_TEAM = 2 };
 
@@ -1820,6 +1819,12 @@ static bool e15_hp_read(const Ent& e, int32_t* out)
     *out = v;
     return true;
 }
+
+/* esp_vis ileri bildirimi: aim_tick de ESP ile ayni tek yolu kullanir. */
+enum esp_vis_t { ESP_HIDDEN = 0, ESP_VISIBLE = 1, ESP_THROUGH_WALL = 2 };
+static int       g_vis_last_kind = E15_UNK;  /* son esp_vis_raw/esp_vis takim sinifi */
+static esp_vis_t esp_vis_raw(const Ent& e);
+static void      esp_vis_new_frame(void);
 
 /* ================= TEAM CHECK =================
    P1: player (EV+0x9B4) dogrulama (null/heap/actor/model). Gecmezse
@@ -3303,6 +3308,12 @@ static void aim_tick(bool matOk, float vpX, float vpY, float vpW, float vpH)
     for (int i = 0; i < g_nE; i++) {
         if (!g_aday[i]) continue;
         const Ent& e = g_e[i];
+        /* AIM ayrimi: yalnizca kanitli DUSMAN + VISIBLE/THROUGH_WALL + olu degil.
+           cfg.teamMode ve cfg.wall'dan bagimsiz; FOV aim_eval_point ile. */
+        const esp_vis_t v = esp_vis_raw(e);
+        const int kind = g_vis_last_kind;
+        if (v == ESP_HIDDEN || kind != E15_ENEMY) continue;
+        if (cfg.aimVis && v != ESP_VISIBLE) continue;
         float p[3], d = 0.f, ang = 0.f;
         bool okFov = aim_eval_point(e, g_cam_pos, fwd, cfg.aimPoint,
                                     maxDistU, fovRad, p, &d, &ang);
@@ -3614,9 +3625,6 @@ typedef float (__cdecl *e15_ctrace_t)(const float from[3], const float to[3], fl
 static e15_ctrace_t g_ctrace_fn = nullptr;
 static bool         g_ctrace_ok = false;
 
-enum esp_vis_t { ESP_HIDDEN = 0, ESP_VISIBLE = 1, ESP_THROUGH_WALL = 2 };
-static int g_vis_last_kind = E15_UNK;   /* gecici: tek karelik esp_vis sonucu */
-
 static bool esp_ctrace_resolve(void)
 {
     static bool tried = false;
@@ -3704,30 +3712,117 @@ static bool esp_trace_open(const float from[3], const float to[3], uint32_t entP
     return (r >= len * stop * 0.995f);
 }
 
+/* Kare bazi, PTR anahtarli esp_vis onbelleği (indeks anahtarli state YASAK).
+   aim_tick + ESP cizimi + aim onizlemesi ayni karede tek trace yapar. */
+struct VisCacheEntry { uint32_t ptr; uint32_t frame; esp_vis_t vis; int kind; };
+static VisCacheEntry g_visCache[128];
+static uint32_t       g_visFrame = 1;
+static void esp_vis_new_frame(void)
+{
+    g_visFrame++;
+    if (!g_visFrame) g_visFrame = 1;
+}
+static bool vis_cache_get(uint32_t ptr, esp_vis_t* vis, int* kind)
+{
+    if (!ptr) return false;
+    for (int i = 0; i < 128; i++) {
+        const VisCacheEntry& c = g_visCache[i];
+        if (c.ptr == ptr && c.frame == g_visFrame) {
+            *vis = c.vis; *kind = c.kind;
+            return true;
+        }
+    }
+    return false;
+}
+static void vis_cache_set(uint32_t ptr, esp_vis_t vis, int kind)
+{
+    if (!ptr) return;
+    for (int i = 0; i < 128; i++) {
+        VisCacheEntry& c = g_visCache[i];
+        if (c.ptr == ptr && c.frame == g_visFrame) {
+            c.vis = vis; c.kind = kind;
+            return;
+        }
+    }
+    static int rr = 0;
+    VisCacheEntry& c = g_visCache[rr++ & 127];
+    c.ptr = ptr; c.frame = g_visFrame; c.vis = vis; c.kind = kind;
+}
+
+/* Ham carar: self -> sinif -> olu -> takim cin -> c_trace.
+   cfg.teamMode ve cfg.wall=0'yi UYGULAMAZ (aimbot ESP'den bagimsiz). */
+static esp_vis_t esp_vis_raw(const Ent& e)
+{
+    const uint32_t ptr = (uint32_t)e.ptr;
+    esp_vis_t vis = ESP_HIDDEN;
+    int kind = E15_UNK;
+    if (vis_cache_get(ptr, &vis, &kind)) {
+        g_vis_last_kind = kind;
+        return vis;
+    }
+    vis = ESP_HIDDEN;
+    kind = E15_UNK;
+
+    if (!esp_is_self(e)) {
+        /* sinif bayti: +0x00 ilk dword >> 24 == 0x04 / 0x05 */
+        const uint32_t hdr = lread32((uintptr_t)e.ptr, nullptr);
+        const uint32_t cls = hdr >> 24;
+        if (cls == 0x04u || cls == 0x05u) {
+            /* olu: hp<=0 veya deadOff!=0 veya 2 kare ust uste sifir can */
+            int32_t hp = 0;
+            const bool hpRead = e15_hp_raw(e, &hp);
+            bool deadNow = (hpRead && hp <= 0);
+            if (g_esp_dead_off) {
+                uint32_t dv = lread32((uintptr_t)e.ptr + g_esp_dead_off, nullptr);
+                if (dv != 0) deadNow = true;
+            }
+            if (!deadNow && esp_dead_streak((uint32_t)e.ptr, deadNow) < 2) {
+                kind = esp_team_kind(e);
+                /* c_trace: kamera -> gogus / bas / ayak; 2/3 acik = VISIBLE */
+                if (esp_ctrace_resolve() && g_cam_ok) {
+                    float bnd[6] = { 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+                    const bool haveBounds = e15_bounds_read(e, bnd, nullptr);
+                    float zBot, zTop;
+                    if (haveBounds && isfinite(bnd[2]) && isfinite(bnd[5]) && bnd[5] > bnd[2]) {
+                        zBot = bnd[2]; zTop = bnd[5];
+                    } else {
+                        float g2H = cfg.boxAuto ? g_g2_h_est : cfg.boxH;
+                        if (!isfinite(g2H) || g2H < 40.f) g2H = 210.f;
+                        if (g2H > 400.f) g2H = 400.f;
+                        zBot = e.p[1] + E15_BODY_TOP - g2H;
+                        zTop = e.p[1] + E15_BODY_TOP;
+                    }
+                    const float chestZ = zBot + (zTop - zBot) * 0.62f;
+                    /* ESP (X, Y_up, Z_horiz) -> motor VECTOR (X, Z_horiz, Y_up) */
+                    const float pts[3][3] = {
+                        { e.p[0], e.p[2], chestZ },
+                        { e.p[0], e.p[2], zTop },
+                        { e.p[0], e.p[2], zBot }
+                    };
+                    int openN = 0;
+                    for (int k = 0; k < 3; k++)
+                        if (esp_trace_open(g_cam_pos, pts[k], ptr)) openN++;
+                    if (openN >= 2) vis = ESP_VISIBLE;
+                    else {
+                        vis = ESP_THROUGH_WALL;
+                        g_e15_stat_visfade++;
+                    }
+                }
+            }
+        }
+    }
+    vis_cache_set(ptr, vis, kind);
+    g_vis_last_kind = kind;
+    return vis;
+}
+
+/* ESP cizim yolu: takim filtresi + wall=0 gizleme raw sonucunun ustunde. */
 static esp_vis_t esp_vis(const Ent& e)
 {
-    g_vis_last_kind = E15_UNK;
-    if (esp_is_self(e)) return ESP_HIDDEN;
-
-    /* sinif bayti: +0x00 ilk dword >> 24 == 0x04 / 0x05 */
-    const uint32_t hdr = lread32((uintptr_t)e.ptr, nullptr);
-    const uint32_t cls = hdr >> 24;
-    if (cls != 0x04u && cls != 0x05u) return ESP_HIDDEN;
-
-    /* olu: hp<=0 veya deadOff!=0 veya 2 kare ust uste sifir can */
-    int32_t hp = 0;
-    const bool hpRead = e15_hp_raw(e, &hp);
-    bool deadNow = (hpRead && hp <= 0);
-    if (g_esp_dead_off) {
-        uint32_t dv = lread32((uintptr_t)e.ptr + g_esp_dead_off, nullptr);
-        if (dv != 0) deadNow = true;
-    }
-    if (deadNow || esp_dead_streak((uint32_t)e.ptr, deadNow) >= 2)
-        return ESP_HIDDEN;
-
-    /* takim filtresi: yalnizca kanitli offset + trust; trace'ten ONCE */
-    const int kind = esp_team_kind(e);
-    g_vis_last_kind = kind;
+    const esp_vis_t v = esp_vis_raw(e);
+    const int kind = g_vis_last_kind;
+    if (v == ESP_HIDDEN) return ESP_HIDDEN;
+    if (v == ESP_THROUGH_WALL && cfg.wall == 0) return ESP_HIDDEN;
     const bool teamProven = (!g_team_safe && g_proven_team_off &&
                              g_tc_team_ofs == g_proven_team_off);
     if (teamProven) {
@@ -3736,36 +3831,8 @@ static esp_vis_t esp_vis(const Ent& e)
         if (tm == 1 && kind != E15_ENEMY) return ESP_HIDDEN;
         if (tm == 2 && kind != E15_TEAM)  return ESP_HIDDEN;
     }
-
-    /* c_trace: kamera -> gogus / bas / ayak; 2/3 acik = VISIBLE */
-    if (!esp_ctrace_resolve()) return ESP_HIDDEN;
-    if (!g_cam_ok) return ESP_HIDDEN;
-
-    float bnd[6] = { 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
-    const bool haveBounds = e15_bounds_read(e, bnd, nullptr);
-    float zBot, zTop;
-    if (haveBounds && isfinite(bnd[2]) && isfinite(bnd[5]) && bnd[5] > bnd[2]) {
-        zBot = bnd[2]; zTop = bnd[5];
-    } else {
-        float g2H = cfg.boxAuto ? g_g2_h_est : cfg.boxH;
-        if (!isfinite(g2H) || g2H < 40.f) g2H = 210.f;
-        if (g2H > 400.f) g2H = 400.f;
-        zBot = e.p[1] + E15_BODY_TOP - g2H;
-        zTop = e.p[1] + E15_BODY_TOP;
-    }
-    const float chestZ = zBot + (zTop - zBot) * 0.62f;
-    /* ESP (X, Y_up, Z_horiz) -> motor VECTOR (X, Z_horiz, Y_up) */
-    const float pts[3][3] = {
-        { e.p[0], e.p[2], chestZ },
-        { e.p[0], e.p[2], zTop },
-        { e.p[0], e.p[2], zBot }
-    };
-    int openN = 0;
-    for (int k = 0; k < 3; k++)
-        if (esp_trace_open(g_cam_pos, pts[k], (uint32_t)e.ptr)) openN++;
-    if (openN >= 2) return ESP_VISIBLE;
-    g_e15_stat_visfade++;
-    return (cfg.wall == 0) ? ESP_HIDDEN : ESP_THROUGH_WALL;
+    g_vis_last_kind = kind;
+    return v;
 }
 
 /* wallColorA: BGR hex (varsayilan FF00FF -> magenta). */
@@ -4056,6 +4123,8 @@ void esp_e15_frame(void)
         g_m2_aday = 0; g_m2_gecen = 0; g_m2_cizilen = 0; g_m2_neden = "kapi";
         return;
     }
+
+    esp_vis_new_frame();   /* PTR+frame anahtarli tek yol onbelleği */
 
     const bool yLog = y_log_due();
     float vpX = 0.f, vpY = 0.f, vpW = 2560.f, vpH = 1440.f;
@@ -4870,7 +4939,12 @@ void esp_e15_frame(void)
                 const DrawItem& it = items[k];
                 const Ent& e = g_e[it.idx];
                 if (it.dist > maxDistU) continue;
-                if (cfg.aimVis && ((e.flags & E15_VIS_BIT) == 0)) continue;
+                /* aim onizlemesi de yalnizca kanitli dusman + gorunur/duvararkasi;
+                   teamMode ve wall'dan bagimsiz (ayni esp_vis_raw onbellegi). */
+                const esp_vis_t v = esp_vis_raw(e);
+                const int kind = g_vis_last_kind;
+                if (v == ESP_HIDDEN || kind != E15_ENEMY) continue;
+                if (cfg.aimVis && v != ESP_VISIBLE) continue;
                 const float cx = (it.top.x + it.bot.x) * 0.5f;
                 const float cy = (it.topY + it.botY) * 0.5f;
                 const float ddx = cx - center.x, ddy = cy - center.y;

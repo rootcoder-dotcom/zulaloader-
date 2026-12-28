@@ -1867,6 +1867,7 @@ static int      g_team_trust      = 0;
 static int      g_team_safe       = 1;    /* 1 = guvenli mod (filtre kapali) */
 static int32_t  g_team_own_val    = -1;
 static bool     g_team_ini_read   = false;
+static uint32_t g_esp_dead_off    = 0;    /* offsets.ini deadOff= (opsiyonel) */
 #define TEAM_TRUST_MAX 10
 #define TEAM_TRUST_ON  3
 static void v0_log(const char* fmt, ...);
@@ -2393,6 +2394,9 @@ static void team_proven_load(void)
         } else if (!strcmp(k, "teamWidth")) {
             unsigned long w = strtoul(v, NULL, 0);
             g_proven_team_w = (w == 2 || w == 4) ? (int)w : 1;
+        } else if (!strcmp(k, "deadOff")) {
+            unsigned long d = strtoul(v, NULL, 0);
+            g_esp_dead_off = (d > 0 && d < 0x2000u) ? (uint32_t)d : 0;
         }
     }
     fclose(f);
@@ -3600,6 +3604,185 @@ static void v0_write_dump(const char* path, uint32_t ep, const char* name)
     fclose(f);
 }
 
+/* ================= esp_vis: TEK GORUNURLUK YOLU =================
+   esp_vis_t esp_vis(const Ent& e) -> HIDDEN | VISIBLE | THROUGH_WALL
+   Sira: self -> sinif 0x04/0x05 disi -> olu -> takim filtresi ->
+   c_trace kamera->gogus/bas/ayak (2/3 acik = VISIBLE, else THROUGH_WALL;
+   wall=0 ise HIDDEN). Kutu/iskelet/isim/hp/mesafe HEPSI bu sonucu kullanir;
+   ayri trace YOK. Tum yorumlar ASCII-only. */
+typedef float (__cdecl *e15_ctrace_t)(const float from[3], const float to[3], float mode);
+static e15_ctrace_t g_ctrace_fn = nullptr;
+static bool         g_ctrace_ok = false;
+
+enum esp_vis_t { ESP_HIDDEN = 0, ESP_VISIBLE = 1, ESP_THROUGH_WALL = 2 };
+static int g_vis_last_kind = E15_UNK;   /* gecici: tek karelik esp_vis sonucu */
+
+static bool esp_ctrace_resolve(void)
+{
+    static bool tried = false;
+    if (tried) return g_ctrace_ok;
+    tried = true;
+    HMODULE hm = GetModuleHandleA("acknex.dll");
+    if (!hm) return false;
+    FARPROC byName = GetProcAddress(hm, "c_trace");
+    FARPROC byOrd  = GetProcAddress(hm, (LPCSTR)66);
+    const unsigned rva = byName ? (unsigned)((uintptr_t)byName - (uintptr_t)hm) : 0u;
+    g_ctrace_ok = (byName != nullptr && byOrd == byName && rva == 0x0A8920u);
+    g_ctrace_fn = g_ctrace_ok ? (e15_ctrace_t)byName : nullptr;
+    v0_log("[V0][EXPORT] c_trace %s ord=66 rva=0x%06X",
+           g_ctrace_ok ? "VAR" : "YOK", rva);
+    return g_ctrace_ok;
+}
+
+static bool esp_is_self(const Ent& e)
+{
+    if (!e.ptr) return true;
+    if ((g_g1_cam_ptr && e.ptr == (uint64_t)g_g1_cam_ptr) ||
+        (g_g1_me_ptr  && e.ptr == (uint64_t)g_g1_me_ptr)  ||
+        (g_g1_plr_ptr && e.ptr == (uint64_t)g_g1_plr_ptr) ||
+        (g_tc_player_ptr && e.ptr == (uint64_t)g_tc_player_ptr)) return true;
+    if (g_cam_ok && e.hasCamDist && isfinite(e.camDist) &&
+        e.camDist < G1_CAM_DIST) return true;
+    return false;
+}
+
+/* S3-S4: 2 kare ust uste olu (hp==0 / deadOff) -> ceset. Anahtar PTR'dir
+   (indeks anahtarli state YASAK). */
+struct EspDeadTrack { uint32_t ptr; int streak; ULONGLONG last; };
+static EspDeadTrack g_deadTrk[128];
+static int esp_dead_streak(uint32_t ptr, bool deadNow)
+{
+    if (!ptr) return 4;
+    const ULONGLONG now = GetTickCount64();
+    EspDeadTrack* slot = nullptr;
+    for (int i = 0; i < 128; i++) {
+        if (g_deadTrk[i].ptr == ptr) { slot = &g_deadTrk[i]; break; }
+    }
+    if (!slot) {
+        static int rr = 0;
+        slot = &g_deadTrk[rr++ & 127];
+        slot->ptr = ptr; slot->streak = 0; slot->last = now;
+    }
+    if (now - slot->last > 1000) slot->streak = 0;
+    slot->last = now;
+    if (deadNow) { if (slot->streak < 4) slot->streak++; }
+    else slot->streak = 0;
+    return slot->streak;
+}
+
+static int esp_team_kind(const Ent& e)
+{
+    const bool teamProven = (!g_team_safe && g_proven_team_off &&
+                             g_tc_team_ofs == g_proven_team_off);
+    if (!teamProven) return E15_UNK;
+    int tv = 0;
+    if (!tc_read_node_team(e, &tv)) { g_p3_read_bad++; return E15_UNK; }
+    g_p3_read_ok++;
+    const bool same = (tv == g_tc_own_team);
+    return g_tc_invert ? (same ? E15_ENEMY : E15_TEAM)
+                       : (same ? E15_TEAM : E15_ENEMY);
+}
+
+/* c_trace: mode=0 (int/float var belirsizligi yok), son %10 kesilir ki
+   hedefin kendi govdesi yanlisEngel sayilmasin; hitYou==e.ptr ise acik. */
+static bool esp_trace_open(const float from[3], const float to[3], uint32_t entPtr)
+{
+    if (!g_ctrace_fn) return false;
+    const float dx = to[0] - from[0], dy = to[1] - from[1], dz = to[2] - from[2];
+    const float len = sqrtf(dx * dx + dy * dy + dz * dz);
+    if (!isfinite(len) || len < 1.f) return false;
+    const float stop = 0.90f;
+    const float end[3] = { from[0] + dx * stop,
+                           from[1] + dy * stop,
+                           from[2] + dz * stop };
+    const float r = g_ctrace_fn(from, end, 0.f);
+    if (!isfinite(r)) return false;
+    if (r <= 0.f) return true;
+    const uint32_t hitYou = g_acknex_base
+        ? lread32((uintptr_t)(g_acknex_base + 0x25209C), nullptr) : 0;
+    if (hitYou && hitYou == entPtr) return true;
+    return (r >= len * stop * 0.995f);
+}
+
+static esp_vis_t esp_vis(const Ent& e)
+{
+    g_vis_last_kind = E15_UNK;
+    if (esp_is_self(e)) return ESP_HIDDEN;
+
+    /* sinif bayti: +0x00 ilk dword >> 24 == 0x04 / 0x05 */
+    const uint32_t hdr = lread32((uintptr_t)e.ptr, nullptr);
+    const uint32_t cls = hdr >> 24;
+    if (cls != 0x04u && cls != 0x05u) return ESP_HIDDEN;
+
+    /* olu: hp<=0 veya deadOff!=0 veya 2 kare ust uste sifir can */
+    int32_t hp = 0;
+    const bool hpRead = e15_hp_raw(e, &hp);
+    bool deadNow = (hpRead && hp <= 0);
+    if (g_esp_dead_off) {
+        uint32_t dv = lread32((uintptr_t)e.ptr + g_esp_dead_off, nullptr);
+        if (dv != 0) deadNow = true;
+    }
+    if (deadNow || esp_dead_streak((uint32_t)e.ptr, deadNow) >= 2)
+        return ESP_HIDDEN;
+
+    /* takim filtresi: yalnizca kanitli offset + trust; trace'ten ONCE */
+    const int kind = esp_team_kind(e);
+    g_vis_last_kind = kind;
+    const bool teamProven = (!g_team_safe && g_proven_team_off &&
+                             g_tc_team_ofs == g_proven_team_off);
+    if (teamProven) {
+        int tm = cfg.teamMode;
+        if (tm < 0 || tm > 2) tm = 1;
+        if (tm == 1 && kind != E15_ENEMY) return ESP_HIDDEN;
+        if (tm == 2 && kind != E15_TEAM)  return ESP_HIDDEN;
+    }
+
+    /* c_trace: kamera -> gogus / bas / ayak; 2/3 acik = VISIBLE */
+    if (!esp_ctrace_resolve()) return ESP_HIDDEN;
+    if (!g_cam_ok) return ESP_HIDDEN;
+
+    float bnd[6] = { 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+    const bool haveBounds = e15_bounds_read(e, bnd, nullptr);
+    float zBot, zTop;
+    if (haveBounds && isfinite(bnd[2]) && isfinite(bnd[5]) && bnd[5] > bnd[2]) {
+        zBot = bnd[2]; zTop = bnd[5];
+    } else {
+        float g2H = cfg.boxAuto ? g_g2_h_est : cfg.boxH;
+        if (!isfinite(g2H) || g2H < 40.f) g2H = 210.f;
+        if (g2H > 400.f) g2H = 400.f;
+        zBot = e.p[1] + E15_BODY_TOP - g2H;
+        zTop = e.p[1] + E15_BODY_TOP;
+    }
+    const float chestZ = zBot + (zTop - zBot) * 0.62f;
+    /* ESP (X, Y_up, Z_horiz) -> motor VECTOR (X, Z_horiz, Y_up) */
+    const float pts[3][3] = {
+        { e.p[0], e.p[2], chestZ },
+        { e.p[0], e.p[2], zTop },
+        { e.p[0], e.p[2], zBot }
+    };
+    int openN = 0;
+    for (int k = 0; k < 3; k++)
+        if (esp_trace_open(g_cam_pos, pts[k], (uint32_t)e.ptr)) openN++;
+    if (openN >= 2) return ESP_VISIBLE;
+    g_e15_stat_visfade++;
+    return (cfg.wall == 0) ? ESP_HIDDEN : ESP_THROUGH_WALL;
+}
+
+/* wallColorA: BGR hex (varsayilan FF00FF -> magenta). */
+static ImU32 esp_wall_u32(int a)
+{
+    unsigned long v = 0;
+    if (cfg.wallColorA[0]) v = strtoul(cfg.wallColorA, nullptr, 16);
+    const int r = (int)(v & 0xFFu);
+    const int g = (int)((v >> 8) & 0xFFu);
+    const int b = (int)((v >> 16) & 0xFFu);
+    int alpha = (int)cfg.wallAlpha;
+    if (alpha < 0) alpha = 0;
+    if (alpha > 255) alpha = 255;
+    if (a >= 0) alpha = a;
+    return IM_COL32(r, g, b, alpha);
+}
+
 static void esp_v0_verify(void)
 {
     static bool done = false;
@@ -3694,6 +3877,9 @@ static void esp_v0_verify(void)
                fn ? "VAR" : "YOK",
                fn ? (unsigned)((uintptr_t)fn - (uintptr_t)hm) : 0u);
     }
+    /* c_trace: lite-C imzasi (VECTOR* from, VECTOR* to, var mode), __cdecl.
+       Runtime dogrulama ord=66 + rva=0x0A8920 (esp_ctrace_resolve). */
+    esp_ctrace_resolve();
     v0_vec_to_screen_t vec_to_screen =
         (v0_vec_to_screen_t)GetProcAddress(hm, "vec_to_screen");
     v0_ent_fn_t f_bones  = (v0_ent_fn_t)GetProcAddress(hm, "ent_bones");
@@ -4232,11 +4418,7 @@ void esp_e15_frame(void)
                 if (!cfg.noFilterDraw && maxDistU > 0.f && it.dist > maxDistU) { g_diag_maxdist++; continue; }
 
                 /* D4/P6: kendi govdesi asla cizilmez (takim kontrolunden bagimsiz) */
-                if ((g_g1_cam_ptr && e.ptr == (uint64_t)g_g1_cam_ptr) ||
-                    (g_g1_me_ptr  && e.ptr == (uint64_t)g_g1_me_ptr)  ||
-                    (g_g1_plr_ptr && e.ptr == (uint64_t)g_g1_plr_ptr) ||
-                    (g_tc_player_ptr && e.ptr == (uint64_t)g_tc_player_ptr) ||
-                    (g_cam_ok && e.hasCamDist && isfinite(e.camDist) && e.camDist < G1_CAM_DIST)) {
+                if (esp_is_self(e)) {
                     g_diag_selfptr++;
                     g_p6_self_dusen++;
                     continue;
@@ -4246,15 +4428,6 @@ void esp_e15_frame(void)
                    filtresinden ve menu renklerinden bagimsiz; yalnizca sabit
                    kirmizi top. ESP'yi kirletmez. */
                 if (it.sphere) {
-                    /* Kendi govde/yerel oyuncu asla bomba olarak gosterilmez
-                       (olunce uzerinde yanlis "BOMBA" uyarisi cikmasin). */
-                    if ((g_g1_cam_ptr && e.ptr == (uint64_t)g_g1_cam_ptr) ||
-                        (g_g1_me_ptr  && e.ptr == (uint64_t)g_g1_me_ptr)  ||
-                        (g_g1_plr_ptr && e.ptr == (uint64_t)g_g1_plr_ptr) ||
-                        (g_tc_player_ptr && e.ptr == (uint64_t)g_tc_player_ptr) ||
-                        (g_cam_ok && e.hasCamDist && isfinite(e.camDist) && e.camDist < G1_CAM_DIST)) {
-                        continue;
-                    }
                     const float scx = it.top.x, scy = it.top.y;
                     float dm = it.dist / 100.f;
                     if (!isfinite(dm) || dm < 0.01f) dm = 0.01f;
@@ -4292,45 +4465,19 @@ void esp_e15_frame(void)
                     continue;
                 }
 
-                /* TEAM: yalnizca kanitlanmis teamOff + guven sayaci ile
-                   takim/dusman ayrimi yapilir. Isim/clan/skin/rangdan
-                   cikarsama YOK; kanit yoksa tum hedefler notr (unk) cizilir. */
-                int kind = E15_UNK;
+                /* TEK GORUNURLUK YOLU: esp_vis (self/sinif/olu/takim/c_trace).
+                   box + iskelet + isim + hp + mesafe HEPSI bu sonucu kullanir. */
+                const esp_vis_t vis = esp_vis(e);
+                if (vis == ESP_HIDDEN) continue;
+                const bool through = (vis == ESP_THROUGH_WALL);
+                const int kind = g_vis_last_kind;
                 const bool teamProven = (!g_team_safe && g_proven_team_off &&
                                          g_tc_team_ofs == g_proven_team_off);
-                if (teamProven) {
-                    int tv = 0;
-                    /* tv==0 gecerli bir takim degeri olabilir; okuma basarisi yeter. */
-                    if (tc_read_node_team(e, &tv)) {
-                        const bool sameTeam = (tv == g_tc_own_team);
-                        if (!g_tc_invert)
-                            kind = sameTeam ? E15_TEAM : E15_ENEMY;
-                        else
-                            kind = sameTeam ? E15_ENEMY : E15_TEAM;
-                        g_p3_read_ok++;
-                    } else {
-                        g_p3_read_bad++;
-                    }
-                }
 
-                /* teamMode: 0=hepsi, 1=sadece dusman (varsayilan), 2=sadece takim.
-                   cozulmemis durumda filtre kapali, Yanlis renk basilmaz. */
-                int tm = cfg.teamMode;
-                if (tm < 0 || tm > 2) tm = 1;
                 if (kind == E15_ENEMY) g_e15_stat_enemy++;
                 else if (kind == E15_TEAM) g_e15_stat_team++;
                 else g_e15_stat_unk++;
-                if (teamProven) {
-                    if (tm == 1 && kind != E15_ENEMY) {
-                        if (kind == E15_TEAM) { g_e15_stat_filt_team++; g_diag_teamskip++; }
-                        continue;
-                    }
-                    if (tm == 2 && kind != E15_TEAM) {
-                        if (kind == E15_ENEMY) { g_e15_stat_filt_enemy++; g_diag_enemyskip++; }
-                        continue;
-                    }
-                }
-                if ((e.flags & E15_VIS_BIT) == 0) g_e15_stat_noviz++;
+                if (through) g_e15_stat_behind++;
                 drawableN++;
                 if (kind == E15_TEAM) g_p3_draw_esit++;
                 else if (kind == E15_ENEMY) g_p3_draw_farkli++;
@@ -4338,28 +4485,33 @@ void esp_e15_frame(void)
                 const int* kindRgb = e15_kind_rgb(kind);
                 int boxRgb[3] = { kindRgb[0], kindRgb[1], kindRgb[2] };
                 int nameRgb[3] = { kindRgb[0], kindRgb[1], kindRgb[2] };
-                if (!cfg.teamColor) {
+                int snapRgb[3] = { palSnap[0], palSnap[1], palSnap[2] };
+                if (!cfg.teamColor && teamProven) {
                     const ImVec4& cb = ui::palette_color(cfg.colBox);
                     const ImVec4& cn = ui::palette_color(cfg.colName);
                     boxRgb[0] = (int)(cb.x * 255.f + 0.5f); boxRgb[1] = (int)(cb.y * 255.f + 0.5f); boxRgb[2] = (int)(cb.z * 255.f + 0.5f);
                     nameRgb[0] = (int)(cn.x * 255.f + 0.5f); nameRgb[1] = (int)(cn.y * 255.f + 0.5f); nameRgb[2] = (int)(cn.z * 255.f + 0.5f);
                 }
-                /* P5: belirsiz dugum kendi renginde (cfg.colUnkC) + kesikli */
-                if (kind == E15_UNK) {
-                    boxRgb[0] = kindRgb[0]; boxRgb[1] = kindRgb[1]; boxRgb[2] = kindRgb[2];
-                    nameRgb[0] = kindRgb[0]; nameRgb[1] = kindRgb[1]; nameRgb[2] = kindRgb[2];
+                if (kind == E15_UNK || !teamProven) {
+                    boxRgb[0] = nameRgb[0] = snapRgb[0] = kindRgb[0];
+                    boxRgb[1] = nameRgb[1] = snapRgb[1] = kindRgb[1];
+                    boxRgb[2] = nameRgb[2] = snapRgb[2] = kindRgb[2];
+                } else {
+                    if (kind == E15_ENEMY) { boxRgb[0] = 255; boxRgb[1] = 0; boxRgb[2] = 0; }
+                    if (cfg.teamColor) {
+                        snapRgb[0] = kindRgb[0]; snapRgb[1] = kindRgb[1]; snapRgb[2] = kindRgb[2];
+                    }
                 }
-                /* Dusman kutusu her zaman sabit kirmizi; menu kutu renginden
-                   (cfg.colBox) bagimsizdir, boylece menu rengiyle karismaz. */
-                if (kind == E15_ENEMY) {
-                    boxRgb[0] = 255; boxRgb[1] = 0; boxRgb[2] = 0;
-                }
-                /* N: snapline ayni hedef renk ailesinde kalir */
-                int snapRgb[3] = { palSnap[0], palSnap[1], palSnap[2] };
-                if (cfg.teamColor || kind == E15_UNK) {
-                    snapRgb[0] = kindRgb[0];
-                    snapRgb[1] = kindRgb[1];
-                    snapRgb[2] = kindRgb[2];
+
+                /* VISIBLE -> normal renk alpha 255; THROUGH_WALL + wall=1 ->
+                   wallColorA (BGR) + wallAlpha; wall=2 -> normal renk tam opak. */
+                int alpha = 255;
+                if (through && cfg.wall == 1) {
+                    const ImU32 wc = esp_wall_u32(-1);
+                    boxRgb[0] = nameRgb[0] = snapRgb[0] = (int)(wc & 0xFFu);
+                    boxRgb[1] = nameRgb[1] = snapRgb[1] = (int)((wc >> 8) & 0xFFu);
+                    boxRgb[2] = nameRgb[2] = snapRgb[2] = (int)((wc >> 16) & 0xFFu);
+                    alpha = (int)((wc >> 24) & 0xFFu);
                 }
 
                 const float cx = (it.top.x + it.bot.x) * 0.5f;
@@ -4369,22 +4521,9 @@ void esp_e15_frame(void)
                 const float b = it.botY;
                 const float h = it.h;
                 const ImU32 colFill = e15_rgba(boxRgb, (int)(255.f * E15_FILL_ALPHA + 0.5f));
-
-                /* cozulmemis takim: notr renk zorunlu (yanlis kirmizi/yesil yok) */
-                if (!teamProven) {
-                    boxRgb[0] = nameRgb[0] = snapRgb[0] = kindRgb[0];
-                    boxRgb[1] = nameRgb[1] = snapRgb[1] = kindRgb[1];
-                    boxRgb[2] = nameRgb[2] = snapRgb[2] = kindRgb[2];
-                }
-
-                const bool rawVis = ((e.flags & E15_VIS_BIT) != 0);
-                const bool behind = (!rawVis && cfg.behindWall);
-                int alpha = 255;
-                if (!rawVis && cfg.visFade) { alpha = 140; g_e15_stat_visfade++; }
-                if (behind) { alpha = 185; g_e15_stat_behind++; }
-                const bool dashed = (kind == E15_UNK) || (!rawVis && !cfg.behindWall && !cfg.visFade && cfg.flags);
                 const ImU32 colFull = e15_rgba(boxRgb, alpha);
                 const ImU32 colName = e15_rgba(nameRgb, alpha);
+                const ImU32 colSnap = e15_rgba(snapRgb, (int)(E15_SNAP_ALPHA * (float)alpha / 255.f + 0.5f));
 
                 /* 8 px alti hedef: 3px nokta + isim, kutu yok */
                 if (h < 8.f) {
@@ -4410,7 +4549,8 @@ void esp_e15_frame(void)
                         g_e15_stat_font = cfg.fontScale;
                     }
                     team_debug_draw(dl, e, cx + 2.f * us, t, us, fscale,
-                                    IM_COL32(0xED, 0xED, 0xEE, 255));
+                                    (through && cfg.wall == 1) ? colName
+                                    : IM_COL32(0xED, 0xED, 0xEE, 255));
                     e4Cizilen++;
                     continue;
                 }
@@ -4427,9 +4567,7 @@ void esp_e15_frame(void)
                         ? ImVec2(vpX + vpW * 0.5f, vpY)
                         : ImVec2(vpX + vpW * 0.5f, vpY + vpH);
                     const ImVec2 snapDst = (cfg.snapPos == 1) ? ImVec2(cx, t) : ImVec2(cx, b);
-                    dl->AddLine(snapSrc, snapDst,
-                                e15_rgba(snapRgb, (int)(255.f * E15_SNAP_ALPHA + 0.5f)),
-                                1.f * us);
+                    dl->AddLine(snapSrc, snapDst, colSnap, 1.f * us);
                     g_e15_stat_snap++;
                 }
 
@@ -4441,12 +4579,14 @@ void esp_e15_frame(void)
                     const float ratio = (float)hpVal / (float)W1_HP_MAX;
                     const float bw = 3.f * us;
                     const float bx = l - bw - 3.f * us;
-                    dl->AddRectFilled({ bx, t }, { bx + bw, b },
-                                      IM_COL32(palHp[0], palHp[1], palHp[2], 48), 1.f * us);
+                    const ImU32 hpBg = (through && cfg.wall == 1)
+                        ? e15_rgba(boxRgb, 48) : IM_COL32(palHp[0], palHp[1], palHp[2], 48);
+                    const ImU32 hpFg = (through && cfg.wall == 1)
+                        ? colName : IM_COL32(palHp[0], palHp[1], palHp[2], alpha);
+                    dl->AddRectFilled({ bx, t }, { bx + bw, b }, hpBg, 1.f * us);
                     const float fh = (b - t) * ratio;
                     if (fh > 0.5f)
-                        dl->AddRectFilled({ bx, b - fh }, { bx + bw, b },
-                                          IM_COL32(palHp[0], palHp[1], palHp[2], 255), 1.f * us);
+                        dl->AddRectFilled({ bx, b - fh }, { bx + bw, b }, hpFg, 1.f * us);
                     g_e15_stat_hp++;
                 }
 
@@ -4471,11 +4611,11 @@ void esp_e15_frame(void)
                 if (th > 6.f) th = 6.f;
                 th *= us;
                 if (cfg.box) {
-                    if (!dashed) dl->AddPolyline(pts, 8, colFull, th, ImDrawFlags_Closed);
-                    else {
-                        e15_dashed_poly(dl, pts, 8, colFull, th, 4.f * us, 3.f * us);
-                        g_e15_stat_dash++;
-                    }
+                    /* duvar arkasinda 1 px koyu outline kalir, ic renk degisir */
+                    if (through && cfg.wall == 1)
+                        dl->AddPolyline(pts, 8, IM_COL32(0, 0, 0, alpha),
+                                        th + 2.f * us, ImDrawFlags_Closed);
+                    dl->AddPolyline(pts, 8, colFull, th, ImDrawFlags_Closed);
                     g_e15_stat_box++;
                 }
                 g_e15_stat_thick = th;
@@ -4489,8 +4629,11 @@ void esp_e15_frame(void)
                         (int)(cfg.colSkel[1] * 255.f + 0.5f),
                         (int)(cfg.colSkel[2] * 255.f + 0.5f)
                     };
-                    /* cozulmemis takim: iskelet de notr renkte */
-                    if (!teamProven) {
+                    /* duvar arkasinda ic cizgiler duvar rengine doner;
+                       cozulmemis takimda iskelet notr renkte */
+                    if (through && cfg.wall == 1) {
+                        skRgb[0] = boxRgb[0]; skRgb[1] = boxRgb[1]; skRgb[2] = boxRgb[2];
+                    } else if (!teamProven) {
                         skRgb[0] = kindRgb[0];
                         skRgb[1] = kindRgb[1];
                         skRgb[2] = kindRgb[2];
@@ -4582,7 +4725,8 @@ void esp_e15_frame(void)
                         e15_text(dl, base, { sp.x + 1.f * us, sp.y + 1.f * us },
                                  IM_COL32(0, 0, 0, 190), sb);
                     }
-                    e15_text(dl, base, sp, IM_COL32(0xED, 0xED, 0xEE, alpha), sb);
+                    e15_text(dl, base, sp, (through && cfg.wall == 1) ? colName
+                             : IM_COL32(0xED, 0xED, 0xEE, alpha), sb);
                     g_w5_label++;
                 }
 
@@ -4618,7 +4762,8 @@ void esp_e15_frame(void)
                 }
 
                 team_debug_draw(dl, e, r, t, us, fscale,
-                                IM_COL32(0xED, 0xED, 0xEE, alpha));
+                                (through && cfg.wall == 1) ? colName
+                                : IM_COL32(0xED, 0xED, 0xEE, alpha));
 
                 /* K3: kutu ustune yuvarlak avatar. Boyut, kutu yuksekligine
                    (h) ORANTILI -> mesafeyle tutarli kalir, kutudan kopmaz.

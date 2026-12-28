@@ -171,6 +171,9 @@ void ui_cfg_save()
     if (!f) return;
     f << "teamMode=" << cfg.teamMode << "\n"
       << "teamDebug=" << bi(cfg.teamDebug) << "\n"
+      << "wall=" << cfg.wall << "\n"
+      << "wallColorA=" << cfg.wallColorA << "\n"
+      << "wallAlpha=" << cfg.wallAlpha << "\n"
       << "fill=" << bi(cfg.fill) << "\n"
       << "chamfer=" << bi(cfg.chamfer) << "\n"
       << "snapPos=" << cfg.snapPos << "\n"
@@ -261,6 +264,15 @@ void ui_cfg_load()
         int t = 0;
         if (k == "teamMode") { is >> cfg.teamMode; if (cfg.teamMode < 0 || cfg.teamMode > 2) cfg.teamMode = 1; }
         else if (k == "teamDebug") { is >> t; cfg.teamDebug = (t != 0); }
+        else if (k == "wall") { is >> cfg.wall; if (cfg.wall < 0 || cfg.wall > 2) cfg.wall = 1; }
+        else if (k == "wallColorA") {
+            std::string c = v;
+            while (!c.empty() && (c.back() == '\r' || c.back() == '\n')) c.pop_back();
+            if (!c.empty() && c.size() < sizeof(cfg.wallColorA))
+                strncpy(cfg.wallColorA, c.c_str(), sizeof(cfg.wallColorA) - 1);
+            cfg.wallColorA[sizeof(cfg.wallColorA) - 1] = 0;
+        }
+        else if (k == "wallAlpha") { is >> cfg.wallAlpha; if (cfg.wallAlpha < 0.f || cfg.wallAlpha > 255.f) cfg.wallAlpha = 255.f; }
         else if (k == "fill") { is >> t; cfg.fill = (t != 0); }
         else if (k == "chamfer") { is >> t; cfg.chamfer = (t != 0); }
         else if (k == "snapPos") { is >> cfg.snapPos; }

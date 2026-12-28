@@ -887,6 +887,9 @@ void cfg_save()
     f << "esp="      << (cfg.esp      ? 1 : 0) << "\n"
       << "teamMode=" << tm << "\n"
       << "teamDebug=" << (cfg.teamDebug ? 1 : 0) << "\n"
+      << "wall=" << cfg.wall << "\n"
+      << "wallColorA=" << cfg.wallColorA << "\n"
+      << "wallAlpha=" << cfg.wallAlpha << "\n"
       << "migrated=1\n"
       << "aim="      << (cfg.aim      ? 1 : 0) << "\n"
       << "noRecoil=" << (cfg.noRecoil ? 1 : 0) << "\n"
@@ -946,6 +949,15 @@ void cfg_load()
         if      (k == "esp")       { is >> t; cfg.esp = (t != 0); }
         else if (k == "teamOnly")  { /* legacy: migration sonrasi yok sayilir */ }
         else if (k == "teamDebug") { is >> t; cfg.teamDebug = (t != 0); }
+        else if (k == "wall")      { is >> cfg.wall; if (cfg.wall < 0 || cfg.wall > 2) cfg.wall = 1; }
+        else if (k == "wallColorA") {
+            std::string c = v;
+            while (!c.empty() && (c.back() == '\r' || c.back() == '\n')) c.pop_back();
+            if (!c.empty() && c.size() < sizeof(cfg.wallColorA))
+                strncpy(cfg.wallColorA, c.c_str(), sizeof(cfg.wallColorA) - 1);
+            cfg.wallColorA[sizeof(cfg.wallColorA) - 1] = 0;
+        }
+        else if (k == "wallAlpha") { is >> cfg.wallAlpha; if (cfg.wallAlpha < 0.f || cfg.wallAlpha > 255.f) cfg.wallAlpha = 255.f; }
         else if (k == "aim")       { is >> t; cfg.aim = (t != 0); }
         else if (k == "noRecoil")  { is >> t; cfg.noRecoil = (t != 0); }
         else if (k == "ammo")      { is >> t; cfg.ammo = (t != 0); }

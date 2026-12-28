@@ -24,6 +24,9 @@ struct Cfg {
     bool teamOnly = false;         /* legacy: tek seferlik teamMode migasyonu */
     int  teamMode = 1;             /* 0=all, 1=enemy only (default), 2=team only */
     bool teamDebug = false;        /* draw T=<value> next to box */
+    int  wall = 1;                 /* 0=hide behind wall, 1=distinct color, 2=normal opaque */
+    char wallColorA[16] = "FF00FF";/* BGR hex for through-wall color (default magenta) */
+    float wallAlpha = 255.f;       /* 0..255 through-wall alpha */
     bool aim = false;              /* AIM ana anahtar: varsayilan KAPALI */
     bool noRecoil = false, ammo = false, speed = false;
     float fov = 8.f, speedVal = 2.5f;

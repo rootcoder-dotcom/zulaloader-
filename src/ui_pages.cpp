@@ -274,6 +274,7 @@ static void audit_build(void)
     ad_bool("t_hp", "toggle", &cfg.hpBar);
     ad_bool("t_weapon", "toggle", &cfg.weaponName);
     ad_int("seg_teammode", "segment", &cfg.teamMode, 0, 2);
+    ad_int("seg_wall", "segment", &cfg.wall, 0, 2);
     ad_bool("t_teamdebug", "toggle", &cfg.teamDebug);
     ad_bool("t_enemy", "toggle", &cfg.filtEnemy);
     ad_bool("t_team", "toggle", &cfg.filtTeam);
@@ -563,7 +564,8 @@ static void log_box(float x, float y, float w, float h)
 
 /* ================= sayfa: Gorsel ================= */
 /* K3: avatar dosya yolu satiri (card_inner + row_next ile ayni izgarada). */
-static bool avatar_path_row(const char* label, char* buf, size_t n)
+static bool text_input_row(const char* id, const char* label, char* buf,
+                           size_t n, const char* hint)
 {
     float x = 0.f, y = 0.f, w = 0.f;
     card_inner(&x, &y, &w);
@@ -581,7 +583,7 @@ static bool avatar_path_row(const char* label, char* buf, size_t n)
     d->AddRect({ fx, fy }, { fx + fw, fy + fh }, u32(col::border), px(6), 0, px(1));
 
     const float th = tsize(f11, 11, "A").y;
-    ImGui::PushID("avatar_path");
+    ImGui::PushID(id);
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, { px(6), (fh - th) * 0.5f });
     ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.f);
     ImGui::PushStyleColor(ImGuiCol_FrameBg, col::clear);
@@ -593,7 +595,7 @@ static bool avatar_path_row(const char* label, char* buf, size_t n)
     ImGui::PushFont(f11, 11);
     ImGui::SetCursorScreenPos({ fx + px(2), fy });
     ImGui::PushItemWidth(fw - px(4));
-    const bool changed = ImGui::InputTextWithHint("##path", "C:\\zula\\avatar.png", buf, n);
+    const bool changed = ImGui::InputTextWithHint("##txt", hint, buf, n);
     const bool act = ImGui::IsItemActive();
     ImGui::PopItemWidth();
     ImGui::PopFont();
@@ -700,7 +702,7 @@ static float page_visual(float x, float y, float w)
     }
 
     {
-        const float h = card_h_rows(9);
+        const float h = card_h_rows(12);
         card_begin("colors", L("Renkler", "Colors"), L("Oge renk seciciler", "Item color pickers"),
                    IC_DOTS, c.x[1], c.y[1], c.w, h);
         mark(toggle("t_visfade", L("Gorunurluk solmasi", "Visibility fade"), &cfg.visFade,
@@ -716,6 +718,15 @@ static float page_visual(float x, float y, float w)
         mark(color_edit3("col_unk", L("Belirsiz kutusu", "Unknown box"), cfg.colUnkC,
                          L("Takim rengi acikken", "When team color on")));
         mark(color_edit3("col_skel", L("İskelet rengi", "Skeleton color"), cfg.colSkel));
+        static const char* wallTr[3] = { "Gizle", "Ayri renk", "Normal" };
+        static const char* wallEn[3] = { "Hide", "Distinct", "Normal" };
+        mark(segment("seg_wall", L("Duvar arkasi", "Behind wall"), &cfg.wall,
+                     cfg.lang ? (const char* const*)wallEn : (const char* const*)wallTr,
+                     3, L("0=gizle / 1=ayri renk / 2=normal", "0=hide / 1=distinct / 2=normal")));
+        mark(text_input_row("wallcolor", L("Duvar rengi (BGR)", "Wall color (BGR)"),
+                            cfg.wallColorA, sizeof(cfg.wallColorA), "FF00FF"));
+        mark(slider("s_wallalpha", L("Duvar alfa", "Wall alpha"), &cfg.wallAlpha,
+                    0.f, 255.f, "%.0f", nullptr, 1.f));
         card_end();
         c.advance(1, h);
     }
@@ -729,8 +740,8 @@ static float page_visual(float x, float y, float w)
                    cfg.avatar ? col::ok : col::muted);
         mark(toggle("t_avatar", L("Avatar ciz", "Draw avatar"), &cfg.avatar,
                     L("Kutu ustu yuvarlak avatar", "Round avatar above box")));
-        mark(avatar_path_row(L("Dosya yolu", "File path"), cfg.avatarPath,
-                             sizeof(cfg.avatarPath)));
+        mark(text_input_row("avatar_path", L("Dosya yolu", "File path"), cfg.avatarPath,
+                             sizeof(cfg.avatarPath), "C:\\zula\\avatar.png"));
         mark(slider("s_avatarsize", L("Avatar boyutu", "Avatar size"), &cfg.avatarSize,
                     16.f, 64.f, "%.0f px", nullptr, 1.f));
         card_end();

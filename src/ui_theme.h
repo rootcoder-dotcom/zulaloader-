@@ -57,7 +57,9 @@ struct Cfg {
     float avatarSize = 28.f;       /* 16..64 px, varsayilan 28 */
     bool  offscreenArrow = false;
     bool  behindWall = false;
-    bool  whFlag = false;          /* M1: duvar arkasi bayrak biti (0x4000), varsayilan KAPALI */
+    bool  whFlag = false;          /* legacy: yok sayilir, whMode kullanilir */
+    int   whMode = 0;              /* 0=off, 1=flag+box, 2=flag-only (varsayilan 0) */
+    bool  espDebug = false;        /* kutu yaninda n r a + base */
     bool  showOwnTeam = false;     /* P5: kendi takimini goster (varsayilan KAPALI) */
     bool  hideUnknown = false;     /* P5: belirsizleri gizle (varsayilan KAPALI) */
     bool  noFilterDraw = false;    /* A/L: suzgecsiz ciz (varsayilan KAPALI) */
@@ -150,6 +152,7 @@ void ctl_req_rescan();void ctl_req_eject();
 void cfg_save();
 void cfg_load();
 bool off_ok(const char* alan);
+bool cheat_ver_ok(void);            /* acknexVer eslesti mi (salt okuma modu) */
 int  mod_ready_count();
 void Note(const char* fmt, ...);
 void aim_feed_revert();
@@ -228,3 +231,6 @@ void ui_run_audit(void);
 }
 
 void esp_e15_force_calib_log(void);
+void esp_e15_restore_all(void);   /* unload / whMode 0: bayraklari geri yaz */
+bool esp_e15_is_target_alive(uintptr_t ptr); /* aimbot: DYING/DEAD/RESPAWNING atla */
+

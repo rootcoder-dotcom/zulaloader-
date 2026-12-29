@@ -72,7 +72,7 @@ static void ui_off_init()
         if      (!strcmp(line, "speed"))  g_uioff.speed  = v;
         else if (!strcmp(line, "recoil")) g_uioff.recoil = v;
         else if (!strcmp(line, "ammo"))   g_uioff.ammo   = v;
-        else if (!strcmp(line, "team"))   g_uioff.team   = v;
+        else if (!strcmp(line, "team") || !strcmp(line, "teamOff")) g_uioff.team = v;
         else if (!strcmp(line, "health")) g_uioff.health = v;
         else if (!strcmp(line, "list"))   { g_uioff.list = v; g_uioff.fromIni = true; }
     }
@@ -87,7 +87,10 @@ void cfg_save()
     std::ofstream f(CFG_PATH, std::ios::trunc);
     if (!f) return;
     f << "esp="      << (cfg.esp      ? 1 : 0) << "\n"
-      << "teamOnly=" << (cfg.teamOnly ? 1 : 0) << "\n"
+      << "teamMode=" << (cfg.teamMode < 0 || cfg.teamMode > 2 ? 1 : cfg.teamMode) << "\n"
+      << "whMode="   << (cfg.whMode < 0 || cfg.whMode > 2 ? 0 : cfg.whMode) << "\n"
+      << "espDebug=" << (cfg.espDebug ? 1 : 0) << "\n"
+      << "migrated=1\n"
       << "aim="      << (cfg.aim      ? 1 : 0) << "\n"
       << "noRecoil=" << (cfg.noRecoil ? 1 : 0) << "\n"
       << "ammo="     << (cfg.ammo     ? 1 : 0) << "\n"
@@ -159,7 +162,10 @@ void cfg_load()
         int t = 0;
         /* bool anahtarlar: tamlama == 1 olan her sey bool olarak okunur */
         if      (k == "esp")       { is >> t; cfg.esp = (t != 0); }
-        else if (k == "teamOnly")  { is >> t; cfg.teamOnly = (t != 0); }
+        else if (k == "teamMode")  { is >> cfg.teamMode; if (cfg.teamMode < 0 || cfg.teamMode > 2) cfg.teamMode = 1; }
+        else if (k == "whMode")    { is >> cfg.whMode; if (cfg.whMode < 0 || cfg.whMode > 2) cfg.whMode = 0; }
+        else if (k == "espDebug")  { is >> t; cfg.espDebug = (t != 0); }
+        else if (k == "teamOnly")  { /* legacy: yok sayilir */ }
         else if (k == "aim")       { is >> t; cfg.aim = (t != 0); }
         else if (k == "noRecoil")  { is >> t; cfg.noRecoil = (t != 0); }
         else if (k == "ammo")      { is >> t; cfg.ammo = (t != 0); }

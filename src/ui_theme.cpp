@@ -171,6 +171,8 @@ void ui_cfg_save()
     if (!f) return;
     f << "teamMode=" << cfg.teamMode << "\n"
       << "teamDebug=" << bi(cfg.teamDebug) << "\n"
+      << "whMode=" << (cfg.whMode < 0 || cfg.whMode > 2 ? 0 : cfg.whMode) << "\n"
+      << "espDebug=" << bi(cfg.espDebug) << "\n"
       << "wall=" << cfg.wall << "\n"
       << "wallColorA=" << cfg.wallColorA << "\n"
       << "wallAlpha=" << cfg.wallAlpha << "\n"
@@ -193,7 +195,6 @@ void ui_cfg_save()
       << "avatarSize=" << cfg.avatarSize << "\n"
       << "offscreenArrow=" << bi(cfg.offscreenArrow) << "\n"
       << "behindWall=" << bi(cfg.behindWall) << "\n"
-      << "whFlag=" << bi(cfg.whFlag) << "\n"
       << "showOwnTeam=" << bi(cfg.showOwnTeam) << "\n"
       << "hideUnknown=" << bi(cfg.hideUnknown) << "\n"
       << "noFilterDraw=" << bi(cfg.noFilterDraw) << "\n"
@@ -264,6 +265,8 @@ void ui_cfg_load()
         int t = 0;
         if (k == "teamMode") { is >> cfg.teamMode; if (cfg.teamMode < 0 || cfg.teamMode > 2) cfg.teamMode = 1; }
         else if (k == "teamDebug") { is >> t; cfg.teamDebug = (t != 0); }
+        else if (k == "whMode") { is >> cfg.whMode; if (cfg.whMode < 0 || cfg.whMode > 2) cfg.whMode = 0; }
+        else if (k == "espDebug") { is >> t; cfg.espDebug = (t != 0); }
         else if (k == "wall") { is >> cfg.wall; if (cfg.wall < 0 || cfg.wall > 2) cfg.wall = 1; }
         else if (k == "wallColorA") {
             std::string c = v;
@@ -298,7 +301,7 @@ void ui_cfg_load()
         else if (k == "avatarSize") { is >> cfg.avatarSize; }
         else if (k == "offscreenArrow") { is >> t; cfg.offscreenArrow = (t != 0); }
         else if (k == "behindWall") { is >> t; cfg.behindWall = (t != 0); }
-        else if (k == "whFlag") { is >> t; cfg.whFlag = (t != 0); }
+        /* whFlag legacy: yok sayilir; whMode varsayilan 0 (kapali) kalir. */
         else if (k == "showOwnTeam") { is >> t; cfg.showOwnTeam = (t != 0); }
         else if (k == "hideUnknown") { is >> t; cfg.hideUnknown = (t != 0); }
         else if (k == "noFilterDraw") { is >> t; cfg.noFilterDraw = (t != 0); }

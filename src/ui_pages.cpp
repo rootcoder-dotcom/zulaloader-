@@ -636,7 +636,7 @@ static float page_visual(float x, float y, float w)
     }
 
     {
-        const float h = card_h_rows(12);
+        const float h = card_h_rows(13);
         card_begin("filt", L("Filtreler", "Filters"), L("Cizim katmani suzgeci", "Draw layer filter"),
                    IC_TARGET, c.x[0], c.y[0], c.w, h);
         static const char* tmTr[3] = { "Hepsi", "Sadece dusman", "Sadece takim" };
@@ -661,8 +661,17 @@ static float page_visual(float x, float y, float w)
                     L("Her kutu sag ustune s=<puan>", "s=<score> top-right of each box")));
         mark(toggle("t_self", L("Kendim", "Self"), &cfg.filtSelf));
         mark(toggle("t_behind", L("Duvar arkasi", "Behind wall"), &cfg.behindWall));
-        mark(toggle("t_whflag", L("Duvar arkasi bayrak", "Behind-wall flag"), &cfg.whFlag,
-                    L("Kapali: 0x4000 yazilmaz", "Off: 0x4000 never written")));
+        {
+            static const char* whTr[3] = { "Kapali", "Bayrak + kutu", "Sadece bayrak" };
+            static const char* whEn[3] = { "Off", "Flag + box", "Flag only" };
+            if (mark(combo("seg_whmode", L("Duvar arkasi modu", "Behind-wall mode"), &cfg.whMode,
+                           cfg.lang ? (const char* const*)whEn : (const char* const*)whTr, 3,
+                           L("0=kapali / 1=bayrak+kutu / 2=sadece bayrak", "0=off / 1=flag+box / 2=flag only")))) {
+                cfg_save(); ui_cfg_save();
+            }
+        }
+        mark(toggle("t_espdebug", L("ESP debug (n r a + base)", "ESP debug (n r a + base)"), &cfg.espDebug,
+                    L("Kutu yaninda tani etiketi", "Diagnostic label beside box")));
         mark(toggle("t_teamcolor", L("Takim rengi", "Team color"), &cfg.teamColor,
                     L("Dusman/takim renklendirme", "Enemy/team coloring")));
         card_end();
@@ -896,8 +905,8 @@ static void refresh_offkey()
     if (!f) { g_offKey = L("yok", "none"); return; }
     char line[256];
     while (fgets(line, sizeof(line), f)) {
-        if (strncmp(line, "acknex_ver=", 11) == 0) {
-            char* v = line + 11;
+        if (strncmp(line, "acknexVer=", 10) == 0) {
+            char* v = line + 10;
             while (*v == ' ' || *v == '\t') v++;
             char* e = v;
             while (*e && *e != '\r' && *e != '\n' && *e != ' ' && *e != '\t') e++;

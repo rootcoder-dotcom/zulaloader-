@@ -31,14 +31,14 @@ struct Zoff {
     uint64_t matProj;      /* EV+0xA0C */
     uint64_t viewAnchor;   /* *(base+0x27FFB8) - aktif view (FAZ 6) */
     int      fields;       /* basarili okunan alan sayisi (0..5) */
-    bool     verOk;        /* acknex_ver uyumlu */
-    bool     ok;           /* resolve tamam + verOk */
+    bool     verOk;        /* acknexVer uyumlu; false = read-only mod */
+    bool     ok;           /* resolve tamam (verOk false olsa da okunur) */
 };
 extern Zoff g_off;
 
-/* resolve (18): ENGINE_VARS alanlarini oku, acknex_ver ile karsilastir.
-   false = DUR (modul yok / ver uyumsuz). Basarisizsa hangi alanin
-   kactigini tek tek loglar. */
+/* resolve (18): ENGINE_VARS alanlarini oku, acknexVer ile karsilastir.
+   false = modul yok / okuma tamamen basarisiz. ver uyusmazligi olumcul
+   degil: verOk=false => read-only (ESP okur, bayrak yazilmaz). */
 bool off_resolve(uint64_t pid);
 
 /* resolve'u sessizce tazele (5 sn'de bir): me/player/anchor sonradan

@@ -43,6 +43,7 @@ static HMODULE g_ga = nullptr;
 volatile bool  g_open = false;
 static volatile int   g_toggle = 0;
 static HANDLE        g_hkThread = NULL;
+static HANDLE        g_workerThread = NULL;
 static bool  g_ready = false, g_unload = false;
 std::string g_log;
 static HWND g_wnd = nullptr;
@@ -853,29 +854,43 @@ static void cfg_migrate_team(void)
     if (!needWrite) return;
 
     /* Yazim oncesi yedek: orijinal cheat.ini birebir kopyalanir. */
+    bool bakOk = false;
     {
         std::ifstream src(CFG_PATH, std::ios::binary);
         std::ofstream bak("C:\\zula\\cheat.ini.bak", std::ios::binary | std::ios::trunc);
-        if (src && bak) bak << src.rdbuf();
+        if (src && bak) { bak << src.rdbuf(); bakOk = true; }
+    }
+    if (!bakOk) {
+        Note("cfg migrate FAIL backup yazilamadi - atlandi");
+        return;
     }
 
-    std::ofstream out(CFG_PATH, std::ios::trunc);
-    if (!out) return;
+    /* Atomik yazim: gecici dosya + MoveFileEx replace. */
+    const char* tmpPath = "C:\\zula\\cheat.ini.tmp";
     bool wroteMode = false;
-    for (size_t i = 0; i < lines.size(); i++) {
-        const std::string& l = lines[i];
-        if (l.compare(0, 9, "teamOnly=") == 0 || l.compare(0, 9, "migrated=") == 0) continue;
-        out << l << "\n";
-        if (!wroteMode && l.compare(0, 4, "esp=") == 0) {
-            out << "teamMode=" << newMode << "\n";
-            wroteMode = true;
+    {
+        std::ofstream out(tmpPath, std::ios::trunc);
+        if (!out) { Note("cfg migrate FAIL tmp yazilamadi - atlandi"); return; }
+        for (size_t i = 0; i < lines.size(); i++) {
+            const std::string& l = lines[i];
+            if (l.compare(0, 9, "teamOnly=") == 0 || l.compare(0, 9, "migrated=") == 0) continue;
+            out << l << "\n";
+            if (!wroteMode && l.compare(0, 4, "esp=") == 0) {
+                out << "teamMode=" << newMode << "\n";
+                wroteMode = true;
+            }
         }
+        if (!wroteMode) out << "teamMode=" << newMode << "\n";
+        out << "migrated=1\n";
+        out.close();
     }
-    if (!wroteMode) out << "teamMode=" << newMode << "\n";
-    out << "migrated=1\n";
-    out.close();
-
+    if (!MoveFileExA(tmpPath, CFG_PATH, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        Note("cfg migrate FAIL replace hata=%lu", (unsigned long)GetLastError());
+        return;
+    }
     if (hasOnly) Note("cfg migrated teamOnly=%d -> teamMode=%d", onlyVal, newMode);
+    else if (hasMode) Note("cfg migrated teamMode=%d (migrated=1 yazildi)", newMode);
+    else Note("cfg migrated teamOnly=yok -> teamMode=%d", newMode);
 }
 
 void cfg_save()
@@ -887,6 +902,8 @@ void cfg_save()
     f << "esp="      << (cfg.esp      ? 1 : 0) << "\n"
       << "teamMode=" << tm << "\n"
       << "teamDebug=" << (cfg.teamDebug ? 1 : 0) << "\n"
+      << "whMode=" << (cfg.whMode < 0 || cfg.whMode > 2 ? 0 : cfg.whMode) << "\n"
+      << "espDebug=" << (cfg.espDebug ? 1 : 0) << "\n"
       << "wall=" << cfg.wall << "\n"
       << "wallColorA=" << cfg.wallColorA << "\n"
       << "wallAlpha=" << cfg.wallAlpha << "\n"
@@ -949,6 +966,8 @@ void cfg_load()
         if      (k == "esp")       { is >> t; cfg.esp = (t != 0); }
         else if (k == "teamOnly")  { /* legacy: migration sonrasi yok sayilir */ }
         else if (k == "teamDebug") { is >> t; cfg.teamDebug = (t != 0); }
+        else if (k == "whMode")    { is >> cfg.whMode; if (cfg.whMode < 0 || cfg.whMode > 2) cfg.whMode = 0; }
+        else if (k == "espDebug")  { is >> t; cfg.espDebug = (t != 0); }
         else if (k == "wall")      { is >> cfg.wall; if (cfg.wall < 0 || cfg.wall > 2) cfg.wall = 1; }
         else if (k == "wallColorA") {
             std::string c = v;
@@ -997,6 +1016,7 @@ void cfg_load()
         else if (k == "my")        { is >> cfg.my; }
     }
     if (cfg.teamMode < 0 || cfg.teamMode > 2) cfg.teamMode = 1;
+    if (cfg.whMode < 0 || cfg.whMode > 2) cfg.whMode = 0;
     if (cfg.menuKey <= 0 || cfg.menuKey > 0xFE) cfg.menuKey = VK_INSERT;
     if (cfg.aimKey  <= 0 || cfg.aimKey  > 0xFE) cfg.aimKey = VK_RBUTTON;
 }
@@ -1833,6 +1853,10 @@ static bool init_dx9()
 
 static void cleanup()
 {
+    /* 0) Bayrak yazimlarini geri al (whMode != 0 ise) - hook'lardan once,
+          render thread'i hala guvenli. */
+    esp_e15_restore_all();
+
     /* 1) Once hook'lari kapat: hk_Present9/hk_Reset9 artik cagirilmasin.
        CreateDevice/Create9 yollari FAZ -1'de kaldirildi (tek yama: pd3ddev). */
     if (g_hookRT)    MH_DisableHook(g_hookRT);
@@ -5361,76 +5385,72 @@ static size_t region_left(const void* p)
     return b + mbi.RegionSize - (uintptr_t)p;
 }
 
-/* RVA stabilite denetimi: acknex_ver=<FileVersion>_<SizeOfImage>
-   C:\zula\offsets.ini'ye yazilir; sonraki calistirmada UYUSMAZSA
-   yuksek sesle patlar (tum offset'ler bu build'e ait, baska build'de yanlis). */
+/* Surum anahtari: acknex.dll dosya boyutu + ilk 8 bayt CRC32.
+   offsets.ini: acknexVer=<boyut 8 hex>_<crc 8 hex>
+   Uyusmazlik/eksik anahtar FAIL-CLOSED: read-only mod (ESP calisir,
+   bayrak yazimi KAPALI) ve loga "ver mismatch" yazilir. */
+static bool acknex_key_disk(char* out, size_t cap)
+{
+    if (!out || cap < 20) return false;
+    HANDLE h = CreateFileA("C:\\zula\\Game\\acknex.dll", GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                           OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER sz{};
+    unsigned char b[8] = {};
+    DWORD rd = 0;
+    bool ok = GetFileSizeEx(h, &sz) && ReadFile(h, b, 8, &rd, NULL) && rd == 8;
+    CloseHandle(h);
+    if (!ok || sz.QuadPart <= 0) return false;
+    unsigned crc = crc32_8(b, 8);
+    wsprintfA(out, "%08X_%08X", (unsigned)sz.QuadPart, crc);
+    return true;
+}
+
 static bool acknex_ver_check(uint8_t* base)
 {
-    char ver[128] = "?";
+    (void)base;
+    char found[64] = "";
+    bool haveDisk = acknex_key_disk(found, sizeof(found));
 
-    /* FileVersion: diskteki acknex.dll (C:\zula\Game) */
-    {
-        DWORD sz = GetFileVersionInfoSizeA("C:\\zula\\Game\\acknex.dll", NULL);
-        if (sz) {
-            std::vector<char> buf(sz);
-            if (GetFileVersionInfoA("C:\\zula\\Game\\acknex.dll", 0, sz, buf.data())) {
-                VS_FIXEDFILEINFO* fi = nullptr; UINT ln = 0;
-                if (VerQueryValueA(buf.data(), "\\", (void**)&fi, &ln) && fi) {
-                    wsprintfA(ver, "%u.%u.%u.%u",
-                              (unsigned)(fi->dwFileVersionMS >> 16),
-                              (unsigned)(fi->dwFileVersionMS & 0xFFFF),
-                              (unsigned)(fi->dwFileVersionLS >> 16),
-                              (unsigned)(fi->dwFileVersionLS & 0xFFFF));
-                }
-            }
-        }
-    }
-
-    /* SizeOfImage: bellekteki PE basligindan (ASLR'den bagimsiz) */
-    DWORD szimg = 0;
-    {
-        IMAGE_DOS_HEADER* dh = (IMAGE_DOS_HEADER*)base;
-        if (dh->e_magic == IMAGE_DOS_SIGNATURE) {
-            IMAGE_NT_HEADERS32* nt = (IMAGE_NT_HEADERS32*)(base + dh->e_lfanew);
-            if (nt->Signature == IMAGE_NT_SIGNATURE)
-                szimg = nt->OptionalHeader.SizeOfImage;
-        }
-    }
-
-    char key[160];
-    wsprintfA(key, "%s_%08X", ver, szimg);
-
-    /* oku: varsa ve uyusmuyorsa PATLA */
-    bool mismatch = false, have = false;
+    char expect[96] = "";
     {
         std::ifstream f("C:\\zula\\offsets.ini");
         std::string line;
         while (std::getline(f, line)) {
-            if (line.rfind("acknex_ver=", 0) == 0) {
-                have = true;
-                if (line.substr(11) != key) mismatch = true;
+            while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+            if (line.rfind("acknexVer=", 0) == 0) {
+                std::string v = line.substr(10);
+                if (v.size() < sizeof(expect)) strcpy(expect, v.c_str());
                 break;
             }
         }
     }
-    if (mismatch) {
-        Note("[!!!] ACKNEX SURUM UYUSMADI - offset'ler GECERSIZ");
-        Note("[!!!] beklenen fark, yeni anahtar: %s", key);
-        return false;                 /* tarama durdurulur */
+    if (!haveDisk) {
+        Note("ver mismatch (acknex.dll diskte okunamadi) - read-only");
+        return false;
     }
-    if (!have) {
-        std::ofstream f("C:\\zula\\offsets.ini", std::ios::app);
-        if (f) f << "acknex_ver=" << key << "\n";
-        Note("[+] acknex_ver kaydedildi: %s", key);
-    } else {
-        Note("[+] acknex_ver uyustu: %s", key);
+    if (!expect[0] || strcmp(expect, found) != 0) {
+        Note("ver mismatch beklenen=%s bulunan=%s - read-only (ESP acik, bayrak yazimi kapali)",
+             expect[0] ? expect : "<yok>", found);
+        return false;
     }
+    Note("[+] acknexVer uyustu: %s", found);
     return true;
 }
 
 static uint32_t g_ackHash = 0xFFFFFFFFu;
 static DWORD    g_fullLast = 0;      /* full liste dump'i en az 30 sn'de bir */
 static bool     g_ackVerOk = false;  /* surum denetimi bir kez yapilir */
+static bool     g_verChecked = false;
+bool cheat_ver_ok(void) { return g_ackVerOk; }
+
+static void acknex_ver_once(uint8_t* base)
+{
+    if (g_verChecked) return;
+    g_verChecked = true;
+    g_ackVerOk = acknex_ver_check(base);
+}
 
 /* kamera blogu 0x00..0x1FF onceki goruntusu: degisen dword'leri yaz.
    Amac: fare hareket ederken hangi offset DEGISEYI bulmak (pan/tilt kaniti).
@@ -5498,10 +5518,9 @@ static void acknex_scan(bool force)
     if (!hm) { if (force) Note("[-] acknex_scan: acknex.dll yok"); return; }
     uint8_t* base = (uint8_t*)hm;
 
-    /* RVA stabilite: bir kez denetle, uyusmazsa tarama DURUR (patlar).
-       BISICT1: ver_check ATLADI - 0x00000000/unknown kill penceresi
-       (g_ready notu ile ASAMA 2 notu arasi). Test sonunda geri alinacak. */
-    g_ackVerOk = true;
+    /* RVA stabilite: bir kez denetle. Uyusmazlik artik olumcul degil:
+       read-only mod (ESP calisir, bayrak yazimi kapali), log: ver mismatch. */
+    acknex_ver_once(base);
 
     uint32_t camera = rd32(base + 0x252088);
     uint32_t me     = rd32(base + 0x252098);
@@ -5947,12 +5966,9 @@ static DWORD WINAPI worker(LPVOID)
        5 = KADEME 3 on testi: DX9 hook kur + yakalama bekle
        7 = erken asama + zararsiz modul (LoadLibrary version.dll)
        Okunamazsa 3. */
+    /* phase.txt artik ESP katman kapisi (esp_e15.cpp): 3..7. Eski
+       crash-test dallari devre disi; worker normal akisla baslar. */
     int phase = 3;
-    {
-        std::ifstream pf("C:\\zula\\phase.txt");
-        int v = 0;
-        if (pf >> v && v >= 0 && v <= 7) phase = v;
-    }
 
     /* Faz 1: hicbir sey yapma. STL/CRT/dosya EKSIK - suclu thread'in
        kendisi mi yoksa ilk islemleri mi, diye ayristirir. Log da ham
@@ -6022,6 +6038,12 @@ static DWORD WINAPI worker(LPVOID)
     }
 
     cfg_load();
+
+    /* acknexVer: erken surum denetimi (read-only karari ESP yazimini kapatir) */
+    {
+        HMODULE hmv = GetModuleHandleA("acknex.dll");
+        if (hmv) acknex_ver_once((uint8_t*)hmv);
+    }
 
     if (phase >= 2) {
         MH_STATUS s = MH_Initialize();
@@ -6207,7 +6229,11 @@ BOOL APIENTRY DllMain(HMODULE mod, DWORD reason, LPVOID)
        DETACH yalnizca worker zaten baslamissa unload sayilir. */
     if (reason == DLL_PROCESS_DETACH && InterlockedCompareExchange(&g_started, 0, 0) != 0) {
         g_unload = true;
-        Sleep(300);
+        esp_e15_restore_all();             /* senkron restore (unload) */
+        if (g_workerThread) {
+            WaitForSingleObject(g_workerThread, 1500);
+        }
+        Sleep(150);
         return TRUE;
     }
 
@@ -6216,18 +6242,13 @@ BOOL APIENTRY DllMain(HMODULE mod, DWORD reason, LPVOID)
            Faz 0 yasar ama 1 olurse -> suclu worker thread'i.
            Faz 0 da olurse -> suclu DLL'in kendisi (map/CRT/global ctor). */
         int phase = 3;
-        {
-            std::ifstream pf("C:\\zula\\phase.txt");
-            int v = 0;
-            if (pf >> v && v >= 0 && v <= 7) phase = v;
-        }
         if (phase == 0) {
             dmain_note(mod, 0xF00Du);   /* faz=0: thread olusturulmedi */
             return TRUE;
         }
         dmain_note(mod, 0xF00Eu);       /* faz>=1: thread olusturulacak */
         DisableThreadLibraryCalls(mod);
-        CreateThread(nullptr, 0, worker, nullptr, 0, nullptr);
+        g_workerThread = CreateThread(nullptr, 0, worker, nullptr, 0, nullptr);
     }
     return TRUE;
 }

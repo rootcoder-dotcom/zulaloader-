@@ -1,0 +1,22 @@
+# Zula cheat.ini ornegi (ASCII-only)
+# teamMode: 0=hepsi, 1=sadece dusman (varsayilan), 2=sadece takim
+teamMode=1
+# whMode: 0=kapali (varsayilan), 1=bayrak+kutu, 2=sadece bayrak
+# 0 disindaki degerler acknexVer uyumu + FAZ 8 kaniti ister.
+whMode=0
+espDebug=0
+esp=1
+teamDebug=0
+wall=1
+wallColorA=FF00FF
+wallAlpha=255
+migrated=1
+aim=0
+box=1
+nm=1
+dist=1
+hpBar=1
+teamColor=1
+snapline=0
+headDot=0
+menuKey=45

@@ -45,6 +45,40 @@
 > (hdr>>24 == 0x16) cozer. Canli ornekte camera->next her zaman gecerli view
 > objesini (3AAD8015) verdi.
 
+## FAZ 0.7 - RVA TABANI CANLI DOGRULAMA (29.12.2026, salt okuma)
+
+Kaynak: `_diag_rva_base.ps1` / `_diag_list.ps1` / `_diag_walk.ps1` / `_diag_ev.ps1`
+/ `_diag_ptr.ps1` (surucu IOCTL 0x801 salt okuma, 0x803 GET_MODULE). Ortam: pid
+29904, `acknex.dll` base=0x619D0000 size=0x00A4C000 (acknex_ver ile uyumlu).
+
+| kontrol | beklenen | canli sonuc | karar |
+|---|---|---|---|
+| ent_next export RVA | 0xAE230 | `E9 5B A8 05 00` = jmp +0x5A85B -> RVA 0x108A90 | GECERLI |
+| ent_next body | - | 0x108A90 prolog `8B 44 24 04 85 C0 75 06 A1 80 3E C4 61 C3` | GECERLI |
+| FirstEntity slot | 0x273E80 | body `A1 80 3E C4 61` -> [base+0x273E80] (0x61C43E80) | GECERLI |
+| next offset | +0x04 | body `8B 40 04` | GECERLI |
+| arena min/max | 0x273E84/88 | body `39 05 84 3E C4 61` / `88 3E C4 61` | GECERLI |
+| camera (EV+0x918) | 0x252088 | 0x00A3E2C8, hdr=0x16000001 (sinif 0x16 VIEW), +0x04 -> view zinciri | GECERLI |
+| me (EV+0x928) | 0x252098 | 3 ardisik okuma: 0x1633E11C / 0x162DD4B0 / 0x5BFB92B0 | KARARSIZ - referans DEGIL |
+| player (EV+0x9B4) | 0x252124 | 0x00000000 | BOS (mevcut kayitla uyumlu) |
+| matView (EV+0xA04) | 0x252174 | 0x61C4FDD0, 16 float gecerli | GECERLI |
+| matProj (EV+0xA0C) | 0x25217C | 0x61C4FAA8, 16 float gecerli | GECERLI |
+| matViewProj (EV+0xA14) | 0x252184 | 0x61C4FD90, birlesik matris okundu | GECERLI |
+| ActiveView slot | 0x27FFB8 | 0x00000000 (kare arasi sifirlanir - beklenen) | BEKLENEN |
+| ent_scale export | YOK | exports.txt: yalniz ent_bonescale (ord 132) | DOGRULANDI |
+
+**Sonuc:** GUNCEL OFSETLER tablosu (0x251770 / 0x252088 / 0x252098 / 0x273E80 /
+0x273E84/88 / 0x27FFB8 / 0x252174 / 0x25217C / 0x252184) CANLI DOGRULANDI.
+Asagidaki tarihsel bolumlerde gecen `0xE5E0` (ent_next), `0x265E6C` (liste basi),
+`0x265E70/74` (arena), `0x243578` (EV), `0x243E90` (camera) degerleri ESKI
+build'e aittir; KULLANILMAZ. Kamera dairesi `camera+0x1C` uzerinden view
+zinciri FAZ 0.7'de de dogrulandi (0x16000001 hdr -> sinif 0x16).
+
+Not: `me` (EV+0x928) gecerli bir entity'ye isaret eder (me+0x0C model adi
+okunabildi, orn. `YG_ALP_HA_A.MDL`) ancak degeri kare bazinda degistigi icin
+KONUM/TAKIM referansi olarak KULLANILAMAZ. Kamera dairesi icin `camera`
+(EV+0x918) sabit ve guvenilir.
+
 ---
 
 Tarih: 30.11.2026. Kaynak: `C:\zula\Game\acknex.dll` (acknex 8.4.6.1, "A8 Engine",
@@ -497,3 +531,25 @@ max = *(u32*)(base + 0x265E74)
 
 `min <= node_ptr < max` koşulu dışındaki pointer'lar geçersiz; `ent_next`
 bunları zaten reddeder, `walk()` da ek kontrol olarak kullanır.
+
+## FAZ 0.8 - SURUM ANAHTARI + READ-ONLY KARARI (29.12.2026)
+
+- Yeni anahtar: acknexVer=<acknex.dll dosya boyutu>_<ilk 8 bayt CRC32>.
+  Disk degeri: C:\zula\Game\acknex.dll boyut 0x006B5A30 (7035440),
+  ilk 8 bayt 4D 5A 90 00 03 00 00 00, CRC32 0x5FCC0701 =>
+  acknexVer=006B5A30_5FCC0701 (offsets.ini ve C:\zula\offsets.ini).
+- Uyusmazlik/eksik anahtar: read-only mod. ESP calisir; 0x4000 bayrak
+  yazimi kapali; cheat.log'a 'ver mismatch' yazilir (olumcul degil).
+- ent_next A=base+0xAE230 (jmp -> base+0x108A90) / B=base+0xE5E0
+  siniflamasi, FirstEntity base+0x273E80 (+0x04 next, arena
+  +0x273E84/+0x273E88, sinif 0x04/0x05, model +0x0C) FAZ 0.7'de
+  canli dogrulandi; fallback .text taramasi 8B 41 04 ... C3.
+- Entity offsets (kanit: eski loglar/dump): model=+0x0C, pos=+0x10
+  (int/1024 x3), flags=+0x34 (log: flags=0x200). hpOff/teamOff/
+  deadOff KANITSIZ -> offsets.ini'de bos; hp icin 'hp yok' + S3/S4,
+  takim icin 'team unresolved' (filtre kapali, gri), olum S3/S4.
+- Olculemeyenler (canli ortam yok): 20 karelik kill HP dump, 3 takim +
+  3 dusman team diff, gercek kemik/vertex kapisi, FAZ 8 T1-T4 +
+  tarama kaniti, FAZ 11 K17-K27, olcekli entity vec_for_ent
+  karsilastirmasi. Bunlar raporda GECEMEDIM + sebep olarak kalir.
+

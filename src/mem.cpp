@@ -169,8 +169,9 @@ void off_refresh(uint64_t pid)
     }
     if (good != g_off.fields) {
         g_off.fields = good;
-        g_off.ok = (good == 5) && g_off.verOk;
-        snprintf(msg, sizeof(msg), "resolve: %d/5 alan, ver=OK", good);
+        g_off.ok = (good == 5);
+        snprintf(msg, sizeof(msg), "resolve: %d/5 alan, ver=%s",
+                 good, g_off.verOk ? "OK" : "read-only");
         ctl_status(msg);
         ctl_publish();
     }
@@ -281,79 +282,63 @@ uint32_t mem_read32(uint64_t pid, uint64_t addr, bool* ok)
     return r ? v : 0;
 }
 
-/* ================= 18: acknex_ver karsilastirmasi ================= */
+/* ================= 18: acknexVer karsilastirmasi =================
+   Anahtar: dosya boyutu + ilk 8 bayt CRC32 -> acknexVer=<boyut>_<crc>.
+   Uyusmazlik olumcul DEGIL: read-only mod (ESP calisir, bayrak yazimi
+   kapali) ve "ver mismatch" logu. */
+static unsigned crc32_8_local(const unsigned char* p, unsigned n)
+{
+    unsigned c = 0xFFFFFFFFu;
+    for (unsigned i = 0; i < n; i++) {
+        c ^= p[i];
+        for (int k = 0; k < 8; k++)
+            c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1u)));
+    }
+    return ~c;
+}
 
-/* beklenen: offsets.ini -> acknex_ver=<FileVersion>_<SizeOfImage>
-   bulunan : FileVersion (disk acknex.dll) + SizeOfImage (bellek PE) */
+static bool acknex_key_disk_local(char* out, size_t cap)
+{
+    HANDLE h = CreateFileA("C:\\zula\\Game\\acknex.dll", GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                           OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER sz{};
+    unsigned char b[8] = {};
+    DWORD rd = 0;
+    bool ok = GetFileSizeEx(h, &sz) && ReadFile(h, b, 8, &rd, NULL) && rd == 8;
+    CloseHandle(h);
+    if (!ok || sz.QuadPart <= 0 || cap < 20) return false;
+    snprintf(out, cap, "%08X_%08X", (unsigned)sz.QuadPart, crc32_8_local(b, 8));
+    return true;
+}
+
 static bool ver_check(uint64_t pid, uint64_t base, char* expOut, size_t expN)
 {
-    /* 1) beklenen deger - offsets.ini */
+    (void)pid; (void)base;
     char expect[128] = "";
-    {
-        FILE* f = fopen("C:\\zula\\offsets.ini", "r");
-        if (f) {
-            char line[256];
-            while (fgets(line, sizeof(line), f)) {
-                if (strncmp(line, "acknex_ver=", 11) == 0) {
-                    char* v = line + 11;
-                    size_t l = strlen(v);
-                    while (l && (v[l-1] == '\n' || v[l-1] == '\r')) v[--l] = 0;
-                    snprintf(expect, sizeof(expect), "%s", v);
-                    break;
-                }
-            }
-            fclose(f);
-        }
-    }
-    if (!expect[0]) {
-        snprintf(expOut, expN, "offsets.ini acknex_ver YOK");
-        return false;
-    }
-
-    /* 2) FileVersion: diskteki C:\zula\Game\acknex.dll */
-    char ver[64] = "";
-    {
-        DWORD sz = GetFileVersionInfoSizeA("C:\\zula\\Game\\acknex.dll", NULL);
-        if (sz) {
-            char* buf = (char*)malloc(sz);
-            if (buf) {
-                if (GetFileVersionInfoA("C:\\zula\\Game\\acknex.dll", 0, sz, buf)) {
-                    VS_FIXEDFILEINFO* fi = NULL;
-                    UINT ln = 0;
-                    if (VerQueryValueA(buf, "\\", (void**)&fi, &ln) && fi) {
-                        snprintf(ver, sizeof(ver), "%u.%u.%u.%u",
-                                 (unsigned)(fi->dwFileVersionMS >> 16),
-                                 (unsigned)(fi->dwFileVersionMS & 0xFFFF),
-                                 (unsigned)(fi->dwFileVersionLS >> 16),
-                                 (unsigned)(fi->dwFileVersionLS & 0xFFFF));
-                    }
-                }
-                free(buf);
+    FILE* f = fopen("C:\\zula\\offsets.ini", "r");
+    if (f) {
+        char line[256];
+        while (fgets(line, sizeof(line), f)) {
+            if (strncmp(line, "acknexVer=", 10) == 0) {
+                char* v = line + 10;
+                size_t l = strlen(v);
+                while (l && (v[l-1] == '\n' || v[l-1] == '\r')) v[--l] = 0;
+                snprintf(expect, sizeof(expect), "%s", v);
+                break;
             }
         }
+        fclose(f);
     }
-    if (!ver[0]) { snprintf(expOut, expN, "FileVersion okunamadi (disk)"); return false; }
-
-    /* 3) SizeOfImage: bellekteki PE basligi (ASLR'den bagimsiz) */
-    bool ok = false;
-    uint32_t e_lfanew = mem_read32(pid, base + 0x3C, &ok);
-    if (!ok || e_lfanew < 0x40 || e_lfanew > 0x1000) {
-        snprintf(expOut, expN, "PE e_lfanew okunamadi");
+    char found[64] = "";
+    if (!acknex_key_disk_local(found, sizeof(found))) {
+        snprintf(expOut, expN, "acknex.dll diskten okunamadi");
         return false;
     }
-    IMAGE_NT_HEADERS32 nt;
-    memset(&nt, 0, sizeof(nt));
-    if (!mem_read(pid, base + e_lfanew, &nt, sizeof(nt)) ||
-        nt.Signature != IMAGE_NT_SIGNATURE) {
-        snprintf(expOut, expN, "PE imzasi okunamadi");
-        return false;
-    }
-    char found[128];
-    snprintf(found, sizeof(found), "%s_%08X",
-             ver, nt.OptionalHeader.SizeOfImage);
-
-    if (strcmp(found, expect) != 0) {
-        snprintf(expOut, expN, "beklenen=%s bulunan=%s", expect, found);
+    if (!expect[0] || strcmp(expect, found) != 0) {
+        snprintf(expOut, expN, "ver mismatch beklenen=%s bulunan=%s",
+                 expect[0] ? expect : "<yok>", found);
         return false;
     }
     snprintf(expOut, expN, "%s", found);
@@ -381,18 +366,18 @@ bool off_resolve(uint64_t pid)
              (unsigned long long)base, (unsigned long long)g_off.engineVars);
     ctl_both(msg);
 
-    /* acknex_ver karsilastirmasi (FAZ 0: uyusmazsa YUKSEK SESLE + DUR) */
+    /* acknexVer karsilastirmasi: uyusmazlik -> read-only (ESP calisir,
+       bayrak yazimi kapali), olumcul degil. */
     char verInfo[192];
     g_off.verOk = ver_check(pid, base, verInfo, sizeof(verInfo));
     if (!g_off.verOk) {
-        snprintf(msg, sizeof(msg),
-                 "[!] acknex_ver UYUMSUZ - DUR: %s", verInfo);
-        ctl_both(msg);                     /* yuksek sesle logla */
-        ctl_status("resolve DUR: acknex_ver uyumsuz");
-        return false;
+        snprintf(msg, sizeof(msg), "[!] %s - read-only (bayrak yazimi kapali)", verInfo);
+        ctl_both(msg);
+        ctl_status("read-only: ver mismatch");
+    } else {
+        snprintf(msg, sizeof(msg), "[+] acknexVer eslesti: %s", verInfo);
+        ctl_both(msg);
     }
-    snprintf(msg, sizeof(msg), "[+] acknex_ver eslesti: %s", verInfo);
-    ctl_both(msg);
 
     /* 18: ENGINE_VARS alanlarini TEK TEK oku */
     struct { const char* name; uint64_t rva; uint64_t* dst; } t[] = {
@@ -432,8 +417,9 @@ bool off_resolve(uint64_t pid)
         ctl_both(msg);
     }
 
-    g_off.ok = (good == 5) && g_off.verOk;
-    snprintf(msg, sizeof(msg), "resolve: %d/5 alan, ver=OK", good);
+    g_off.ok = (good == 5);
+    snprintf(msg, sizeof(msg), "resolve: %d/5 alan, ver=%s",
+             good, g_off.verOk ? "OK" : "read-only");
     ctl_status(msg);
     ctl_publish();
 

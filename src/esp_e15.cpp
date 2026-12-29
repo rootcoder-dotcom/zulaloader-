@@ -754,6 +754,44 @@ static bool read_model_name(uint32_t model, char* out, size_t cap)
     return i > 0;
 }
 
+/* Model name/classification is static per model pointer: cache once (LRU).
+   Removes 2 in-process reads + string classification per entity per frame. */
+#define E15_MODEL_CACHE_N 128
+struct E15ModelInfo {
+    uint32_t model;
+    uint32_t stamp;
+    char name[48];
+    bool nameOk;
+    bool isPlayer;
+    bool isCorpse;
+    bool used;
+};
+static E15ModelInfo g_modelCache[E15_MODEL_CACHE_N];
+static uint32_t g_modelStamp = 0;
+
+static E15ModelInfo* model_cache_get(uint32_t model)
+{
+    if (model < 0x10000u || (model & 3u)) return NULL;
+    E15ModelInfo* freeS = NULL;
+    E15ModelInfo* oldest = NULL;
+    for (int i = 0; i < E15_MODEL_CACHE_N; i++) {
+        E15ModelInfo& mi = g_modelCache[i];
+        if (mi.used && mi.model == model) { mi.stamp = ++g_modelStamp; return &mi; }
+        if (!mi.used && !freeS) freeS = &mi;
+        if (mi.used && (!oldest || mi.stamp < oldest->stamp)) oldest = &mi;
+    }
+    E15ModelInfo* slot = freeS ? freeS : oldest;
+    if (!slot) return NULL;
+    memset(slot, 0, sizeof(*slot));
+    slot->used = true;
+    slot->model = model;
+    slot->stamp = ++g_modelStamp;
+    slot->nameOk = read_model_name(model, slot->name, sizeof(slot->name));
+    slot->isPlayer = slot->nameOk && is_player_model(slot->name);
+    slot->isCorpse = slot->nameOk && is_corpse_model_name(slot->name);
+    return slot;
+}
+
 /* ---------------- entity gather ---------------- */
 struct E15EntRec {
     uint32_t ptr;
@@ -863,6 +901,13 @@ static void gather_entities(void)
     if (!g_base || !g_ev) return;
     g_camObj = lread32_silent(g_ev + E15_EV_CAMERA);
 
+    /* camera position read ONCE per gather (not per entity) */
+    float cp[3] = { 0, 0, 0 };
+    bool camPosOk = false;
+    if (g_camObj && lread((uintptr_t)(g_base + E15_CAMPOS_RVA), cp, sizeof(cp))) {
+        camPosOk = isfinite(cp[0]) && isfinite(cp[1]) && isfinite(cp[2]);
+    }
+
     g_localPtr = resolve_local_player();
     g_localOk = (g_localPtr != 0);
 
@@ -877,6 +922,10 @@ static void gather_entities(void)
     memset(last, 0, sizeof(last));
     int lastN = 0;
 
+    /* D2.1: single window read per node substitutes individual hdr/model/pos/
+       flags reads. Window 0x40 covers offsets 0..0x40 (model 0xC, pos 0x10,
+       flags 0x34); hp/team/dead fall back to per-field reads when out of range. */
+    const uint32_t WIN = 0x40u;
     while (cur && g_walkCount < E15_MAX_WALK) {
         if (cur < 0x10000u || (cur & 3u)) break;
         for (int i = 0; i < E15_REPEAT_WIN; i++) {
@@ -890,11 +939,13 @@ static void gather_entities(void)
         lastN++;
         g_walkCount++;
 
-        bool inArena = !useArena || (cur >= hmin && cur < hmax);
-        uint32_t hdr = 0;
-        bool hdrOk = lread32((uintptr_t)cur, &hdr);
+        unsigned char win[WIN];
+        bool winOk = lread((uintptr_t)cur, win, sizeof(win));
+        uint32_t hdr = winOk ? *(const uint32_t*)(win + 0) : 0u;
         uint32_t cls = hdr >> 24;
-        bool classOk = hdrOk && (cls == E15_CLASS_ENTITY_A || cls == E15_CLASS_ENTITY_B);
+        bool classOk = winOk && (cls == E15_CLASS_ENTITY_A || cls == E15_CLASS_ENTITY_B);
+        bool inArena = !useArena || (cur >= hmin && cur < hmax);
+
         if (inArena && classOk && g_entN < E15_MAX_ENT) {
             E15EntRec& e = g_ent[g_entN];
             memset(&e, 0, sizeof(e));
@@ -902,40 +953,76 @@ static void gather_entities(void)
             e.hdr = hdr;
             e.cls = cls;
             e.self = (g_localPtr && cur == g_localPtr);
-            e.model = g_off_model ? lread32_silent((uintptr_t)cur + g_off_model) : 0;
+
+            if (g_off_model && (g_off_model + 4u) <= WIN) {
+                e.model = *(const uint32_t*)(win + g_off_model);
+            } else if (g_off_model) {
+                e.model = lread32_silent((uintptr_t)cur + g_off_model);
+            }
             e.modelOk = (e.model >= 0x10000u);
             if (e.modelOk) {
-                e.nameOk = read_model_name(e.model, e.name, sizeof(e.name));
+                E15ModelInfo* mi = model_cache_get(e.model);
+                if (mi) {
+                    e.nameOk = mi->nameOk;
+                    memcpy(e.name, mi->name, sizeof(e.name));
+                    e.isPlayer = mi->isPlayer;
+                }
             }
-            e.isPlayer = e.nameOk && is_player_model(e.name);
-            if (g_off_flags) {
+
+            if (g_off_flags && (g_off_flags + 4u) <= WIN) {
+                e.flags = *(const uint32_t*)(win + g_off_flags);
+                e.flagsOk = true;
+            } else if (g_off_flags) {
                 uint32_t fl = 0;
                 if (lread32((uintptr_t)cur + g_off_flags, &fl)) { e.flags = fl; e.flagsOk = true; }
             }
-            e.posOk = read_entity_pos(cur, e.p, e.rawPos, &e.zeroPos);
-            if (g_off_hp) {
+
+            if (g_off_pos && (g_off_pos + 12u) <= WIN) {
+                int32_t iv[3];
+                memcpy(iv, win + g_off_pos, sizeof(iv));
+                e.zeroPos = (iv[0] == 0 && iv[1] == 0 && iv[2] == 0);
+                bool big = false;
+                for (int k = 0; k < 3; k++) {
+                    long long a = iv[k] < 0 ? -(long long)iv[k] : (long long)iv[k];
+                    if (a >= 0x40000000LL) big = true;
+                }
+                if (!big) {
+                    float x = (float)iv[0] / 1024.f;
+                    float zh = (float)iv[1] / 1024.f;
+                    float yu = (float)iv[2] / 1024.f;
+                    if (isfinite(x) && isfinite(zh) && isfinite(yu)) {
+                        e.p[0] = x; e.p[1] = yu; e.p[2] = zh;
+                        e.rawPos[0] = iv[0]; e.rawPos[1] = iv[1]; e.rawPos[2] = iv[2];
+                        e.posOk = true;
+                    }
+                }
+            } else {
+                e.posOk = read_entity_pos(cur, e.p, e.rawPos, &e.zeroPos);
+            }
+
+            if (g_off_hp && (g_off_hp + 4u) <= WIN) {
+                int32_t hv = *(const int32_t*)(win + g_off_hp);
+                if (hv >= 0 && hv <= (int)E15_HP_MAX) { e.hp = (int)hv; e.hpValid = true; }
+                e.hpDead = e.hpValid && e.hp <= 0;
+            } else if (g_off_hp) {
                 int32_t hv = 0;
                 if (lread((uintptr_t)cur + g_off_hp, &hv, 4)) {
-                    if (hv >= 0 && hv <= (int)E15_HP_MAX) {
-                        e.hp = (int)hv;
-                        e.hpValid = true;
-                    }
+                    if (hv >= 0 && hv <= (int)E15_HP_MAX) { e.hp = (int)hv; e.hpValid = true; }
                 }
                 e.hpDead = e.hpValid && e.hp <= 0;
             }
-            if (g_off_dead) {
-                uint32_t dv = lread32_silent((uintptr_t)cur + g_off_dead);
-                e.deadOff = (dv != 0);
+            if (g_off_dead && (g_off_dead + 4u) <= WIN) {
+                e.deadOff = (*(const uint32_t*)(win + g_off_dead) != 0);
+            } else if (g_off_dead) {
+                e.deadOff = (lread32_silent((uintptr_t)cur + g_off_dead) != 0);
             }
-            if (e.posOk && g_camObj) {
-                float cp[3] = { 0, 0, 0 };
-                if (lread((uintptr_t)(g_base + E15_CAMPOS_RVA), cp, sizeof(cp))) {
-                    float dx = e.p[0] - cp[0];
-                    float dy = e.p[1] - cp[2];
-                    float dz = e.p[2] - cp[1];
-                    float d = sqrtf(dx * dx + dy * dy + dz * dz);
-                    if (isfinite(d)) { e.dist = d; e.hasDist = true; }
-                }
+
+            if (e.posOk && camPosOk) {
+                float dx = e.p[0] - cp[0];
+                float dy = e.p[1] - cp[2];
+                float dz = e.p[2] - cp[1];
+                float d = sqrtf(dx * dx + dy * dy + dz * dz);
+                if (isfinite(d)) { e.dist = d; e.hasDist = true; }
             }
             g_entN++;
         }

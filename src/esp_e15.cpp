@@ -72,7 +72,38 @@ float g_e15_stat_h_near = 0.f, g_e15_stat_h_far = 0.f;
 float g_e15_stat_aim_r = 0.f;
 int   g_e15_aim_target_ok = 0;
 
-/* ---------------- logging (stack only) ---------------- */
+/* ---------------- D1 per-frame instrumentation ---------------- */
+static volatile LONG g_ctr_eng_calls = 0;   /* guarded indirect engine calls */
+static volatile LONG g_ctr_log_lines = 0;   /* e15_log lines emitted */
+static double g_pt_total_us = 0.0;          /* whole esp_e15_frame */
+static double g_pt_read_us = 0.0;           /* gather + team + matrix + cam */
+static double g_pt_sample_us = 0.0;         /* silhouette vertex/bone collect */
+static double g_pt_project_us = 0.0;        /* world -> screen projection */
+static double g_pt_draw_us = 0.0;           /* ImGui draw list emission */
+static double g_pt_log_us = 0.0;            /* e15_log -> file append (buffered) */
+
+static ULONGLONG s_qpcFreq = 0;
+static double e15_now_us(void)
+{
+    LARGE_INTEGER c, f;
+    if (s_qpcFreq == 0) {
+        QueryPerformanceFrequency(&f);
+        s_qpcFreq = (ULONGLONG)f.QuadPart;
+    }
+    QueryPerformanceCounter(&c);
+    if (s_qpcFreq == 0) return 0.0;
+    return (double)c.QuadPart * 1000000.0 / (double)s_qpcFreq;
+}
+
+/* ---------------- logging (stack only, buffered) ---------------- */
+/* Ring buffer: in-frame logging never touches the file. A 1 Hz flusher
+   drains accumulated lines in one open/append/close cycle. */
+#define E15_LOG_BUF_N     256
+#define E15_LOG_BUF_LEN   560
+static char    s_logBuf[E15_LOG_BUF_N][E15_LOG_BUF_LEN];
+static volatile LONG s_logHead = 0;          /* monotonik satir sayaci */
+static volatile LONG s_logFlushUntil = 0;    /* 0 = flush engelli (henuz 1 sn) */
+
 static void raw_log_file(const char* path, const char* msg)
 {
     if (!path || !msg) return;
@@ -92,15 +123,61 @@ static void raw_log_file(const char* path, const char* msg)
     CloseHandle(h);
 }
 
+static ULONGLONG s_lastFlushMs = 0;
+
+/* Batched flusher: drains ring buffer lines into cheat.log in one append.
+   Called at most once per second; in-frame cost is a single open/write/close
+   for the whole batch, never one open per line. */
+static void e15_flush(void)
+{
+    LONG head = InterlockedCompareExchange(&s_logHead, 0, 0);
+    LONG until = InterlockedCompareExchange(&s_logFlushUntil, 0, 0);
+    if (head <= until) { s_logFlushUntil = head; return; }
+    if (head - until > E15_LOG_BUF_N) until = head - E15_LOG_BUF_N;
+
+    double t0 = e15_now_us();
+    HANDLE h = CreateFileA("C:\\zula\\cheat.log", FILE_APPEND_DATA,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h != INVALID_HANDLE_VALUE) {
+        for (LONG i = until; i < head; i++) {
+            const char* line = s_logBuf[i % E15_LOG_BUF_N];
+            DWORD len = (DWORD)strlen(line);
+            DWORD wr = 0;
+            WriteFile(h, line, len, &wr, NULL);
+        }
+        CloseHandle(h);
+    }
+    s_logFlushUntil = head;
+    g_pt_log_us += e15_now_us() - t0;
+}
+
 static void e15_log(const char* fmt, ...)
 {
-    char b[560];
+    char b[E15_LOG_BUF_LEN];
     va_list a;
     va_start(a, fmt);
     vsnprintf(b, sizeof(b), fmt, a);
     va_end(a);
     b[sizeof(b) - 1] = 0;
-    raw_log_file("C:\\zula\\cheat.log", b);
+
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    char line[576];
+    int n = snprintf(line, sizeof(line), "[%02d:%02d:%02d] %s\r\n",
+                     (int)t.wHour, (int)t.wMinute, (int)t.wSecond, b);
+    if (n <= 0) return;
+
+    LONG head = InterlockedIncrement(&s_logHead) - 1;
+    memcpy(s_logBuf[head % E15_LOG_BUF_N], line, sizeof(s_logBuf[0]));
+    s_logBuf[head % E15_LOG_BUF_N][sizeof(s_logBuf[0]) - 1] = 0;
+    InterlockedIncrement(&g_ctr_log_lines);
+
+    ULONGLONG now = GetTickCount64();
+    if (!s_lastFlushMs || now - s_lastFlushMs >= 1000) {
+        s_lastFlushMs = now;
+        e15_flush();
+    }
 }
 
 /* ---------------- safe memory access (range + align + class) ---------------- */
@@ -402,6 +479,7 @@ static void exports_resolve(HMODULE hm)
 static void* safe_ent_next(void* e)
 {
     if (!g_ent_next || g_seh_off[SEH_ENT_NEXT]) return NULL;
+    InterlockedIncrement(&g_ctr_eng_calls);
     void* r = NULL;
     __try { r = g_ent_next(e); }
     __except (EXCEPTION_EXECUTE_HANDLER) { seh_note_fail(SEH_ENT_NEXT); return NULL; }
@@ -412,6 +490,7 @@ static void* safe_ent_next(void* e)
 static bool safe_vec_to_screen(float v[3])
 {
     if (!g_vec_to_screen || g_seh_off[SEH_V2S]) return false;
+    InterlockedIncrement(&g_ctr_eng_calls);
     __try { g_vec_to_screen(v); }
     __except (EXCEPTION_EXECUTE_HANDLER) { seh_note_fail(SEH_V2S); return false; }
     seh_note_ok(SEH_V2S);
@@ -422,6 +501,7 @@ static bool safe_vec_to_screen(float v[3])
 static bool safe_ctrace(const float from[3], const float to[3], float mode, float* out)
 {
     if (!g_c_trace || g_seh_off[SEH_CTRACE]) return false;
+    InterlockedIncrement(&g_ctr_eng_calls);
     float r = 0.f;
     __try { r = g_c_trace(from, to, mode); }
     __except (EXCEPTION_EXECUTE_HANDLER) { seh_note_fail(SEH_CTRACE); return false; }
@@ -434,6 +514,7 @@ static bool safe_ctrace(const float from[3], const float to[3], float mode, floa
 static void* safe_proc_local(void)
 {
     if (!g_proc_local || g_seh_off[SEH_PROC_LOCAL]) return NULL;
+    InterlockedIncrement(&g_ctr_eng_calls);
     void* r = NULL;
     __try { r = g_proc_local(); }
     __except (EXCEPTION_EXECUTE_HANDLER) { seh_note_fail(SEH_PROC_LOCAL); return NULL; }
@@ -444,6 +525,7 @@ static void* safe_proc_local(void)
 static int safe_ent_bones(void* ent)
 {
     if (!g_ent_bones || g_seh_off[SEH_BONES]) return -1;
+    InterlockedIncrement(&g_ctr_eng_calls);
     int r = -1;
     __try { r = g_ent_bones(ent); }
     __except (EXCEPTION_EXECUTE_HANDLER) { seh_note_fail(SEH_BONES); return -1; }
@@ -454,6 +536,7 @@ static int safe_ent_bones(void* ent)
 static int safe_ent_boneparent(void* ent, int bone)
 {
     if (!g_ent_boneparent || g_seh_off[SEH_BONEPARENT]) return 0;
+    InterlockedIncrement(&g_ctr_eng_calls);
     int r = 0;
     __try { r = g_ent_boneparent(ent, bone); }
     __except (EXCEPTION_EXECUTE_HANDLER) { seh_note_fail(SEH_BONEPARENT); return 0; }
@@ -464,6 +547,7 @@ static int safe_ent_boneparent(void* ent, int bone)
 static bool safe_vec_for_bone(float out[3], void* ent, int bone)
 {
     if (!g_vec_for_bone || g_seh_off[SEH_VEC_BONE]) return false;
+    InterlockedIncrement(&g_ctr_eng_calls);
     out[0] = out[1] = out[2] = 0.f;
     __try { g_vec_for_bone(out, ent, bone); }
     __except (EXCEPTION_EXECUTE_HANDLER) { seh_note_fail(SEH_VEC_BONE); return false; }
@@ -474,6 +558,7 @@ static bool safe_vec_for_bone(float out[3], void* ent, int bone)
 static bool safe_vec_for_vertex(float out[3], void* ent, int idx)
 {
     if (!g_vec_for_vertex || g_seh_off[SEH_VEC_VERTEX]) return false;
+    InterlockedIncrement(&g_ctr_eng_calls);
     out[0] = out[1] = out[2] = 0.f;
     __try { g_vec_for_vertex(out, ent, idx); }
     __except (EXCEPTION_EXECUTE_HANDLER) { seh_note_fail(SEH_VEC_VERTEX); return false; }
@@ -484,6 +569,7 @@ static bool safe_vec_for_vertex(float out[3], void* ent, int idx)
 static int safe_ent_var(pfn_ent_var fn, int kind, void* ent)
 {
     if (!fn || g_seh_off[kind]) return -1;
+    InterlockedIncrement(&g_ctr_eng_calls);
     int r = -1;
     __try { r = fn(ent); }
     __except (EXCEPTION_EXECUTE_HANDLER) { seh_note_fail(kind); return -1; }
@@ -1619,6 +1705,7 @@ static void measure_entity(E15EntRec& e, E15Trk* t, const float m[16],
 
     E15Pts* pts = &g_ptsBuf;
     memset(pts, 0, sizeof(*pts));
+    double s0 = e15_now_us();
     int nv = collect_silhouette_vertex(e, pts);
     if (nv >= 4) {
         out->path = E15_PATH_VERTEX;
@@ -1627,6 +1714,7 @@ static void measure_entity(E15EntRec& e, E15Trk* t, const float m[16],
         if (nb >= 4) out->path = E15_PATH_BONE;
         else out->path = E15_PATH_FAIL;
     }
+    g_pt_sample_us += e15_now_us() - s0;
     out->cand = pts->n;
     if (pts->n < 4) return;
 
@@ -1648,6 +1736,7 @@ static void measure_entity(E15EntRec& e, E15Trk* t, const float m[16],
 
     int proj = 0;
     int rej = pts->rejN;
+    double p0 = e15_now_us();
     for (int i = 0; i < pts->n; i++) {
         float sx = 0.f, sy = 0.f;
         if (!project_manual(m, pts->wp[i], vx, vy, vw, vh, &sx, &sy)) {
@@ -1660,6 +1749,7 @@ static void measure_entity(E15EntRec& e, E15Trk* t, const float m[16],
         pts->sy[proj] = sy;
         proj++;
     }
+    g_pt_project_us += e15_now_us() - p0;
     out->rej = rej;
     out->boneRejN = pts->boneRejN;
     for (int i = 0; i < pts->boneRejN && i < 5; i++) out->boneRej[i] = pts->boneRej[i];
@@ -1869,6 +1959,7 @@ static void draw_entity(ImDrawList* dl, const E15EntRec& e, E15Trk* t,
                         float baseH)
 {
     if (!dl || !t) return;
+    double d0 = e15_now_us();
     float pad = ((r - l) < (b - t0) ? (r - l) : (b - t0)) * 0.015f;
     l -= pad; t0 -= pad; r += pad; b += pad;
     /* edge clamp */
@@ -1960,6 +2051,7 @@ static void draw_entity(ImDrawList* dl, const E15EntRec& e, E15Trk* t,
         e15_draw_text(dl, font, fsz * 0.85f, ImVec2(r + 3.f, t0 + fsz + 2.f), col, tb);
     }
     (void)through;
+    g_pt_draw_us += e15_now_us() - d0;
 }
 
 /* ---------------- per-entity pipeline ---------------- */
@@ -2771,13 +2863,20 @@ static double g_perfMsSum = 0.0;
 static double g_perfMsMax = 0.0;
 static ULONGLONG g_perfSec = 0;
 static LONG g_readsPrev = 0;
+static LONG g_perfEngPrev = 0;
+static LONG g_perfLinePrev = 0;
+static int  g_perfDrawnSum = 0;
 
 void esp_e15_frame(void)
 {
-    LARGE_INTEGER q0, q1, qf;
-    QueryPerformanceCounter(&q0);
-    static LARGE_INTEGER freq = { 0 };
-    if (freq.QuadPart == 0) QueryPerformanceFrequency(&freq);
+    double t0 = e15_now_us();
+    g_pt_total_us = 0.0;
+    g_pt_read_us = 0.0;
+    g_pt_sample_us = 0.0;
+    g_pt_project_us = 0.0;
+    g_pt_draw_us = 0.0;
+    g_pt_log_us = 0.0;
+
     if (!g_init_done) e15_init_once();
     g_e15_stat_proj = g_e15_stat_box = g_e15_stat_fill = g_e15_stat_snap = 0;
     g_e15_stat_name = g_e15_stat_dist = g_e15_stat_hp = g_e15_stat_hp_valid = 0;
@@ -2824,6 +2923,7 @@ void esp_e15_frame(void)
             g_camOk = true;
         }
     }
+    g_pt_read_us = e15_now_us() - t0;
 
     for (int i = 0; i < g_entN; i++) {
         E15EntRec& e = g_ent[i];
@@ -2843,17 +2943,17 @@ void esp_e15_frame(void)
     flags_tick();
     aim_tick(m, matOk && !skipFrame, vw, vh);
 
-    QueryPerformanceCounter(&q1);
-    double ms = (freq.QuadPart > 0)
-        ? (double)(q1.QuadPart - q0.QuadPart) * 1000.0 / (double)freq.QuadPart
-        : 0.0;
-    if (ms < 0.0) ms = 0.0;
-    g_e15_last_ms = (float)ms;
+    g_pt_total_us = e15_now_us() - t0;
+    g_e15_last_ms = (float)(g_pt_total_us / 1000.0);
+
     g_perfFrames++;
-    g_perfMsSum += ms;
-    if (ms > g_perfMsMax) g_perfMsMax = ms;
+    g_perfMsSum += g_pt_total_us / 1000.0;
+    if (g_pt_total_us / 1000.0 > g_perfMsMax) g_perfMsMax = g_pt_total_us / 1000.0;
+    g_perfDrawnSum += g_e15_drawn;
+
     ULONGLONG now = g_nowMs;
-    if (!g_perfWin) { g_perfWin = now; g_perfSec = now; g_readsPrev = g_e15_reads; }
+    if (!g_perfWin) { g_perfWin = now; g_perfSec = now; g_readsPrev = g_e15_reads;
+                      g_perfEngPrev = g_ctr_eng_calls; g_perfLinePrev = g_ctr_log_lines; }
     if (now - g_perfSec >= 1000) {
         LONG r = g_e15_reads;
         g_e15_reads_s = (int)(r - g_readsPrev);
@@ -2862,12 +2962,25 @@ void esp_e15_frame(void)
     }
     if (now - g_perfWin >= 5000 && g_perfFrames > 0) {
         double avg = g_perfMsSum / (double)g_perfFrames;
-        e15_log("[E15][PERF] 5s frames=%d avg=%.2fms max=%.2fms reads_s=%d seh=%ld",
-                g_perfFrames, avg, g_perfMsMax, g_e15_reads_s, (long)g_seh_total);
+        LONG eng = g_ctr_eng_calls - g_perfEngPrev;
+        LONG lines = g_ctr_log_lines - g_perfLinePrev;
+        e15_log("[E15][PERF] frames=%d avg=%.2fms max=%.2fms reads_s=%d "
+                "ioctl/f=%.1f eng/f=%.1f log/f=%.2f drawn/f=%.1f "
+                "read=%.0fus sample=%.0fus proj=%.0fus draw=%.0fus log=%.0fus total=%.0fus",
+                g_perfFrames, avg, g_perfMsMax, g_e15_reads_s,
+                (double)g_e15_reads_s / (double)g_perfFrames,
+                (double)eng / (double)g_perfFrames,
+                (double)lines / (double)g_perfFrames,
+                (double)g_perfDrawnSum / (double)g_perfFrames,
+                g_pt_read_us, g_pt_sample_us, g_pt_project_us,
+                g_pt_draw_us, g_pt_log_us, g_pt_total_us);
         g_perfWin = now;
         g_perfFrames = 0;
         g_perfMsSum = 0.0;
         g_perfMsMax = 0.0;
+        g_perfEngPrev = g_ctr_eng_calls;
+        g_perfLinePrev = g_ctr_log_lines;
+        g_perfDrawnSum = 0;
     }
 }
 

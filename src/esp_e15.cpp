@@ -3051,6 +3051,7 @@ static ULONGLONG g_perfSec = 0;
 static LONG g_readsPrev = 0;
 static LONG g_perfEngPrev = 0;
 static LONG g_perfLinePrev = 0;
+static LONG g_perfWritePrev = 0;
 static int  g_perfDrawnSum = 0;
 
 void esp_e15_frame(void)
@@ -3151,7 +3152,8 @@ void esp_e15_frame(void)
 
     ULONGLONG now = g_nowMs;
     if (!g_perfWin) { g_perfWin = now; g_perfSec = now; g_readsPrev = g_e15_reads;
-                      g_perfEngPrev = g_ctr_eng_calls; g_perfLinePrev = g_ctr_log_lines; }
+                      g_perfEngPrev = g_ctr_eng_calls; g_perfLinePrev = g_ctr_log_lines;
+                      g_perfWritePrev = g_e15_writes; }
     if (now - g_perfSec >= 1000) {
         LONG r = g_e15_reads;
         g_e15_reads_s = (int)(r - g_readsPrev);
@@ -3162,14 +3164,16 @@ void esp_e15_frame(void)
         double avg = g_perfMsSum / (double)g_perfFrames;
         LONG eng = g_ctr_eng_calls - g_perfEngPrev;
         LONG lines = g_ctr_log_lines - g_perfLinePrev;
+        LONG writes = g_e15_writes - g_perfWritePrev;
         e15_log("[E15][PERF] frames=%d avg=%.2fms max=%.2fms reads_s=%d "
-                "ioctl/f=%.1f eng/f=%.1f log/f=%.2f drawn/f=%.1f "
+                "ioctl/f=%.1f eng/f=%.1f log/f=%.2f drawn/f=%.1f writes/f=%.2f "
                 "read=%.0fus sample=%.0fus proj=%.0fus draw=%.0fus log=%.0fus total=%.0fus",
                 g_perfFrames, avg, g_perfMsMax, g_e15_reads_s,
                 (double)g_e15_reads_s / (double)g_perfFrames,
                 (double)eng / (double)g_perfFrames,
                 (double)lines / (double)g_perfFrames,
                 (double)g_perfDrawnSum / (double)g_perfFrames,
+                (double)writes / (double)g_perfFrames,
                 g_pt_read_us, g_pt_sample_us, g_pt_project_us,
                 g_pt_draw_us, g_pt_log_us, g_pt_total_us);
         g_perfWin = now;
@@ -3178,6 +3182,7 @@ void esp_e15_frame(void)
         g_perfMsMax = 0.0;
         g_perfEngPrev = g_ctr_eng_calls;
         g_perfLinePrev = g_ctr_log_lines;
+        g_perfWritePrev = g_e15_writes;
         g_perfDrawnSum = 0;
     }
 }

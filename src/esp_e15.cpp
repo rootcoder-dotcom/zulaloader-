@@ -54,6 +54,8 @@ extern volatile bool g_open;
 #define E15_NEAR_INFO_UNITS 6000.0f    /* 60 m: hp bar + name only */
 #define E15_FAR_CULL_UNITS  16000.0f   /* 160 m: no measure / no draw */
 #define E15_MAX_DRAW        24
+#define E15_WIN             0x40u      /* per-entity batched read window */
+#define E15_LIST_REFRESH    15         /* walk structure refresh cadence */
 
 /* ---------------- telemetry globals (ui_theme.h) ---------------- */
 float g_e15_last_ms = 0.f;
@@ -892,13 +894,104 @@ static bool read_entity_pos(uint32_t ptr, float p[3], int32_t rawOut[3], bool* z
     return true;
 }
 
+static uint32_t g_walkPtrs[E15_MAX_ENT];
+static int      g_walkPtrN = 0;
+static int      g_walkRefresh = 0;
+
+/* Decode one entity window into g_ent[g_entN]. Returns true if appended. */
+static bool gather_decode(uint32_t cur, const unsigned char win[E15_WIN],
+                          const float cp[3], bool camPosOk)
+{
+    if (g_entN >= E15_MAX_ENT) return false;
+    uint32_t hdr = *(const uint32_t*)(win + 0);
+    uint32_t cls = hdr >> 24;
+
+    E15EntRec& e = g_ent[g_entN];
+    memset(&e, 0, sizeof(e));
+    e.ptr = cur;
+    e.hdr = hdr;
+    e.cls = cls;
+    e.self = (g_localPtr && cur == g_localPtr);
+
+    if (g_off_model && (g_off_model + 4u) <= E15_WIN) {
+        e.model = *(const uint32_t*)(win + g_off_model);
+    } else if (g_off_model) {
+        e.model = lread32_silent((uintptr_t)cur + g_off_model);
+    }
+    e.modelOk = (e.model >= 0x10000u);
+    if (e.modelOk) {
+        E15ModelInfo* mi = model_cache_get(e.model);
+        if (mi) {
+            e.nameOk = mi->nameOk;
+            memcpy(e.name, mi->name, sizeof(e.name));
+            e.isPlayer = mi->isPlayer;
+        }
+    }
+
+    if (g_off_flags && (g_off_flags + 4u) <= E15_WIN) {
+        e.flags = *(const uint32_t*)(win + g_off_flags);
+        e.flagsOk = true;
+    } else if (g_off_flags) {
+        uint32_t fl = 0;
+        if (lread32((uintptr_t)cur + g_off_flags, &fl)) { e.flags = fl; e.flagsOk = true; }
+    }
+
+    if (g_off_pos && (g_off_pos + 12u) <= E15_WIN) {
+        int32_t iv[3];
+        memcpy(iv, win + g_off_pos, sizeof(iv));
+        e.zeroPos = (iv[0] == 0 && iv[1] == 0 && iv[2] == 0);
+        bool big = false;
+        for (int k = 0; k < 3; k++) {
+            long long a = iv[k] < 0 ? -(long long)iv[k] : (long long)iv[k];
+            if (a >= 0x40000000LL) big = true;
+        }
+        if (!big) {
+            float x = (float)iv[0] / 1024.f;
+            float zh = (float)iv[1] / 1024.f;
+            float yu = (float)iv[2] / 1024.f;
+            if (isfinite(x) && isfinite(zh) && isfinite(yu)) {
+                e.p[0] = x; e.p[1] = yu; e.p[2] = zh;
+                e.rawPos[0] = iv[0]; e.rawPos[1] = iv[1]; e.rawPos[2] = iv[2];
+                e.posOk = true;
+            }
+        }
+    } else {
+        e.posOk = read_entity_pos(cur, e.p, e.rawPos, &e.zeroPos);
+    }
+
+    if (g_off_hp && (g_off_hp + 4u) <= E15_WIN) {
+        int32_t hv = *(const int32_t*)(win + g_off_hp);
+        if (hv >= 0 && hv <= (int)E15_HP_MAX) { e.hp = (int)hv; e.hpValid = true; }
+        e.hpDead = e.hpValid && e.hp <= 0;
+    } else if (g_off_hp) {
+        int32_t hv = 0;
+        if (lread((uintptr_t)cur + g_off_hp, &hv, 4)) {
+            if (hv >= 0 && hv <= (int)E15_HP_MAX) { e.hp = (int)hv; e.hpValid = true; }
+        }
+        e.hpDead = e.hpValid && e.hp <= 0;
+    }
+    if (g_off_dead && (g_off_dead + 4u) <= E15_WIN) {
+        e.deadOff = (*(const uint32_t*)(win + g_off_dead) != 0);
+    } else if (g_off_dead) {
+        e.deadOff = (lread32_silent((uintptr_t)cur + g_off_dead) != 0);
+    }
+
+    if (e.posOk && camPosOk) {
+        float dx = e.p[0] - cp[0];
+        float dy = e.p[1] - cp[2];
+        float dz = e.p[2] - cp[1];
+        float d = sqrtf(dx * dx + dy * dy + dz * dz);
+        if (isfinite(d)) { e.dist = d; e.hasDist = true; }
+    }
+    g_entN++;
+    return true;
+}
+
 static void gather_entities(void)
 {
     g_entN = 0;
     g_walkCount = 0;
     g_walkRepeat = false;
-    g_localOk = false;
-    g_localPtr = 0;
     g_camObj = 0;
 
     if (!g_base || !g_ev) return;
@@ -911,134 +1004,74 @@ static void gather_entities(void)
         camPosOk = isfinite(cp[0]) && isfinite(cp[1]) && isfinite(cp[2]);
     }
 
-    g_localPtr = resolve_local_player();
-    g_localOk = (g_localPtr != 0);
-
     uint32_t head = lread32_silent(g_base + E15_LIST_RVA);
-    if (!head) return;
+    if (!head) { g_walkPtrN = 0; g_walkRefresh = 0; g_localOk = false; g_localPtr = 0; return; }
     uint32_t hmin = lread32_silent(g_base + E15_HEAPMIN_RVA);
     uint32_t hmax = lread32_silent(g_base + E15_HEAPMAX_RVA);
     bool useArena = (hmin && hmax && hmin < hmax);
 
-    uint32_t cur = head;
-    uint32_t last[E15_REPEAT_WIN];
-    memset(last, 0, sizeof(last));
-    int lastN = 0;
+    const bool refresh = (g_walkRefresh <= 0);
 
-    /* D2.1: single window read per node substitutes individual hdr/model/pos/
-       flags reads. Window 0x40 covers offsets 0..0x40 (model 0xC, pos 0x10,
-       flags 0x34); hp/team/dead fall back to per-field reads when out of range. */
-    const uint32_t WIN = 0x40u;
-    while (cur && g_walkCount < E15_MAX_WALK) {
-        if (cur < 0x10000u || (cur & 3u)) break;
-        for (int i = 0; i < E15_REPEAT_WIN; i++) {
-            if (last[i] == cur) { g_walkRepeat = true; break; }
-        }
-        if (g_walkRepeat) {
-            e15_log("[E15] walk STOP repeat ptr=0x%08X at step=%d", cur, g_walkCount);
-            break;
-        }
-        last[lastN % E15_REPEAT_WIN] = cur;
-        lastN++;
-        g_walkCount++;
+    if (refresh) {
+        /* local player resolution + full list walk only once per cadence */
+        g_localPtr = resolve_local_player();
+        g_localOk = (g_localPtr != 0);
+        g_walkPtrN = 0;
 
-        unsigned char win[WIN];
-        bool winOk = lread((uintptr_t)cur, win, sizeof(win));
-        uint32_t hdr = winOk ? *(const uint32_t*)(win + 0) : 0u;
-        uint32_t cls = hdr >> 24;
-        bool classOk = winOk && (cls == E15_CLASS_ENTITY_A || cls == E15_CLASS_ENTITY_B);
-        bool inArena = !useArena || (cur >= hmin && cur < hmax);
+        uint32_t cur = head;
+        uint32_t last[E15_REPEAT_WIN];
+        memset(last, 0, sizeof(last));
+        int lastN = 0;
 
-        if (inArena && classOk && g_entN < E15_MAX_ENT) {
-            E15EntRec& e = g_ent[g_entN];
-            memset(&e, 0, sizeof(e));
-            e.ptr = cur;
-            e.hdr = hdr;
-            e.cls = cls;
-            e.self = (g_localPtr && cur == g_localPtr);
-
-            if (g_off_model && (g_off_model + 4u) <= WIN) {
-                e.model = *(const uint32_t*)(win + g_off_model);
-            } else if (g_off_model) {
-                e.model = lread32_silent((uintptr_t)cur + g_off_model);
+        while (cur && g_walkCount < E15_MAX_WALK) {
+            if (cur < 0x10000u || (cur & 3u)) break;
+            for (int i = 0; i < E15_REPEAT_WIN; i++) {
+                if (last[i] == cur) { g_walkRepeat = true; break; }
             }
-            e.modelOk = (e.model >= 0x10000u);
-            if (e.modelOk) {
-                E15ModelInfo* mi = model_cache_get(e.model);
-                if (mi) {
-                    e.nameOk = mi->nameOk;
-                    memcpy(e.name, mi->name, sizeof(e.name));
-                    e.isPlayer = mi->isPlayer;
+            if (g_walkRepeat) {
+                e15_log("[E15] walk STOP repeat ptr=0x%08X at step=%d", cur, g_walkCount);
+                break;
+            }
+            last[lastN % E15_REPEAT_WIN] = cur;
+            lastN++;
+            g_walkCount++;
+
+            unsigned char win[E15_WIN];
+            if (lread((uintptr_t)cur, win, sizeof(win))) {
+                uint32_t cls = (*(const uint32_t*)(win + 0)) >> 24;
+                bool classOk = (cls == E15_CLASS_ENTITY_A || cls == E15_CLASS_ENTITY_B);
+                bool inArena = !useArena || (cur >= hmin && cur < hmax);
+                if (inArena && classOk) {
+                    if (g_walkPtrN < E15_MAX_ENT) g_walkPtrs[g_walkPtrN++] = cur;
+                    gather_decode(cur, win, cp, camPosOk);
                 }
             }
 
-            if (g_off_flags && (g_off_flags + 4u) <= WIN) {
-                e.flags = *(const uint32_t*)(win + g_off_flags);
-                e.flagsOk = true;
-            } else if (g_off_flags) {
-                uint32_t fl = 0;
-                if (lread32((uintptr_t)cur + g_off_flags, &fl)) { e.flags = fl; e.flagsOk = true; }
+            uint32_t nxt = 0;
+            void* np = safe_ent_next((void*)(uintptr_t)cur);
+            if (np) nxt = (uint32_t)(uintptr_t)np;
+            else if (!g_ent_next || g_seh_off[SEH_ENT_NEXT]) {
+                nxt = lread32_silent((uintptr_t)cur + 4u);
             }
-
-            if (g_off_pos && (g_off_pos + 12u) <= WIN) {
-                int32_t iv[3];
-                memcpy(iv, win + g_off_pos, sizeof(iv));
-                e.zeroPos = (iv[0] == 0 && iv[1] == 0 && iv[2] == 0);
-                bool big = false;
-                for (int k = 0; k < 3; k++) {
-                    long long a = iv[k] < 0 ? -(long long)iv[k] : (long long)iv[k];
-                    if (a >= 0x40000000LL) big = true;
-                }
-                if (!big) {
-                    float x = (float)iv[0] / 1024.f;
-                    float zh = (float)iv[1] / 1024.f;
-                    float yu = (float)iv[2] / 1024.f;
-                    if (isfinite(x) && isfinite(zh) && isfinite(yu)) {
-                        e.p[0] = x; e.p[1] = yu; e.p[2] = zh;
-                        e.rawPos[0] = iv[0]; e.rawPos[1] = iv[1]; e.rawPos[2] = iv[2];
-                        e.posOk = true;
-                    }
-                }
-            } else {
-                e.posOk = read_entity_pos(cur, e.p, e.rawPos, &e.zeroPos);
-            }
-
-            if (g_off_hp && (g_off_hp + 4u) <= WIN) {
-                int32_t hv = *(const int32_t*)(win + g_off_hp);
-                if (hv >= 0 && hv <= (int)E15_HP_MAX) { e.hp = (int)hv; e.hpValid = true; }
-                e.hpDead = e.hpValid && e.hp <= 0;
-            } else if (g_off_hp) {
-                int32_t hv = 0;
-                if (lread((uintptr_t)cur + g_off_hp, &hv, 4)) {
-                    if (hv >= 0 && hv <= (int)E15_HP_MAX) { e.hp = (int)hv; e.hpValid = true; }
-                }
-                e.hpDead = e.hpValid && e.hp <= 0;
-            }
-            if (g_off_dead && (g_off_dead + 4u) <= WIN) {
-                e.deadOff = (*(const uint32_t*)(win + g_off_dead) != 0);
-            } else if (g_off_dead) {
-                e.deadOff = (lread32_silent((uintptr_t)cur + g_off_dead) != 0);
-            }
-
-            if (e.posOk && camPosOk) {
-                float dx = e.p[0] - cp[0];
-                float dy = e.p[1] - cp[2];
-                float dz = e.p[2] - cp[1];
-                float d = sqrtf(dx * dx + dy * dy + dz * dz);
-                if (isfinite(d)) { e.dist = d; e.hasDist = true; }
-            }
-            g_entN++;
+            if (!nxt || nxt == cur) break;
+            cur = nxt;
         }
-
-        uint32_t nxt = 0;
-        void* np = safe_ent_next((void*)(uintptr_t)cur);
-        if (np) nxt = (uint32_t)(uintptr_t)np;
-        else if (!g_ent_next || g_seh_off[SEH_ENT_NEXT]) {
-            /* ent_next yok/SEH kapali: yalniz dogrudan +0x04 okumasi */
-            nxt = lread32_silent((uintptr_t)cur + 4u);
+        g_walkRefresh = E15_LIST_REFRESH;
+    } else {
+        /* cached list: refresh per-entity fields (position/hp/flags) but not
+           the walk structure (no ent_next engine calls this frame). */
+        --g_walkRefresh;
+        for (int i = 0; i < g_walkPtrN && g_entN < E15_MAX_ENT; i++) {
+            uint32_t cur = g_walkPtrs[i];
+            if (cur < 0x10000u || (cur & 3u)) continue;
+            bool inArena = !useArena || (cur >= hmin && cur < hmax);
+            if (!inArena) continue;
+            unsigned char win[E15_WIN];
+            if (!lread((uintptr_t)cur, win, sizeof(win))) continue;
+            uint32_t cls = (*(const uint32_t*)(win + 0)) >> 24;
+            if (cls != E15_CLASS_ENTITY_A && cls != E15_CLASS_ENTITY_B) continue;
+            gather_decode(cur, win, cp, camPosOk);
         }
-        if (!nxt || nxt == cur) break;
-        cur = nxt;
     }
 }
 
@@ -2306,8 +2339,12 @@ static void process_entity(E15EntRec& e, const float m[16],
         }
     }
 
-    /* visibility */
-    t->vis = entity_visibility(e, measured ? &ms : NULL, g_camEsp, t->lastWorldH);
+    /* visibility: c_trace only needed for wall hide (0) / distinct color (1)
+       or aim visibility. Default wall=2 (opaque) skips the 3 c_trace/frame. */
+    if (cfg.wall < 2 || cfg.aimVis || cfg.aim)
+        t->vis = entity_visibility(e, measured ? &ms : NULL, g_camEsp, t->lastWorldH);
+    else
+        t->vis = 2;
 
     bool deadState = (t->state == E15_ST_DEAD);
     bool drawThis = allowDraw && !deadState && g_phase >= 4;

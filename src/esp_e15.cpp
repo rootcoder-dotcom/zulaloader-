@@ -51,6 +51,9 @@ extern volatile bool g_open;
 #define E15_SPAWN_JUMP      300.0f
 #define E15_NEAR_MODEL_M    25.0f
 #define E15_MAX_FRAME_MS    9.0f
+#define E15_NEAR_INFO_UNITS 6000.0f    /* 60 m: hp bar + name only */
+#define E15_FAR_CULL_UNITS  16000.0f   /* 160 m: no measure / no draw */
+#define E15_MAX_DRAW        24
 
 /* ---------------- telemetry globals (ui_theme.h) ---------------- */
 float g_e15_last_ms = 0.f;
@@ -2158,8 +2161,11 @@ static void draw_entity(ImDrawList* dl, const E15EntRec& e, E15Trk* t,
     if (fsz > 48.f) fsz = 48.f;
     g_e15_stat_font = fsz;
 
+    /* hp bar / name only when closer than info range */
+    const bool nearInfo = (!e.hasDist || e.dist <= E15_NEAR_INFO_UNITS);
+
     /* name + distance 4px above top edge */
-    if (cfg.nm) {
+    if (nearInfo && cfg.nm) {
         char nm[96];
         const char* src = e.nameOk ? e.name : "?";
         if (cfg.dist && e.hasDist) {
@@ -2174,7 +2180,7 @@ static void draw_entity(ImDrawList* dl, const E15EntRec& e, E15Trk* t,
         if (ty < vy) ty = t0 + 2.f;
         e15_draw_text(dl, font, fsz, ImVec2(l, ty), col, nm);
         g_e15_stat_name++;
-    } else if (cfg.dist && e.hasDist) {
+    } else if (nearInfo && cfg.dist && e.hasDist) {
         char db[32];
         snprintf(db, sizeof(db), "%.0fm", e.dist / E15_UNITS_PER_M);
         float ty = t0 - 4.f - fsz;
@@ -2184,7 +2190,7 @@ static void draw_entity(ImDrawList* dl, const E15EntRec& e, E15Trk* t,
     }
 
     /* hp bar outside left of box */
-    if (cfg.hpBar && e.hpValid) {
+    if (nearInfo && cfg.hpBar && e.hpValid) {
         float ratio = (float)e.hp / 100.f;
         ratio = e15_clampf(ratio, 0.f, 1.f);
         float bw = 3.f;
@@ -2230,6 +2236,13 @@ static void process_entity(E15EntRec& e, const float m[16],
 
     /* skip drawing for non-player models, but keep tracker state */
     if (!e.isPlayer || e.self) {
+        t->vis = 2;
+        return;
+    }
+
+    /* D2.4: beyond 160 m vanish entirely (no measure, no draw); tracker state
+       is still advanced by trk_update_state in the frame loop. */
+    if (e.hasDist && e.dist > E15_FAR_CULL_UNITS) {
         t->vis = 2;
         return;
     }
@@ -2434,11 +2447,13 @@ static void process_entity(E15EntRec& e, const float m[16],
             if (e.kind == 1) g_e15_stat_enemy++;
             else if (e.kind == 2) g_e15_stat_team++;
             else g_e15_stat_unk++;
-            draw_entity(dl, e, t, measured ? &ms : NULL,
-                        l, t0, r, b, vx, vy, vw, vh,
-                        colorRgb, through, alphaMul, baseH);
-            t->everDrawn = true;
-            g_e15_drawn++;
+            if (g_e15_drawn < E15_MAX_DRAW) {
+                draw_entity(dl, e, t, measured ? &ms : NULL,
+                            l, t0, r, b, vx, vy, vw, vh,
+                            colorRgb, through, alphaMul, baseH);
+                t->everDrawn = true;
+                g_e15_drawn++;
+            }
         }
     }
 }

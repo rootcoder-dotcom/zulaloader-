@@ -3090,6 +3090,8 @@ static LONG g_perfEngPrev = 0;
 static LONG g_perfLinePrev = 0;
 static LONG g_perfWritePrev = 0;
 static int  g_perfDrawnSum = 0;
+static double g_t_vp = 0.0, g_t_mat = 0.0, g_t_gather = 0.0, g_t_team = 0.0;
+static double g_t_cam = 0.0, g_t_track = 0.0, g_t_proc = 0.0;
 
 void esp_e15_frame(void)
 {
@@ -3124,19 +3126,29 @@ void esp_e15_frame(void)
     g_nowMs = GetTickCount64();
 
     float vx = 0.f, vy = 0.f, vw = 0.f, vh = 0.f;
+    double tvp = e15_now_us();
     esp_e15_get_viewport(&vx, &vy, &vw, &vh);
+    g_t_vp = e15_now_us() - tvp;
     if (cfg.hideEspMenu && g_open) g_e15_stat_hidemenu = 1;
 
     float m[16];
+    double tmat = e15_now_us();
     bool matOk = read_mat_viewproj(m);
+    g_t_mat = e15_now_us() - tmat;
     bool skipFrame = g_devResetFlag;
     if (g_devResetFlag) g_devResetFlag = false;
 
+    double tg = e15_now_us();
     gather_entities();
+    g_t_gather = e15_now_us() - tg;
     g_e15_nodes = g_entN;
+
+    double tteam = e15_now_us();
     team_update();
+    g_t_team = e15_now_us() - tteam;
 
     g_camOk = false;
+    double tcam = e15_now_us();
     if (g_base && g_ev) {
         float cp[3];
         if (lread((uintptr_t)(g_base + E15_CAMPOS_RVA), cp, sizeof(cp)) &&
@@ -3147,15 +3159,19 @@ void esp_e15_frame(void)
             g_camOk = true;
         }
     }
+    g_t_cam = e15_now_us() - tcam;
     g_pt_read_us = e15_now_us() - t0;
 
+    double ttrack = e15_now_us();
     for (int i = 0; i < g_entN; i++) {
         E15EntRec& e = g_ent[i];
         if (!e.model) continue;
         E15Trk* t = trk_find(e.ptr, true);
         if (t) trk_update_state(t, e);
     }
+    g_t_track = e15_now_us() - ttrack;
 
+    double tproc = e15_now_us();
     if (!skipFrame && matOk && (cfg.esp || cfg.aim || cfg.whMode > 0)) {
         ImDrawList* dl = ImGui::GetForegroundDrawList();
         bool allowDraw = cfg.esp && !(cfg.hideEspMenu && g_open);
@@ -3163,6 +3179,7 @@ void esp_e15_frame(void)
             process_entity(g_ent[i], m, vx, vy, vw, vh, dl, allowDraw);
         }
     }
+    g_t_proc = e15_now_us() - tproc;
 
     flags_tick();
     aim_tick(m, matOk && !skipFrame, vw, vh);
@@ -3204,7 +3221,8 @@ void esp_e15_frame(void)
         LONG writes = g_e15_writes - g_perfWritePrev;
         e15_log("[E15][PERF] frames=%d avg=%.2fms max=%.2fms reads_s=%d "
                 "ioctl/f=%.1f eng/f=%.1f log/f=%.2f drawn/f=%.1f writes/f=%.2f "
-                "read=%.0fus sample=%.0fus proj=%.0fus draw=%.0fus log=%.0fus total=%.0fus",
+                "read=%.0fus sample=%.0fus proj=%.0fus draw=%.0fus log=%.0fus total=%.0fus "
+                "vp=%.0f mat=%.0f gather=%.0f team=%.0f cam=%.0f track=%.0f proc=%.0f",
                 g_perfFrames, avg, g_perfMsMax, g_e15_reads_s,
                 (double)g_e15_reads_s / (double)g_perfFrames,
                 (double)eng / (double)g_perfFrames,
@@ -3212,7 +3230,8 @@ void esp_e15_frame(void)
                 (double)g_perfDrawnSum / (double)g_perfFrames,
                 (double)writes / (double)g_perfFrames,
                 g_pt_read_us, g_pt_sample_us, g_pt_project_us,
-                g_pt_draw_us, g_pt_log_us, g_pt_total_us);
+                g_pt_draw_us, g_pt_log_us, g_pt_total_us,
+                g_t_vp, g_t_mat, g_t_gather, g_t_team, g_t_cam, g_t_track, g_t_proc);
         g_perfWin = now;
         g_perfFrames = 0;
         g_perfMsSum = 0.0;

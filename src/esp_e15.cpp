@@ -1296,6 +1296,42 @@ struct E15Pts {
 static E15Pts g_ptsBuf;
 static int g_lodProbeCap = 64;
 
+/* D2.2: vertex positions are static per model pointer. Cache model-local
+   silhouette vertices (relative to entity origin, in wp order x, z_horiz,
+   y_up) once per model (64-way LRU). Later frames only translate + project,
+   no ent_getvertex / vec_for_vertex engine calls. */
+#define E15_VERT_CACHE_N 64
+struct E15VertCache {
+    uint32_t model;
+    uint32_t stamp;
+    int n;
+    float local[E15_PROBE_MAX][3];
+    bool used;
+    bool valid;
+};
+static E15VertCache g_vertCache[E15_VERT_CACHE_N];
+static uint32_t g_vertStamp = 0;
+
+static E15VertCache* vert_cache_find(uint32_t model)
+{
+    if (model < 0x10000u || (model & 3u)) return NULL;
+    E15VertCache* freeS = NULL;
+    E15VertCache* oldest = NULL;
+    for (int i = 0; i < E15_VERT_CACHE_N; i++) {
+        E15VertCache& vc = g_vertCache[i];
+        if (vc.used && vc.model == model) { vc.stamp = ++g_vertStamp; return &vc; }
+        if (!vc.used && !freeS) freeS = &vc;
+        if (vc.used && (!oldest || vc.stamp < oldest->stamp)) oldest = &vc;
+    }
+    E15VertCache* slot = freeS ? freeS : oldest;
+    if (!slot) return NULL;
+    memset(slot, 0, sizeof(*slot));
+    slot->used = true;
+    slot->model = model;
+    slot->stamp = ++g_vertStamp;
+    return slot;
+}
+
 static void pts_note_bone_rej(E15Pts* pts, int idx, int reason)
 {
     if (!pts || pts->boneRejN >= 5) return;
@@ -1793,13 +1829,53 @@ static void measure_entity(E15EntRec& e, E15Trk* t, const float m[16],
     E15Pts* pts = &g_ptsBuf;
     memset(pts, 0, sizeof(*pts));
     double s0 = e15_now_us();
-    int nv = collect_silhouette_vertex(e, pts);
-    if (nv >= 4) {
-        out->path = E15_PATH_VERTEX;
-    } else {
-        int nb = collect_silhouette_bone(e, pts);
-        if (nb >= 4) out->path = E15_PATH_BONE;
-        else out->path = E15_PATH_FAIL;
+
+    /* entity origin in wp order (x, z_horiz, y_up) */
+    const float ox = e.p[0];
+    const float oy = e.p[2];   /* z_horiz */
+    const float oz = e.p[1];   /* y_up */
+
+    E15VertCache* vc = vert_cache_find(e.model);
+    int nv = 0;
+    if (vc && vc->valid) {
+        /* translate cached local vertices, uniform re-sample to current cap */
+        int lim = cap;
+        if (lim > vc->n) lim = vc->n;
+        if (lim > 4) {
+            int step = vc->n / lim;
+            if (step < 1) step = 1;
+            int n = 0;
+            for (int idx = 0; idx < vc->n && n < lim; idx += step) {
+                pts->wp[n][0] = vc->local[idx][0] + ox;
+                pts->wp[n][1] = vc->local[idx][1] + oy;
+                pts->wp[n][2] = vc->local[idx][2] + oz;
+                n++;
+            }
+            pts->n = n;
+            nv = n;
+            out->path = E15_PATH_VERTEX;
+        }
+    }
+    if (nv < 4) {
+        nv = collect_silhouette_vertex(e, pts);
+        if (nv >= 4) {
+            out->path = E15_PATH_VERTEX;
+            if (vc && pts->n > 0) {
+                int lim = pts->n;
+                if (lim > E15_PROBE_MAX) lim = E15_PROBE_MAX;
+                for (int i = 0; i < lim; i++) {
+                    vc->local[i][0] = pts->wp[i][0] - ox;
+                    vc->local[i][1] = pts->wp[i][1] - oy;
+                    vc->local[i][2] = pts->wp[i][2] - oz;
+                }
+                vc->n = lim;
+                vc->valid = (lim >= 4);
+            }
+        } else {
+            int nb = collect_silhouette_bone(e, pts);
+            if (nb >= 4) out->path = E15_PATH_BONE;
+            else out->path = E15_PATH_FAIL;
+        }
     }
     g_pt_sample_us += e15_now_us() - s0;
     out->cand = pts->n;

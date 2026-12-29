@@ -198,18 +198,47 @@ static bool page_readable(DWORD prot)
            p == PAGE_EXECUTE_WRITECOPY;
 }
 
+#define E15_REG_CACHE_N 96
+struct RegCache {
+    uintptr_t base;
+    uintptr_t end;
+    DWORD prot;
+};
+static RegCache g_regCache[E15_REG_CACHE_N];
+static int g_regCachePos = 0;
+static int g_regCacheUsed = 0;
+
 static bool region_ok(uintptr_t addr, size_t n)
 {
     if (!addr || !n) return false;
     if (addr + n < addr) return false;
+
+    /* Memoized region cache: VirtualQuery (and any anti-cheat hook on it) is
+       the dominant per-read cost. Entity objects live in a handful of heap
+       regions, so caching region extents avoids ~1 syscall per read. */
+    for (int i = 0; i < g_regCacheUsed; i++) {
+        const RegCache& rc = g_regCache[i];
+        if (addr >= rc.base && (addr + n) <= rc.end) {
+            if (rc.prot & (PAGE_GUARD | PAGE_NOACCESS)) return false;
+            return page_readable(rc.prot);
+        }
+    }
+
     MEMORY_BASIC_INFORMATION mbi;
     memset(&mbi, 0, sizeof(mbi));
     if (!VirtualQuery((LPCVOID)addr, &mbi, sizeof(mbi))) return false;
     if (mbi.State != MEM_COMMIT) return false;
     if (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) return false;
     if (!page_readable(mbi.Protect)) return false;
-    uintptr_t end = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
-    return (addr + n) <= end;
+
+    RegCache& rc = g_regCache[g_regCachePos];
+    rc.base = (uintptr_t)mbi.BaseAddress;
+    rc.end = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+    rc.prot = mbi.Protect;
+    g_regCachePos = (g_regCachePos + 1) % E15_REG_CACHE_N;
+    if (g_regCacheUsed < E15_REG_CACHE_N) g_regCacheUsed++;
+
+    return ((addr + n) <= rc.end);
 }
 
 static bool lread(uintptr_t addr, void* out, size_t n)

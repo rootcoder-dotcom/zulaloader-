@@ -1299,6 +1299,11 @@ struct E15Pts {
 static E15Pts g_ptsBuf;
 static int g_lodProbeCap = 64;
 
+/* D2.5 adaptive budget: halve sample count if a frame exceeds 4000 us,
+   restore after 3 consecutive low frames. Base sample floor is 6. */
+static float g_adaptMult = 1.0f;
+static int   g_adaptLow = 0;
+
 /* D2.2: vertex positions are static per model pointer. Cache model-local
    silhouette vertices (relative to entity origin, in wp order x, z_horiz,
    y_up) once per model (64-way LRU). Later frames only translate + project,
@@ -1827,6 +1832,9 @@ static void measure_entity(E15EntRec& e, E15Trk* t, const float m[16],
         else if (t->lastH < 160.f) cap = 12;
         else cap = 12;
     }
+    cap = (int)((float)cap * g_adaptMult);
+    if (cap < 6) cap = 6;
+    if (cap > 48) cap = 48;
     g_lodProbeCap = cap;
 
     E15Pts* pts = &g_ptsBuf;
@@ -3123,6 +3131,18 @@ void esp_e15_frame(void)
 
     g_pt_total_us = e15_now_us() - t0;
     g_e15_last_ms = (float)(g_pt_total_us / 1000.0);
+
+    /* D2.5: adaptive sample budget (restore after 3 consecutive low frames). */
+    if (g_pt_total_us > 4000.0 && g_adaptMult > 0.5f) {
+        g_adaptMult = 0.5f;
+        g_adaptLow = 0;
+    } else if (g_pt_total_us < 2000.0) {
+        if (g_adaptMult < 1.0f) {
+            if (++g_adaptLow >= 3) { g_adaptMult = 1.0f; g_adaptLow = 0; }
+        }
+    } else {
+        g_adaptLow = 0;
+    }
 
     g_perfFrames++;
     g_perfMsSum += g_pt_total_us / 1000.0;

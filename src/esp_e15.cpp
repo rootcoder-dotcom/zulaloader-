@@ -1066,9 +1066,7 @@ static void gather_entities(void)
             g_walkCount++;
 
             unsigned char win[E15_WIN];
-            bool winOk = lread((uintptr_t)cur, win, sizeof(win));
-            uint32_t nxt = 0;
-            if (winOk) {
+            if (lread((uintptr_t)cur, win, sizeof(win))) {
                 uint32_t cls = (*(const uint32_t*)(win + 0)) >> 24;
                 bool classOk = (cls == E15_CLASS_ENTITY_A || cls == E15_CLASS_ENTITY_B);
                 bool inArena = !useArena || (cur >= hmin && cur < hmax);
@@ -1076,18 +1074,16 @@ static void gather_entities(void)
                     if (g_walkPtrN < E15_MAX_ENT) g_walkPtrs[g_walkPtrN++] = cur;
                     gather_decode(cur, win, cp, camPosOk);
                 }
-                /* next node pointer lives at +0x04 (evidence: acknex dump
-                   "next=..."). Read it in-process from the window we already
-                   fetched -> no ent_next engine call in the normal case. */
-                nxt = *(const uint32_t*)(win + 4u);
             }
 
-            if (!winOk || !nxt || nxt == cur || nxt < 0x10000u || (nxt & 3u)) {
-                void* np = safe_ent_next((void*)(uintptr_t)cur);
-                if (np) nxt = (uint32_t)(uintptr_t)np;
-                else if (!g_ent_next || g_seh_off[SEH_ENT_NEXT]) {
-                    nxt = lread32_silent((uintptr_t)cur + 4u);
-                }
+            /* ent_next is the authoritative next pointer: it returns only
+               active entity nodes (class 0x04/0x05). Raw +0x04 is NOT a
+               reliable substitute for E15's list (it yielded non-mesh nodes). */
+            uint32_t nxt = 0;
+            void* np = safe_ent_next((void*)(uintptr_t)cur);
+            if (np) nxt = (uint32_t)(uintptr_t)np;
+            else if (!g_ent_next || g_seh_off[SEH_ENT_NEXT]) {
+                nxt = lread32_silent((uintptr_t)cur + 4u);
             }
             if (!nxt || nxt == cur) break;
             cur = nxt;

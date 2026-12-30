@@ -1175,6 +1175,33 @@ static void gather_entities(void)
             if (!nxt || nxt == cur) break;
             cur = nxt;
         }
+
+        /* S2 fix: if proc_local/me/player all failed, the local player is the
+           player entity nearest to the camera position (self stands at the
+           camera). Only runs when the three authoritative paths failed. */
+        if (!g_localPtr && camPosOk && g_entN > 0) {
+            float bestD2 = 1.e30f;
+            int best = -1;
+            for (int i = 0; i < g_entN; i++) {
+                E15EntRec& e = g_ent[i];
+                if (!e.isPlayer || !e.posOk || e.zeroPos) continue;
+                float dx = e.p[0] - cp[0];
+                float dy = e.p[1] - cp[2];
+                float dz = e.p[2] - cp[1];
+                float d2 = dx * dx + dy * dy + dz * dz;
+                if (isfinite(d2) && d2 < bestD2) { bestD2 = d2; best = i; }
+            }
+            if (best >= 0) {
+                g_localPtr = g_ent[best].ptr;
+                g_localOk = true;
+                e15_log("[E15] local fallback: kameraya en yakin oyuncu ptr=0x%08X (d2=%.0f)",
+                        (unsigned)g_localPtr, bestD2);
+            }
+        }
+        if (g_localPtr) {
+            for (int i = 0; i < g_entN; i++)
+                g_ent[i].self = (g_ent[i].ptr == g_localPtr);
+        }
         g_walkRefresh = E15_LIST_REFRESH;
     } else {
         /* cached list: refresh per-entity fields (position/hp/flags) but not

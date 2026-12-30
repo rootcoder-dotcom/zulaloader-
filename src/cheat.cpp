@@ -795,6 +795,8 @@ static void aim();
 static void esp();
 void esp_e15_frame(void);        /* src/esp_e15.cpp */
 void esp_e15_device_reset(void); /* src/esp_e15.cpp: Reset hook bildirimi */
+void esp_render(void);           /* src/esp_box.cpp: bbox 8 kose kutu */
+void esp_resolve_exports(void);  /* src/esp_box.cpp: enjeksiyon sonrasi bir kez */
 static void tick();
 void cfg_load();
 void cfg_save();
@@ -1657,6 +1659,7 @@ static HRESULT __stdcall hk_Present9(IDirect3DDevice9* dev, const RECT* src, con
     ImGui_ImplWin32_NewFrame();
     if (g_open) feed_input();     /* odaktan bagimsiz girdi (SetForegroundWindow'a guvenme) */
     ImGui::NewFrame();
+    esp_render();                /* bbox 8 kose kutu (ONCE: yazilar ustte kalsin) */
     esp_e15_frame();             /* ent_next kaynakli ESP (dizi/E1/E2 devre disi) */
     ui::ui_show();                /* ZULA UI v1 (watermark YOK) */
     ImGui::Render();
@@ -6154,6 +6157,10 @@ static DWORD WINAPI worker(LPVOID)
     /* Asama 2: bir kez zorla tara, sonrasinda liste degisince tekrar tarar
        (oyun ana menudeyken liste bos olur -> mac icinde kendiliginden loglanir). */
     acknex_scan(true);
+
+    /* BBOX katmani: export'ler enjeksiyon sonrasi BIR KEZ cozulur
+       (tick'ten hic cagrilmaz); basarisizsa log + e15 kendi kutusu kalir. */
+    esp_resolve_exports();
 
     {
         int t = 0, c = 0;

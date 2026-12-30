@@ -47,6 +47,7 @@ struct Cfg {
     float maxDistM = 300.f;        /* 50..500 m */
     float fontScale = 100.f;       /* yuzde 80..160 */
     float thick = 2.f;             /* kenar kalinligi 1..6 px */
+    char  modelPrefix[64] = "player"; /* bbox oyuncu model onekleri (virgullu) */
     /* --- G2: kutu oturmasi --- */
     float boxH = 210.f;            /* 120..400 birim, varsayilan 210 */
     float boxRatio = 0.42f;        /* 0.30..0.60, varsayilan 0.42 */

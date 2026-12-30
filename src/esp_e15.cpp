@@ -17,6 +17,9 @@
 
 extern void esp_e15_get_viewport(float* vx, float* vy, float* vw, float* vh);
 extern volatile bool g_open;
+/* bbox kutusu katmani (src/esp_box.cpp) */
+extern bool esp_box_active(void);
+extern bool esp_box_rect(uintptr_t ptr, float* out);
 
 /* ---------------- evidence-based constants ---------------- */
 #define E15_EV_RVA          0x251770u   /* ENGINE_VARS, .data, 0xAF4 bytes */
@@ -960,6 +963,14 @@ static bool g_teamResolved = false;
 static int  g_teamConf = 0;
 static int  g_teamResScope = 0;
 static uint32_t g_camObj = 0;
+
+/* bbox katmani (esp_box.cpp) icin yerel oyuncu + takim bilgisi */
+void e15_local_info(uintptr_t* ptr, int* team, int* teamOk)
+{
+    if (ptr) *ptr = (uintptr_t)g_localPtr;
+    if (team) *team = (int)g_localTeam;
+    if (teamOk) *teamOk = g_teamResolved ? 1 : 0;
+}
 
 static bool validate_entity_ptr(uint32_t p)
 {
@@ -2406,6 +2417,14 @@ static void draw_entity(ImDrawList* dl, const E15EntRec& e, E15Trk* t,
                         float baseH)
 {
     if (!dl || !t) return;
+    /* bbox katmani (esp_box.cpp) aktifken kutu oradan gelir; bu entity
+       icin bbox kutusu yoksa (latch/filtre) yazi da cizilmez, ayni
+       karede kaybolur. Varsa yazilar bbox kutusuna demirlenir. */
+    if (esp_box_active()) {
+        float er[4];
+        if (!esp_box_rect((uintptr_t)e.ptr, er)) return;
+        l = er[0]; t0 = er[1]; r = er[2]; b = er[3];
+    }
     double d0 = e15_now_us();
     float pad = ((r - l) < (b - t0) ? (r - l) : (b - t0)) * 0.015f;
     l -= pad; t0 -= pad; r += pad; b += pad;
@@ -2427,7 +2446,7 @@ static void draw_entity(ImDrawList* dl, const E15EntRec& e, E15Trk* t,
     if (th > 2) th = 2;
     g_e15_stat_thick = (float)th;
 
-    if (cfg.box) {
+    if (cfg.box && !esp_box_active()) {
         ImU32 fillCol = col_rgb_u32(colorRgb, (22 * alpha) / 255);
         draw_corner_box(dl, l, t0, r, b, th, col, cfg.fill, fillCol);
         g_e15_stat_box++;
@@ -2758,7 +2777,14 @@ static void process_entity(E15EntRec& e, const float m[16],
                             colorRgb, through, alphaMul, baseH);
                 t->everDrawn = true;
                 g_e15_drawn++;
-                if (b > t0) g_selfBoxHSum += (double)(b - t0);
+                /* S4a kutu boyu: bbox katmani aktifse onun kutusu olcer */
+                float bh = b - t0;
+                float er[4];
+                if (esp_box_active() && esp_box_rect((uintptr_t)e.ptr, er) &&
+                    er[3] > er[1]) {
+                    bh = er[3] - er[1];
+                }
+                if (bh > 0.f) g_selfBoxHSum += (double)bh;
             }
         }
     }

@@ -29,6 +29,7 @@ set EXTRA_LIBS=
 if not "%ZULA_PHASE%"=="0" (
   set CHEAT_SRC=src\cheat.cpp
   set E15_SRC=src\esp_e15.cpp
+  set EB_SRC=src\esp_box.cpp
   set UI_SRC=src\ui_theme.cpp src\ui_widgets.cpp src\ui_pages.cpp src\ui_icons.cpp
   set IMGUI_SRC=deps\imgui\imgui.cpp deps\imgui\imgui_draw.cpp deps\imgui\imgui_tables.cpp deps\imgui\imgui_widgets.cpp deps\imgui\backends\imgui_impl_win32.cpp deps\imgui\backends\imgui_impl_dx9.cpp
   set EXTRA_LIBS=d3d9.lib version.lib dinput8.lib dxguid.lib
@@ -48,7 +49,7 @@ if not "%E15_SRC%"=="" if not exist %E15_SRC% (
 call "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars32.bat" -vcvars_ver=14.44 >nul || goto err
 cl /nologo /std:c++17 /EHsc /O2 /MT /DNDEBUG /D_X86_ /D_CRT_SECURE_NO_WARNINGS ^
  /I deps\minhook\include /I deps\imgui /I deps\imgui\backends /I src ^
- %CHEAT_SRC% %E15_SRC% %UI_SRC% %IMGUI_SRC% ^
+ %CHEAT_SRC% %E15_SRC% %EB_SRC% %UI_SRC% %IMGUI_SRC% ^
  deps\minhook\src\buffer.c ^
  deps\minhook\src\hook.c ^
  deps\minhook\src\trampoline.c ^

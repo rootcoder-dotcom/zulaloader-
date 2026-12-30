@@ -86,6 +86,7 @@ float g_e15_stat_thick = 0.f, g_e15_stat_font = 0.f, g_e15_stat_namew = 0.f;
 float g_e15_stat_circle_r = 0.f, g_e15_stat_cross_len = 0.f, g_e15_stat_cross_gap = 0.f;
 float g_e15_stat_h_near = 0.f, g_e15_stat_h_far = 0.f;
 float g_e15_stat_aim_r = 0.f;
+static float g_aimFovPx = 0.f;    /* son kare FOV yaricapi (cember icin) */
 int   g_e15_aim_target_ok = 0;
 
 /* selfcheck kumulatif sayaclari (Local\zula_self icin) */
@@ -968,7 +969,8 @@ static uint32_t g_camObj = 0;
 void e15_local_info(uintptr_t* ptr, int* team, int* teamOk)
 {
     if (ptr) *ptr = (uintptr_t)g_localPtr;
-    if (team) *team = (int)g_localTeam;
+    /* takim okunamadi -> -1: esp_box filtreyi gecirir (herkes cizilir) */
+    if (team) *team = g_teamResolved ? (int)g_localTeam : -1;
     if (teamOk) *teamOk = g_teamResolved ? 1 : 0;
 }
 
@@ -2574,7 +2576,7 @@ static void process_entity(E15EntRec& e, const float m[16],
     if (g_phase < 4) {
         /* phase 3 legacy A/B gate: simple projected marker only */
         if (allowDraw && t->state != E15_ST_DEAD &&
-            !(cfg.teamMode == 1 && g_teamResolved && e.kind != 1) &&
+            !(cfg.teamMode == 1 && g_teamResolved && e.kind == 2) &&
             !(cfg.teamMode == 2 && g_teamResolved && e.kind != 2)) {
             float sx = 0.f, sy = 0.f;
             if (!project_manual(m, e.p, vx, vy, vw, vh, &sx, &sy)) return;
@@ -2632,11 +2634,14 @@ static void process_entity(E15EntRec& e, const float m[16],
        already hidden (no 150 ms fade). */
     bool deadState = (t->state == E15_ST_DEAD || t->state == E15_ST_DYING);
     bool drawThis = allowDraw && !deadState && g_phase >= 4;
-    if (cfg.teamMode == 1 && g_teamResolved && e.kind != 1) drawThis = false;
+    /* teamMode 1 = sadece dusman (notr/unk gorunur, kendi takim gizli);
+       teamMode 2 = sadece kendi takim (dusman + notr gizli) */
+    if (cfg.teamMode == 1 && g_teamResolved && e.kind == 2) drawThis = false;
     if (cfg.teamMode == 2 && g_teamResolved && e.kind != 2) drawThis = false;
     if (cfg.wall == 0 && t->vis == 2) drawThis = false;
     if (cfg.whMode == 2) drawThis = false;
-    if (!cfg.box) drawThis = false; /* info/box layer toggled together */
+    /* kutu acma anahtari artik yalniz kutuyu etkiler; isim/mesafe ayri
+       (adam cizilmiyorsa yazi da cizilmez - draw_entity bbox rect ister) */
     if (!g_teamResolved) { /* filter off, all gray */ }
 
     int gateMask = 0;
@@ -3729,9 +3734,9 @@ static void flags_tick(void)
         else if (state == E15_ST_RESPAWNING) wantSet = true;
         else if (cfg.teamMode == 0) wantSet = true;
         else if (!g_teamResolved) wantSet = true;
-        else if (e.kind == 1) wantSet = true;
-        else if (e.kind == 2) wantSet = false;
-        else wantSet = true;
+        else if (cfg.teamMode == 2) wantSet = (e.kind == 2); /* sadece kendi takim */
+        else if (e.kind == 2) wantSet = false;               /* mode 1: kendi takim gizli */
+        else wantSet = true;                                 /* dusman + notr acik */
         uint32_t want = wantSet ? (s->orig | g_flagBit)
                                 : (s->orig & ~g_flagBit);
         if (!e.flagsOk || e.flags != want) {
@@ -3839,7 +3844,9 @@ static void aim_tick(const float mvp[16], bool matOk, float vw, float vh)
         }
     }
     if (!(focal > 1.f)) focal = 1.f;
-    float fovPx = e15_clampf(cfg.aimFovPx, 20.f, 400.f);
+    /* FOV: menu/ini fov (1..30) -> ekran yaricapi px (8 -> 120 px) */
+    float fovPx = e15_clampf(cfg.fov * 15.f, 15.f, 450.f);
+    g_aimFovPx = fovPx;
     float fovRad = atan2f(fovPx, focal);
     float maxDistU = cfg.aimMaxDist;
     if (!isfinite(maxDistU) || maxDistU <= 0.f) maxDistU = 200.f;
@@ -3853,13 +3860,15 @@ static void aim_tick(const float mvp[16], bool matOk, float vw, float vh)
     for (int i = 0; i < g_entN; i++) {
         E15EntRec& e = g_ent[i];
         if (e.self || !e.isPlayer || !e.model || !e.posOk || e.zeroPos) continue;
-        if (!g_teamResolved || e.kind != 1) continue;
+        /* aimbot takim filtresi ESP'den AYRI (aimMode: 0=herkes, 1=dusman) */
+        if (cfg.aimMode == 1 && (!g_teamResolved || e.kind != 1)) continue;
         E15Trk* t = trk_find(e.ptr, false);
         if (!t || t->state != E15_ST_ALIVE) continue;
         if (cfg.aimVis && t && t->vis != 1) continue;
         float wh = (t && t->lastWorldH > 0.f) ? t->lastWorldH : 0.f;
-        int i0 = (cfg.aimPoint == 1) ? 1 : 0;
-        int i1 = (cfg.aimPoint == 2) ? 1 : i0;
+        /* Hedef nokta: aimPart 0=Kafa, 1=Govde (tek nokta) */
+        int i0 = (cfg.aimPart == 1) ? 1 : 0;
+        int i1 = i0;
         for (int pi = i0; pi <= i1; pi++) {
             float tp[3] = { e.p[0], e.p[1], e.p[2] };
             if (pi == 1 && wh > 0.f) tp[1] -= wh * 0.35f;
@@ -3901,14 +3910,32 @@ static void aim_tick(const float mvp[16], bool matOk, float vw, float vh)
     if (tiltT > 1.45f) tiltT = 1.45f;
     if (tiltT < -1.45f) tiltT = -1.45f;
 
-    float weight = e15_clampf(cfg.aimSmoothVal, 0.f, 100.f) / 100.f;
-    if (weight < 0.05f) weight = 0.05f;
-    if (weight > 0.95f) weight = 0.95f;
-    if (cfg.aimSmooth) {
+    /* Yumusatma: aimSmoothVal 1..10 (1 = kapali -> aninda otur, buyuk = yavas).
+       Kare hizindan bagimsiz: k = 1-(1-1/f)^(dt*60); asimptot 0.15 derece;
+       tek karede en fazla 25 derece adim. */
+    {
+        float f = (float)cfg.aimSmoothVal;
+        if (f < 1.f) f = 1.f;
+        if (f > 10.f) f = 10.f;
+        float dt = ImGui::GetIO().DeltaTime;
+        if (dt < 0.f) dt = 0.f;
+        if (dt > 0.05f) dt = 0.05f;
         float dp = panT - panCur;
         aim_wrap_pi(&dp);
-        panT = panCur + dp * weight;
-        tiltT = tiltCur + (tiltT - tiltCur) * weight;
+        float dtilt = tiltT - tiltCur;
+        if (f > 1.f) {
+            float k = 1.f - powf(1.f - 1.f / f, dt * 60.f);
+            if (k > 1.f) k = 1.f;
+            if (k < 0.f) k = 0.f;
+            const float SNAP = 0.15f * 3.14159265f / 180.f;  /* asimptotu kes */
+            const float STEP = 25.f * 3.14159265f / 180.f;   /* kare basina max */
+            if (fabsf(dp) < SNAP) dp = 0.f;
+            else { dp *= k; if (dp > STEP) dp = STEP; if (dp < -STEP) dp = -STEP; }
+            if (fabsf(dtilt) < SNAP) dtilt = 0.f;
+            else { dtilt *= k; if (dtilt > STEP) dtilt = STEP; if (dtilt < -STEP) dtilt = -STEP; }
+        }
+        panT = panCur + dp;
+        tiltT = tiltCur + dtilt;
     }
     int32_t panI = (int32_t)lroundf(panT * 65536.f);
     int32_t tiltI = (int32_t)lroundf(tiltT * 65536.f);
@@ -3993,6 +4020,7 @@ void esp_e15_frame(void)
     g_e15_stat_hud = g_e15_stat_hidemenu = 0;
     g_e15_stat_cross_len = g_e15_stat_cross_gap = 0.f;
     g_e15_stat_circle_r = 0.f;
+    g_aimFovPx = 0.f;
     g_e15_drawn = 0;
     if (!g_init_done) return;
 
@@ -4061,6 +4089,16 @@ void esp_e15_frame(void)
 
     flags_tick();
     aim_tick(m, matOk && !skipFrame, vw, vh);
+
+    /* FOV cemberi: aimbot acikken her zaman (menu acikken gizli) */
+    if (cfg.aim && cfg.aimFovCircle && !g_open && g_aimFovPx > 1.f) {
+        ImDrawList* fdl = ImGui::GetForegroundDrawList();
+        if (fdl) {
+            fdl->AddCircle(ImVec2(vx + vw * 0.5f, vy + vh * 0.5f), g_aimFovPx,
+                           IM_COL32(232, 232, 234, 130), 48, 1.5f);
+            g_e15_stat_aim_circle++;
+        }
+    }
 
     g_pt_total_us = e15_now_us() - t0;
     g_e15_last_ms = (float)(g_pt_total_us / 1000.0);

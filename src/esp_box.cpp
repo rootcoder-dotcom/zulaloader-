@@ -484,7 +484,7 @@ static bool esp_box_fallback(void* ent, void* view, EbBox* out,
     return true;
 }
 
-/* kalınlık mesafeye gore azalir */
+/* kalinlik mesafeye gore azalir */
 static int esp_thick_for(float dist)
 {
     int base = (int)(cfg.thick + 0.5f);
@@ -550,6 +550,12 @@ void esp_resolve_exports(void)
 bool esp_box_active(void)
 {
     return g_ok && g_viewOk && cfg.esp;
+}
+
+/* durum satiri icin: export cozuldu mu */
+bool esp_box_ready(void)
+{
+    return g_ok;
 }
 
 bool esp_box_rect(uintptr_t ptr, float* out)
@@ -778,18 +784,24 @@ void esp_render(void)
             if (c->baseHW <= 0.f && boxOk) c->baseHW = bx.hw;
         }
 
-        /* --- team filtresi --- */
+        /* --- team degeri (fail-closed okuma) --- */
         int teamVal = -1;
         if (g_offTeam && g_offTeam < 0x1000u) {
             unsigned char tv = 0;
             if (eb_read((uintptr_t)ent + g_offTeam, &tv, 1) && tv <= 32)
                 teamVal = (int)tv;
         }
-        if (cfg.teamMode == 1 && teamOk) {
-            if (teamVal < 0 || teamVal == localTeam) continue;
-        }
-        if (cfg.teamMode == 2 && teamOk) {
-            if (teamVal < 0 || teamVal != localTeam) continue;
+        /* --- team filtresi (esp_team_pass):
+               0 = herkes; 1 = sadece dusman (notr gorunur);
+               2 = sadece kendi takimi (notr gizli).
+               localTeam < 0 veya team cozulmedi -> filtre yok (herkes). --- */
+        if (cfg.teamMode != 0 && teamOk && localTeam >= 0) {
+            int tv2 = (teamVal >= 0) ? teamVal : 0;   /* okunamadi -> notr */
+            if (cfg.teamMode == 1) {
+                if (tv2 == localTeam) continue;
+            } else {
+                if (tv2 != localTeam) continue;
+            }
         }
 
         if (!boxOk) continue;
@@ -806,7 +818,17 @@ void esp_render(void)
             continue;                  /* ragdoll yatisi -> ayni karede kaybol */
         }
 
-        if (!allowDraw) continue;
+        /* e15 yazi icin yayinla (kutu kapali olsa bile yazi demiri lazim) */
+        if (g_rectN < EB_RECT_N) {
+            g_rectPtr[g_rectN] = ent;
+            g_rectBox[g_rectN][0] = bx.l;
+            g_rectBox[g_rectN][1] = bx.t;
+            g_rectBox[g_rectN][2] = bx.r;
+            g_rectBox[g_rectN][3] = bx.b;
+            g_rectN++;
+        }
+
+        if (!allowDraw || !cfg.box) continue;
 
         /* renk: rakip / takim / bilinmiyor */
         float colRgb[3];
@@ -828,16 +850,6 @@ void esp_render(void)
         if (camOk) dist = eb_dist3(pos, cam);
         int th = esp_thick_for(dist);
         esp_draw_box(dl, &bx, eb_col(colRgb, 255), th);
-
-        /* e15 yazi icin yayinla */
-        if (g_rectN < EB_RECT_N) {
-            g_rectPtr[g_rectN] = ent;
-            g_rectBox[g_rectN][0] = bx.l;
-            g_rectBox[g_rectN][1] = bx.t;
-            g_rectBox[g_rectN][2] = bx.r;
-            g_rectBox[g_rectN][3] = bx.b;
-            g_rectN++;
-        }
     }
 
     g_lSeen = seen;

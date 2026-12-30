@@ -378,8 +378,8 @@ void ui_cfg_load()
     }
     if (cfg.aimFovPx < 20.f) cfg.aimFovPx = 20.f;
     if (cfg.aimFovPx > 400.f) cfg.aimFovPx = 400.f;
-    if (cfg.aimSmoothVal < 0.f) cfg.aimSmoothVal = 0.f;
-    if (cfg.aimSmoothVal > 100.f) cfg.aimSmoothVal = 100.f;
+    if (cfg.aimSmoothVal < 1) cfg.aimSmoothVal = 1;
+    if (cfg.aimSmoothVal > 10) cfg.aimSmoothVal = 10;
     if (cfg.aimMaxDist < 50.f) cfg.aimMaxDist = 50.f;
     if (cfg.aimMaxDist > 500.f) cfg.aimMaxDist = 500.f;
     if (cfg.aimShake < 0.f) cfg.aimShake = 0.f;

@@ -76,9 +76,9 @@ struct Cfg {
     /* --- AIM --- */
     int   aimKeyMode = 0;          /* 0 basili tut, 1 ackapa */
     int   aimPoint = 0;            /* 0 kafa, 1 gogus, 2 en yakin */
-    float aimFovPx = 120.f;        /* 20..400 px */
+    float aimFovPx = 120.f;        /* 20..400 px (artik uretilmiyor: fov*15) */
     bool  aimFovCircle = true;
-    float aimSmoothVal = 35.f;     /* 0..100 */
+    int   aimSmoothVal = 3;        /* 1..10: 1=kapat (aninda otur), buyuk = daha yavas */
     float aimMaxDist = 200.f;      /* metre */
     int   aimTarget = 0;           /* 0 nisangah en yakin, 1 en yakin, 2 en az can */
     bool  aimVis = false;
@@ -86,7 +86,9 @@ struct Cfg {
     bool  aimCurve = true;
     int   aimKey = VK_RBUTTON;
     bool  aimHead = true;
-    bool  aimSmooth = false, aimTeam = false, aimHold = false, aimPredict = false;
+    int   aimPart = 0;             /* 0=Kafa, 1=Govde (menu radio) */
+    int   aimMode = 1;             /* 0=herkes, 1=sadece dusman (ESP'den ayri) */
+    bool  aimTeam = false, aimHold = false, aimPredict = false;
     float aimSmoothAmt = 0.30f;
     float aimRange = 40000.f;
     float aimTilt = 80.f;
@@ -149,6 +151,10 @@ struct CtlSnap {
 };
 void ctl_snapshot(CtlSnap* out);
 void ctl_req_rescan();void ctl_req_eject();
+
+/* bbox kutusu katmani (src/esp_box.cpp) */
+bool esp_box_ready(void);       /* export'ler cozuldu mu (durum satiri) */
+int  esp_hp_off(void);          /* hpOff offset; 0 = bos (hp bar devre disi) */
 
 void cfg_save();
 void cfg_load();
@@ -228,7 +234,6 @@ extern int   g_ui_act_rescan, g_ui_act_proof, g_ui_act_cal, g_ui_act_clear;
 extern int   g_ui_act_save, g_ui_act_load, g_ui_act_reset, g_ui_act_pos;
 extern int   g_ui_act_audit, g_ui_act_reload;
 extern int   g_ui_audit_total, g_ui_audit_ok, g_ui_audit_fail, g_ui_audit_del;
-void ui_run_audit(void);
 }
 
 void esp_e15_force_calib_log(void);

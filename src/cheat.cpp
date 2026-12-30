@@ -807,7 +807,7 @@ static const char* CFG_PATH = "C:\\zula\\cheat.ini";
 
 /* ================= tek seferlik teamOnly -> teamMode migasyonu =================
    ASCII-only: teamMode varsa teamOnly yok sayilir + satir silinir.
-   teamMode yok + teamOnly varsa: teamOnly=1 -> teamMode=2, teamOnly=0 -> 0.
+   teamMode yok + teamOnly varsa: teamOnly=1 -> teamMode=1 (dusman), 0 -> 0.
    Yazim oncesi cheat.ini.bak alinir; migrated=1 ile kilitlenir. */
 static void cfg_migrate_team(void)
 {
@@ -846,7 +846,7 @@ static void cfg_migrate_team(void)
         newMode = (modeVal >= 0 && modeVal <= 2) ? modeVal : 1;
         if (hasOnly || !hasMig) needWrite = true;
     } else if (hasOnly) {
-        newMode = onlyVal ? 2 : 0;
+        newMode = onlyVal ? 1 : 0;   /* eski "Sadece takim" = dusman filtresi */
         needWrite = true;
     } else {
         newMode = 1;
@@ -895,58 +895,105 @@ static void cfg_migrate_team(void)
     else Note("cfg migrated teamOnly=yok -> teamMode=%d", newMode);
 }
 
+/* ---- hpBar anahtari: yalnizca offsets.ini hpOff dolu ise okunur/yazilir
+   (cfg_load resolve'den once calisir; esp_hp_off() o an hazir olmayabilir) ---- */
+static bool ini_hp_off_present(void)
+{
+    FILE* f = fopen("C:\\zula\\offsets.ini", "r");
+    if (!f) return false;
+    char line[256];
+    bool ok = false;
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "hpOff=", 6) == 0) {
+            const char* v = line + 6;
+            while (*v == ' ' || *v == '\t') v++;
+            unsigned x = 0;
+            if (sscanf(v, "%x", &x) == 1 && x != 0) ok = true;
+            break;
+        }
+    }
+    fclose(f);
+    return ok;
+}
+
+/* ---- renk: ARGB hex (FFRRGGBB) <-> cfg float rgb ---- */
+static int eb_v255(float v)
+{
+    int i = (int)(v * 255.f + 0.5f);
+    if (i < 0) i = 0;
+    if (i > 255) i = 255;
+    return i;
+}
+
+static void rgb_to_argb(const float* c, char* out, size_t n)
+{
+    snprintf(out, n, "FF%02X%02X%02X", eb_v255(c[0]), eb_v255(c[1]), eb_v255(c[2]));
+}
+
+static bool argb_to_rgb(const std::string& s, float* c)
+{
+    std::string t = s;
+    while (!t.empty() && (t.back() == '\r' || t.back() == '\n')) t.pop_back();
+    unsigned v = 0;
+    if (t.size() == 8) {                       /* ARGB */
+        if (sscanf(t.c_str(), "%x", &v) != 1) return false;
+        c[0] = (float)((v >> 16) & 0xFF) / 255.f;
+        c[1] = (float)((v >> 8) & 0xFF) / 255.f;
+        c[2] = (float)(v & 0xFF) / 255.f;
+        return true;
+    }
+    if (t.size() == 6) {                       /* RGB */
+        if (sscanf(t.c_str(), "%x", &v) != 1) return false;
+        c[0] = (float)((v >> 16) & 0xFF) / 255.f;
+        c[1] = (float)((v >> 8) & 0xFF) / 255.f;
+        c[2] = (float)(v & 0xFF) / 255.f;
+        return true;
+    }
+    return false;
+}
+
 void cfg_save()
 {
     std::ofstream f(CFG_PATH, std::ios::trunc);
     if (!f) return;
     int tm = cfg.teamMode;
     if (tm < 0 || tm > 2) tm = 1;
-    f << "esp="      << (cfg.esp      ? 1 : 0) << "\n"
-      << "teamMode=" << tm << "\n"
-      << "teamDebug=" << (cfg.teamDebug ? 1 : 0) << "\n"
-      << "whMode=" << (cfg.whMode < 0 || cfg.whMode > 2 ? 0 : cfg.whMode) << "\n"
-      << "espDebug=" << (cfg.espDebug ? 1 : 0) << "\n"
-      << "wall=" << cfg.wall << "\n"
-      << "wallColorA=" << cfg.wallColorA << "\n"
-      << "wallAlpha=" << cfg.wallAlpha << "\n"
+    int asv = cfg.aimSmoothVal;
+    if (asv < 1 || asv > 10) asv = 3;
+    int th = (int)(cfg.thick + 0.5f);
+    if (th < 1 || th > 3) th = 2;
+    float fv = cfg.fov;
+    if (fv < 1.f) fv = 1.f;
+    if (fv > 30.f) fv = 30.f;
+    char colT[16], colE[16];
+    rgb_to_argb(cfg.colTeamC, colT, sizeof(colT));
+    rgb_to_argb(cfg.colEnemy, colE, sizeof(colE));
+
+    f << "esp="       << (cfg.esp       ? 1 : 0) << "\n"
+      << "teamMode="  << tm << "\n"
       << "migrated=1\n"
-      << "aim="      << (cfg.aim      ? 1 : 0) << "\n"
-      << "noRecoil=" << (cfg.noRecoil ? 1 : 0) << "\n"
-      << "ammo="     << (cfg.ammo     ? 1 : 0) << "\n"
-      << "speed="    << (cfg.speed    ? 1 : 0) << "\n"
-      << "fov="      << cfg.fov      << "\n"
-      << "speedVal=" << cfg.speedVal << "\n"
-      /* Gorsel */
-      << "box="      << (cfg.box      ? 1 : 0) << "\n"
-      << "nm="       << (cfg.nm       ? 1 : 0) << "\n"
-      << "dist="     << (cfg.dist     ? 1 : 0) << "\n"
-      << "hpBar="    << (cfg.hpBar    ? 1 : 0) << "\n"
-      << "teamColor="<< (cfg.teamColor? 1 : 0)<< "\n"
-      << "snapline=" << (cfg.snapline ? 1 : 0) << "\n"
-      << "headDot="  << (cfg.headDot  ? 1 : 0) << "\n"
-      << "espDist="  << cfg.espDist   << "\n"
-      << "circle="   << (cfg.circle   ? 1 : 0) << "\n"
-      << "circleFov="<< cfg.circleFov << "\n"
-      << "fillA="    << cfg.fillA     << "\n"
-      /* Nisan */
-      << "aimSmooth="<< (cfg.aimSmooth? 1 : 0) << "\n"
-      << "aimHead="  << (cfg.aimHead  ? 1 : 0) << "\n"
-      << "aimTeam="  << (cfg.aimTeam  ? 1 : 0) << "\n"
-      << "aimHold="  << (cfg.aimHold  ? 1 : 0) << "\n"
-      << "aimTarget="<< cfg.aimTarget << "\n"
-      << "aimKey="   << cfg.aimKey    << "\n"
-      << "aimRange=" << cfg.aimRange  << "\n"
-      << "aimTilt="  << cfg.aimTilt   << "\n"
-      /* Oyuncu */
-      << "hpLock="   << (cfg.hpLock   ? 1 : 0) << "\n"
-      << "posMem="   << (cfg.posMem   ? 1 : 0) << "\n"
-      << "posX="     << cfg.posX << "\n"
-      << "posY="     << cfg.posY << "\n"
-      << "posZ="     << cfg.posZ << "\n"
-      /* Sistem */
-      << "menuKey="  << cfg.menuKey   << "\n"
-      /* wmOn (watermark) kaldirildi: UI v1'de watermark yok */
-      << "theme="    << cfg.theme     << "\n"
+      << "aim="       << (cfg.aim       ? 1 : 0) << "\n"
+      << "aimSmooth=" << asv << "\n"
+      << "aimPart="   << (cfg.aimPart ? 1 : 0) << "\n"
+      << "aimKey="    << cfg.aimKey << "\n"
+      << "aimMode="   << (cfg.aimMode ? 1 : 0) << "\n"
+      << "fov="       << fv << "\n"
+      << "noRecoil="  << (cfg.noRecoil  ? 1 : 0) << "\n"
+      << "ammo="      << (cfg.ammo      ? 1 : 0) << "\n"
+      << "speed="     << (cfg.speed     ? 1 : 0) << "\n"
+      << "speedVal="  << cfg.speedVal << "\n"
+      /* Gorsel: bbox kutu katmani */
+      << "box="       << (cfg.box       ? 1 : 0) << "\n"
+      << "name="      << (cfg.nm        ? 1 : 0) << "\n"
+      << "dist="      << (cfg.dist      ? 1 : 0) << "\n"
+      << "thick="     << th << "\n"
+      << "colTeam="   << colT << "\n"
+      << "colEnemy="  << colE << "\n"
+      << "modelPrefix=" << cfg.modelPrefix << "\n";
+    /* hpBar: yalnizca hpOff kanitlanmissa yazilir */
+    if (ini_hp_off_present())
+        f << "hpBar="  << (cfg.hpBar    ? 1 : 0) << "\n";
+    f << "menuKey="  << cfg.menuKey   << "\n"
       << "mx="       << cfg.mx        << "\n"
       << "my="       << cfg.my        << "\n";
 }
@@ -956,6 +1003,7 @@ void cfg_load()
     cfg_migrate_team();   /* tek seferlik kilidi migration icinde tutar */
     std::ifstream f(CFG_PATH);
     if (!f) return;
+    const bool hpOk = ini_hp_off_present();
     std::string line;
     while (std::getline(f, line)) {
         size_t eq = line.find('=');
@@ -965,60 +1013,59 @@ void cfg_load()
         std::istringstream is(v);
         int t = 0;
         /* bool anahtarlar: tamlama == 1 olan her sey bool olarak okunur */
-        if      (k == "esp")       { is >> t; cfg.esp = (t != 0); }
-        else if (k == "teamOnly")  { /* legacy: migration sonrasi yok sayilir */ }
-        else if (k == "teamDebug") { is >> t; cfg.teamDebug = (t != 0); }
-        else if (k == "whMode")    { is >> cfg.whMode; if (cfg.whMode < 0 || cfg.whMode > 2) cfg.whMode = 0; }
-        else if (k == "espDebug")  { is >> t; cfg.espDebug = (t != 0); }
-        else if (k == "wall")      { is >> cfg.wall; if (cfg.wall < 0 || cfg.wall > 2) cfg.wall = 1; }
-        else if (k == "wallColorA") {
+        if      (k == "esp")        { is >> t; cfg.esp = (t != 0); }
+        else if (k == "teamOnly")   { /* legacy: migration sonrasi yok sayilir */ }
+        else if (k == "aim")        { is >> t; cfg.aim = (t != 0); }
+        else if (k == "noRecoil")   { is >> t; cfg.noRecoil = (t != 0); }
+        else if (k == "ammo")       { is >> t; cfg.ammo = (t != 0); }
+        else if (k == "speed")      { is >> t; cfg.speed = (t != 0); }
+        else if (k == "box")        { is >> t; cfg.box = (t != 0); }
+        else if (k == "name")       { is >> t; cfg.nm = (t != 0); }
+        else if (k == "dist")       { is >> t; cfg.dist = (t != 0); }
+        else if (k == "hpBar")      { if (hpOk) { is >> t; cfg.hpBar = (t != 0); } }
+        /* sayisal anahtarlar */
+        else if (k == "teamMode")   { is >> cfg.teamMode; }
+        else if (k == "aimSmooth")  {
+            /* 1..10; eski bool degeri 0 -> 1 (kapat) olarak tasinir */
+            is >> t;
+            if (t <= 0) t = 1;
+            if (t > 10) t = 10;
+            cfg.aimSmoothVal = t;
+        }
+        else if (k == "aimPart")    { is >> t; cfg.aimPart = (t != 0) ? 1 : 0; }
+        else if (k == "aimKey")     { is >> cfg.aimKey; }
+        else if (k == "aimMode")    { is >> t; cfg.aimMode = (t != 0) ? 1 : 0; }
+        else if (k == "fov")        { is >> cfg.fov; }
+        else if (k == "speedVal")   { is >> cfg.speedVal; }
+        else if (k == "thick")      {
+            is >> t;
+            if (t < 1) t = 1;
+            if (t > 3) t = 3;
+            cfg.thick = (float)t;
+        }
+        else if (k == "colTeam")    { argb_to_rgb(v, cfg.colTeamC); }
+        else if (k == "colEnemy")   { argb_to_rgb(v, cfg.colEnemy); }
+        else if (k == "modelPrefix") {
             std::string c = v;
             while (!c.empty() && (c.back() == '\r' || c.back() == '\n')) c.pop_back();
-            if (!c.empty() && c.size() < sizeof(cfg.wallColorA))
-                strncpy(cfg.wallColorA, c.c_str(), sizeof(cfg.wallColorA) - 1);
-            cfg.wallColorA[sizeof(cfg.wallColorA) - 1] = 0;
+            if (!c.empty() && c.size() < sizeof(cfg.modelPrefix))
+                strncpy(cfg.modelPrefix, c.c_str(), sizeof(cfg.modelPrefix) - 1);
+            cfg.modelPrefix[sizeof(cfg.modelPrefix) - 1] = 0;
         }
-        else if (k == "wallAlpha") { is >> cfg.wallAlpha; if (cfg.wallAlpha < 0.f || cfg.wallAlpha > 255.f) cfg.wallAlpha = 255.f; }
-        else if (k == "aim")       { is >> t; cfg.aim = (t != 0); }
-        else if (k == "noRecoil")  { is >> t; cfg.noRecoil = (t != 0); }
-        else if (k == "ammo")      { is >> t; cfg.ammo = (t != 0); }
-        else if (k == "speed")     { is >> t; cfg.speed = (t != 0); }
-        else if (k == "box")       { is >> t; cfg.box = (t != 0); }
-        else if (k == "nm")        { is >> t; cfg.nm = (t != 0); }
-        else if (k == "dist")      { is >> t; cfg.dist = (t != 0); }
-        else if (k == "hpBar")     { is >> t; cfg.hpBar = (t != 0); }
-        else if (k == "teamColor") { is >> t; cfg.teamColor = (t != 0); }
-        else if (k == "snapline")  { is >> t; cfg.snapline = (t != 0); }
-        else if (k == "headDot")   { is >> t; cfg.headDot = (t != 0); }
-        else if (k == "circle")    { is >> t; cfg.circle = (t != 0); }
-        else if (k == "aimSmooth") { is >> t; cfg.aimSmooth = (t != 0); }
-        else if (k == "aimHead")   { is >> t; cfg.aimHead = (t != 0); }
-        else if (k == "aimTeam")   { is >> t; cfg.aimTeam = (t != 0); }
-        else if (k == "aimHold")   { is >> t; cfg.aimHold = (t != 0); }
-        else if (k == "hpLock")    { is >> t; cfg.hpLock = (t != 0); }
-        else if (k == "posMem")    { is >> t; cfg.posMem = (t != 0); }
-        /* wmOn yok sayilir (eski cfg uyumu - alan silindi) */
-        /* sayisal anahtarlar */
-        else if (k == "teamMode")  { is >> cfg.teamMode; }
-        else if (k == "fov")       { is >> cfg.fov; }
-        else if (k == "speedVal")  { is >> cfg.speedVal; }
-        else if (k == "espDist")   { is >> cfg.espDist; }
-        else if (k == "circleFov") { is >> cfg.circleFov; }
-        else if (k == "fillA")     { is >> cfg.fillA; }
-        else if (k == "aimTarget") { is >> cfg.aimTarget; }
-        else if (k == "aimKey")    { is >> cfg.aimKey; }
-        else if (k == "aimRange")  { is >> cfg.aimRange; }
-        else if (k == "aimTilt")   { is >> cfg.aimTilt; }
-        else if (k == "posX")      { is >> cfg.posX; }
-        else if (k == "posY")      { is >> cfg.posY; }
-        else if (k == "posZ")      { is >> cfg.posZ; }
-        else if (k == "menuKey")   { is >> cfg.menuKey; }
-        else if (k == "theme")     { is >> cfg.theme; }
-        else if (k == "mx")        { is >> cfg.mx; }
-        else if (k == "my")        { is >> cfg.my; }
+        else if (k == "menuKey")    { is >> cfg.menuKey; }
+        else if (k == "mx")         { is >> cfg.mx; }
+        else if (k == "my")         { is >> cfg.my; }
+        /* bilinmeyen anahtarlar (il2cpp/cozucu/phase/debug/...) sessizce yok sayilir */
     }
     if (cfg.teamMode < 0 || cfg.teamMode > 2) cfg.teamMode = 1;
-    if (cfg.whMode < 0 || cfg.whMode > 2) cfg.whMode = 0;
+    if (cfg.aimSmoothVal < 1 || cfg.aimSmoothVal > 10) cfg.aimSmoothVal = 3;
+    if (cfg.aimPart < 0 || cfg.aimPart > 1) cfg.aimPart = 0;
+    if (cfg.aimMode < 0 || cfg.aimMode > 1) cfg.aimMode = 1;
+    if (cfg.thick < 1.f || cfg.thick > 3.f) cfg.thick = 2.f;
+    if (cfg.fov < 1.f) cfg.fov = 1.f;
+    if (cfg.fov > 30.f) cfg.fov = 30.f;
+    if (cfg.speedVal < 1.f) cfg.speedVal = 1.f;
+    if (cfg.speedVal > 5.f) cfg.speedVal = 5.f;
     if (cfg.menuKey <= 0 || cfg.menuKey > 0xFE) cfg.menuKey = VK_INSERT;
     if (cfg.aimKey  <= 0 || cfg.aimKey  > 0xFE) cfg.aimKey = VK_RBUTTON;
 }

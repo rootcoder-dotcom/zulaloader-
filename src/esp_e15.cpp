@@ -3730,12 +3730,14 @@ static void aim_tick(const float mvp[16], bool matOk, float vw, float vh)
     bool active = cfg.aim && !menu &&
                   ((cfg.aimKeyMode == 1) ? toggleOn : keyDown);
     keyPrev = keyDown;
-    if (!active || !matOk) { g_e15_aim_target_ok = 0; return; }
+    /* S4b fix: candidate scan runs whenever aim is enabled and the menu is
+       closed (not only while the key is held). The camera write below is still
+       gated by `active` (aim key). */
+    if (!cfg.aim || menu || !matOk) { g_e15_aim_target_ok = 0; g_e15_stat_aim = 0; return; }
 
     uintptr_t view = aim_resolve_view();
-    if (!view) { g_e15_aim_target_ok = 0; return; }
     float panCur = 0.f, tiltCur = 0.f;
-    if (!aim_read_pan_tilt(view, &panCur, &tiltCur)) return;
+    bool viewOk = (view != 0) && aim_read_pan_tilt(view, &panCur, &tiltCur);
 
     /* forward from matView ptr */
     float fwd[3] = { 0, 0, 1 };
@@ -3806,6 +3808,7 @@ static void aim_tick(const float mvp[16], bool matOk, float vw, float vh)
     g_e15_stat_aim_r = fovRad;
     if (bestIdx < 0) { g_e15_aim_target_ok = 0; return; }
     g_e15_aim_target_ok = 1;
+    if (!active || !viewOk) return;   /* scan-only unless key held + view ok */
 
     float dx = bestPt[0] - g_camEsp[0];
     float dy = bestPt[1] - g_camEsp[1];

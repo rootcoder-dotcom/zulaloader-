@@ -1101,10 +1101,10 @@ static void sc_S3(void)
     if (teamOff && selfP) {
         uint32_t myTeam = sc_rd32((uint64_t)selfP + teamOff);
         int n = 0;
-        for (int i = 0; i < sc_entN && n < 5; i++) {
-            if (sc_entList[i] == selfP) continue;
-            uint32_t tv = sc_rd32((uint64_t)sc_entList[i] + teamOff);
-            sc_log("[S3] dusman[%d] team=%u", n, tv);
+        for (int i = 0; i < sc_playerN && n < 5; i++) {
+            if (sc_playerList[i] == selfP) continue;
+            uint32_t tv = sc_rd32((uint64_t)sc_playerList[i] + teamOff);
+            sc_log("[S3] oyuncu[%d] team=%u (kendi=%u)", n, tv, myTeam);
             if (tv != myTeam) teamDiff = true;
             n++;
         }
@@ -1135,18 +1135,24 @@ static void sc_S4a(void)
 
 static void sc_S4b(void)
 {
-    uint32_t aim = 0;
+    uint32_t aim = 0, aimKey = 0;
     sc_ini_get_u32("aim", &aim);
+    sc_ini_get_u32("aimKey", &aimKey);
     if (!aim) {
         S4b.ok = 0;
         snprintf(S4b.why, sizeof(S4b.why), "aim kapali (cheat.ini aim=0)");
         sc_log("[S4b] FAIL aim kapali");
         return;
     }
+    if (aimKey == 0 || aimKey > 0xFE) aimKey = 'G';
+    /* aimbot yalnizca aim tusu basiliyken tarar -> tusu sentezle */
+    keybd_event((BYTE)aimKey, 0, 0, 0);
+    sc_log("[S4b] aim tusu 0x%X basili tutuluyor (0.6sn olcum)", aimKey);
     SelfCtl a, b;
-    if (!sc_selfctl_read(&a)) { S4b.ok = -1; snprintf(S4b.why, sizeof(S4b.why), "selfctl yok"); return; }
+    if (!sc_selfctl_read(&a)) { keybd_event((BYTE)aimKey, 0, KEYEVENTF_KEYUP, 0); S4b.ok = -1; snprintf(S4b.why, sizeof(S4b.why), "selfctl yok"); return; }
     Sleep(600);
-    if (!sc_selfctl_read(&b)) { S4b.ok = -1; snprintf(S4b.why, sizeof(S4b.why), "selfctl yok"); return; }
+    if (!sc_selfctl_read(&b)) { keybd_event((BYTE)aimKey, 0, KEYEVENTF_KEYUP, 0); S4b.ok = -1; snprintf(S4b.why, sizeof(S4b.why), "selfctl yok"); return; }
+    keybd_event((BYTE)aimKey, 0, KEYEVENTF_KEYUP, 0);
     uint32_t fov = b.aimFovFrames - a.aimFovFrames;
     uint32_t okF = b.aimOkFrames - a.aimOkFrames;
     uint32_t cand = b.aimCandLast;

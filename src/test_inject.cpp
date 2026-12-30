@@ -983,8 +983,23 @@ static void sc_S2(void)
         for (int k = 0; k < sc_entN; k++) if (sc_entList[k] == p) inList = true;
         bool ok = (p >= 0x10000u && (cls == 4 || cls == 5) && inList);
         if (ok) pass++;
-        sc_log("[S2] %s=0x%08X cls=0x%02X listede=%d -> %s",
-               cands[i].nm, p, cls, inList ? 1 : 0, ok ? "OK" : "HAYIR");
+        /* model adini da oku (p+0x260 -> model+0x10) */
+        char mname[40] = "?";
+        uint32_t mp = p ? sc_rd32((uint64_t)p + 0x260) : 0;
+        if (mp >= 0x10000u) {
+            char buf[40];
+            memset(buf, 0, sizeof(buf));
+            sc_read((uint64_t)mp + 0x10, buf, sizeof(buf) - 1);
+            size_t j = 0;
+            for (; j + 1 < sizeof(mname) && buf[j]; j++) {
+                unsigned char c = (unsigned char)buf[j];
+                if (c < 32 || c > 126) break;
+                mname[j] = (char)c;
+            }
+            mname[j] = 0;
+        }
+        sc_log("[S2] %s=0x%08X cls=0x%02X listede=%d model=%s -> %s",
+               cands[i].nm, p, cls, inList ? 1 : 0, mname, ok ? "OK" : "HAYIR");
     }
     S2.ok = (pass >= 1) ? 1 : 0;
     snprintf(S2.why, sizeof(S2.why), "%s", pass >= 1 ? "yerel oyuncu bulundu" : "uc yol da gecersiz/listedek yok");

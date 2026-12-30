@@ -1489,8 +1489,8 @@ static int cmd_findoffsets(void)
     if (np < 3) { FO("yeterli oyuncu yok (min 3)\n"); if (lf) fclose(lf); return 2; }
 
     /* iki okuma: canli degisim tespiti icin */
-    static uint32_t v1[32][384], v2[32][384];   /* 32 oyuncu x 384 offset (4 bayt) */
-    const int NOFF = 384;                      /* 0x00..0x5FC */
+    static uint32_t v1[32][1024], v2[32][1024];  /* 32 oyuncu x 1024 offset (4 bayt) */
+    const int NOFF = 1024;                      /* 0x000..0xFFF */
     for (int o = 0; o < NOFF; o++)
         for (int i = 0; i < np; i++)
             v1[i][o] = sc_rd32((uint64_t)pl[i] + (uint32_t)(o * 4));
@@ -1499,38 +1499,49 @@ static int cmd_findoffsets(void)
         for (int i = 0; i < np; i++)
             v2[i][o] = sc_rd32((uint64_t)pl[i] + (uint32_t)(o * 4));
 
-    FO("\n--- HP adaylari (tum oyuncularda 1..100; degisim ayrica gosterilir) ---\n");
+    FO("\n--- HP adaylari INT (>=%d/%% oyuncuda 0 veya 1..100; en az 2 farkli deger) ---\n", (np * 3) / 4);
     for (int o = 0; o < NOFF; o++) {
-        int inRange = 0, changed = 0;
+        int plausible = 0, changed = 0;
         uint32_t mn = 0xFFFFFFFF, mx = 0;
+        uint32_t dv[8]; int nd = 0;
         for (int i = 0; i < np; i++) {
             uint32_t a = v1[i][o], b = v2[i][o];
-            if (a >= 1 && a <= 100 && b >= 1 && b <= 100) inRange++;
+            if (a == 0 || (a >= 1 && a <= 100)) plausible++;
             if (a != b) changed++;
             if (a < mn) mn = a;
             if (a > mx) mx = a;
+            if (a >= 1 && a <= 100 && nd < 8) {
+                bool seen = false;
+                for (int k = 0; k < nd; k++) if (dv[k] == a) seen = true;
+                if (!seen) dv[nd++] = a;
+            }
         }
-        if (inRange == np)
-            FO("  hp(int)? +0x%03X  aralik=%u..%u  degisen=%d/%d\n", o * 4, mn, mx, changed, np);
+        if (plausible >= (np * 3) / 4 && (nd >= 2 || (nd == 1 && dv[0] >= 50)))
+            FO("  hp(int)? +0x%03X  aralik=%u..%u  farkli=%d degisen=%d/%d\n", o * 4, mn, mx, nd, changed, np);
     }
 
-    FO("\n--- HP adaylari FLOAT (bitler float olarak 1<=f<=200) ---\n");
+    FO("\n--- HP adaylari FLOAT (cogunluk 0 veya 1<=f<=200; en az 2 farkli) ---\n");
     for (int o = 0; o < NOFF; o++) {
-        int inRange = 0, changed = 0;
+        int plausible = 0, changed = 0;
         float mn = 1e30f, mx = -1e30f;
+        float dv[8]; int nd = 0;
         for (int i = 0; i < np; i++) {
             float a, b;
             memcpy(&a, &v1[i][o], 4);
             memcpy(&b, &v2[i][o], 4);
-            bool okA = (a >= 1.f && a <= 200.f && isfinite(a));
-            bool okB = (b >= 1.f && b <= 200.f && isfinite(b));
-            if (okA && okB) inRange++;
+            bool okA = (a == 0.f || (a >= 1.f && a <= 200.f && isfinite(a)));
+            if (okA) plausible++;
             if (v1[i][o] != v2[i][o]) changed++;
-            if (okA && a < mn) mn = a;
-            if (okA && a > mx) mx = a;
+            if (okA && a >= 1.f && a < mn) mn = a;
+            if (okA && a > mx && a <= 200.f) mx = a;
+            if (okA && a >= 1.f && nd < 8) {
+                bool seen = false;
+                for (int k = 0; k < nd; k++) if (dv[k] == a) seen = true;
+                if (!seen) dv[nd++] = a;
+            }
         }
-        if (inRange == np)
-            FO("  hp(float)? +0x%03X  aralik=%.1f..%.1f  degisen=%d/%d\n", o * 4, mn, mx, changed, np);
+        if (plausible >= (np * 3) / 4 && (nd >= 2 || (nd == 1 && dv[0] >= 50.f)))
+            FO("  hp(float)? +0x%03X  aralik=%.1f..%.1f  farkli=%d degisen=%d/%d\n", o * 4, mn, mx, nd, changed, np);
     }
 
     FO("\n--- MODEL STRUCT HP taramasi (entity+0x260 -> +0x00..+0xFC, int 1..100) ---\n");
@@ -1624,35 +1635,41 @@ static int cmd_findoffsets(void)
             }
         }
     }
-    FO("\n--- BYTE HP taramasi (her bayt offseti, 1..100, tum oyuncularda) ---\n");
+    FO("\n--- BYTE HP taramasi (her bayt offseti 0..0xFFF, cogunluk 0 veya 1..100) ---\n");
     {
-        const int BOFF = 0x600;
-        static unsigned char b1[32][0x600], b2[32][0x600];
+        const int BOFF = 0x1000;
+        static unsigned char b1[32][0x1000], b2[32][0x1000];
         for (int i = 0; i < np; i++) {
-            unsigned char tmp[0x600];
+            unsigned char tmp[0x1000];
             memset(tmp, 0, sizeof(tmp));
             sc_read((uint64_t)pl[i], tmp, sizeof(tmp));
             memcpy(b1[i], tmp, sizeof(tmp));
         }
         Sleep(400);
         for (int i = 0; i < np; i++) {
-            unsigned char tmp[0x600];
+            unsigned char tmp[0x1000];
             memset(tmp, 0, sizeof(tmp));
             sc_read((uint64_t)pl[i], tmp, sizeof(tmp));
             memcpy(b2[i], tmp, sizeof(tmp));
         }
         for (int o = 0; o < BOFF; o++) {
-            int inRange = 0, changed = 0;
+            int plausible = 0, changed = 0;
             unsigned mn = 255, mx = 0;
+            unsigned char dv[8]; int nd = 0;
             for (int i = 0; i < np; i++) {
                 unsigned char a = b1[i][o], b = b2[i][o];
-                if (a >= 1 && a <= 100 && b >= 1 && b <= 100) inRange++;
+                if (a == 0 || (a >= 1 && a <= 100)) plausible++;
                 if (a != b) changed++;
                 if (a < mn) mn = a;
                 if (a > mx) mx = a;
+                if (a >= 1 && a <= 100 && nd < 8) {
+                    bool seen = false;
+                    for (int k = 0; k < nd; k++) if (dv[k] == a) seen = true;
+                    if (!seen) dv[nd++] = a;
+                }
             }
-            if (inRange == np && (changed >= 1 || (mn != mx)))
-                FO("  hp(byte)? +0x%03X  aralik=%u..%u  degisen=%d/%d\n", o, mn, mx, changed, np);
+            if (plausible >= (np * 3) / 4 && (nd >= 2 || (nd == 1 && dv[0] >= 50)))
+                FO("  hp(byte)? +0x%03X  aralik=%u..%u  farkli=%d degisen=%d/%d\n", o, mn, mx, nd, changed, np);
         }
         FO("\n--- BYTE TEAM taramasi (her bayt offseti, 0..8, 2..4 farkli, sabit) ---\n");
         for (int o = 0; o < BOFF; o++) {

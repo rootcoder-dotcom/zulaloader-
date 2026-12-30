@@ -53,7 +53,7 @@ extern volatile bool g_open;
 #define E15_NEAR_MODEL_M    25.0f
 #define E15_MAX_FRAME_MS    9.0f
 #define E15_NEAR_INFO_UNITS 6000.0f    /* 60 m: hp bar + name only */
-#define E15_FAR_CULL_UNITS  16000.0f   /* 160 m: no measure / no draw */
+#define E15_FAR_CULL_UNITS  30000.0f   /* 300 m: no measure / no draw */
 #define E15_MAX_DRAW        24
 #define E15_WIN             0x40u      /* per-entity batched read window */
 #define E15_LIST_REFRESH    15         /* walk structure refresh cadence */
@@ -1622,19 +1622,12 @@ static int collect_silhouette_vertex(E15EntRec& e, E15Pts* pts)
         }
     }
 
-    /* legacy path: vec_for_vertex (kept; known to yield NaN but no faults) */
-    {
-        int maxIdx = 64;
-        if (nv >= 4 && nv <= 4096) maxIdx = nv;
-        int step = (maxIdx > cap) ? (maxIdx / cap) : 1;
-        if (step < 1) step = 1;
-        for (int i = 0; i < maxIdx && pts->n < cap; i += step) {
-            float w[3] = { 0, 0, 0 };
-            if (!safe_vec_for_vertex(w, (void*)(uintptr_t)e.ptr, i)) continue;
-            if (w[0] == 0.f && w[1] == 0.f && w[2] == 0.f) continue;
-            pts_add(pts, w[0], w[2], w[1]);
-        }
-    }
+    /* S4a fix 3: the legacy vec_for_vertex collection was REMOVED. It is
+       established broken (NaN or finite garbage values), and those garbage
+       points fed the MAD rect -> boxes floating in air at wrong sizes, plus
+       gate rejections -> missing boxes. Mesh vertex collection now returns 0
+       so measure falls through to the AABB / position+height box paths. */
+    (void)nv;
     return pts->n;
 }
 
@@ -1779,6 +1772,13 @@ static uint32_t g_frameNo = 0;
 static ULONGLONG g_nowMs = 0;
 static float g_camEsp[3];
 static bool g_camOk = false;
+/* box anchor: where the entity position sits on the body. Calibrated from
+   the local player: camera height above own position equals the eye height
+   above that anchor point (standing player ~1.65 m). 0 = feet, 1 = center,
+   2 = head. Default feet until proven otherwise. */
+static float g_anchorMax = 0.f;
+static int   g_anchorMode = 0;
+static ULONGLONG g_anchorLogT = 0;
 static ULONGLONG g_lastV2sCheck = 0;
 static bool g_devResetFlag = false;
 
@@ -1976,6 +1976,10 @@ static int g_globHPos = 0;
 static void glob_h_add(float h)
 {
     if (!(h > 0.f) || !isfinite(h)) return;
+    /* clamp to plausible player extents: garbage mesh points must not pollute
+       the height median (a polluted median made every box 400 units = 4 m) */
+    if (h < 80.f) h = 80.f;
+    if (h > 300.f) h = 300.f;
     g_globH[g_globHPos & 63] = h;
     g_globHPos++;
     if (g_globHN < 64) g_globHN++;
@@ -1996,8 +2000,12 @@ static float expected_world_h(uint32_t model)
 {
     float gm = glob_h_median();
     float bm = base_expected(model, gm);
-    if (bm > 0.f && isfinite(bm)) return bm;
-    return gm;
+    float h = (bm > 0.f && isfinite(bm)) ? bm : gm;
+    if (!(h > 0.f) || !isfinite(h)) h = cfg.boxH;
+    /* plausible player height window (0.8 m .. 3.0 m) */
+    if (h < 80.f) h = 80.f;
+    if (h > 300.f) h = 300.f;
+    return h;
 }
 
 /* ---------------- silhouette measure ---------------- */
@@ -2106,6 +2114,18 @@ static void measure_entity(E15EntRec& e, E15Trk* t, const float m[16],
                 pts_add(pts, x, z, yu);   /* -> wp (X, Z, Y_up) */
             }
             out->path = E15_PATH_VERTEX;
+            /* rate-limited diagnostic: is the engine AABB sane? */
+            {
+                static ULONGLONG lastAD = 0;
+                ULONGLONG nowAD = GetTickCount64();
+                if (!lastAD || nowAD - lastAD >= 3000) {
+                    lastAD = nowAD;
+                    e15_log("[E15][AABB] mn=(%.0f,%.0f,%.0f) mx=(%.0f,%.0f,%.0f) dy=%.0f dz=%.0f model=%s",
+                            mn[0], mn[1], mn[2], mx[0], mx[1], mx[2],
+                            mx[1] - mn[1], mx[2] - mn[2],
+                            e.nameOk ? e.name : "?");
+                }
+            }
         }
     }
 
@@ -2113,18 +2133,26 @@ static void measure_entity(E15EntRec& e, E15Trk* t, const float m[16],
        fail, build the box from entity world position + configured height
        (cfg.boxH seed; learned height overrides once available) and width ratio
        (cfg.boxRatio). The 8 world corners go through the same projection + MAD
-       path, so this is a real projected box, not a screen-space guess. */
+       path, so this is a real projected box, not a screen-space guess.
+       Vertical anchoring follows g_anchorMode (calibrated from the local
+       player): feet -> box grows upward from pos, center -> pos +- H/2,
+       head -> box hangs downward from pos. */
     if (pts->n < 4) {
         float H = expectedH;
         if (!(H > 0.f) || !isfinite(H)) H = cfg.boxH;
         if (!(H > 0.f) || !isfinite(H)) H = 210.f;
+        if (H < 100.f) H = 100.f;
+        if (H > 300.f) H = 300.f;
         float W = H * cfg.boxRatio;
         if (!(W > 0.f) || !isfinite(W)) W = H * 0.42f;
-        float px = e.p[0], py = e.p[1], pz = e.p[2];
+        float px = e.p[0], pz = e.p[2];
+        float y0 = e.p[1];
+        if (g_anchorMode == 1) y0 = e.p[1] - H * 0.5f;
+        else if (g_anchorMode == 2) y0 = e.p[1] - H;
         pts->n = 0;
         for (int c = 0; c < 8; c++) {
             float x = px + ((c & 1) ? W * 0.5f : -W * 0.5f);
-            float y = py + ((c & 2) ? H : 0.f);
+            float y = y0 + ((c & 2) ? H : 0.f);
             float z = pz + ((c & 4) ? W * 0.5f : -W * 0.5f);
             pts_add(pts, x, y, z);   /* -> wp internal (X, Y_up, Z) */
         }
@@ -2214,7 +2242,10 @@ static int entity_visibility(const E15EntRec& e, const E15Measure* ms,
         yTop = ms->maxY;
         yBot = ms->minY;
     } else if (fallbackH > 1.f && isfinite(fallbackH)) {
-        yBot = e.p[1] - fallbackH;
+        /* bottom of the body relative to the anchored position */
+        if (g_anchorMode == 0) yBot = e.p[1];               /* pos = feet */
+        else if (g_anchorMode == 1) yBot = e.p[1] - fallbackH * 0.5f;
+        else yBot = e.p[1] - fallbackH;                     /* pos = head */
     } else {
         return 2;
     }
@@ -2486,6 +2517,29 @@ static void process_entity(E15EntRec& e, const float m[16],
 
     /* skip drawing for non-player models, but keep tracker state */
     if (!e.isPlayer || e.self) {
+        /* anchor calibration BEFORE the self-skip: local player's camera
+           height above its own position identifies feet/center/head */
+        if (e.self && e.posOk && g_camOk && e.nameOk &&
+            (strncmp(e.name, "CHAR_", 5) == 0 || strncmp(e.name, "FPS_", 4) == 0)) {
+            float d = g_camEsp[1] - e.p[1];
+            if (isfinite(d) && d >= 0.f && d <= 300.f) {
+                if (d > g_anchorMax) {
+                    g_anchorMax = d;
+                    int mode = (d >= 120.f) ? 0 : (d >= 40.f) ? 1 : 2;
+                    if (mode != g_anchorMode) {
+                        g_anchorMode = mode;
+                        e15_log("[E15][ANCH] mod=%d (goz=%.0f birim) -> pos %s",
+                                mode, d, mode == 0 ? "AYAK" : mode == 1 ? "MERKEZ" : "BAS");
+                    }
+                }
+                ULONGLONG nowA = GetTickCount64();
+                if (nowA - g_anchorLogT >= 3000) {
+                    g_anchorLogT = nowA;
+                    e15_log("[E15][ANCH] goz-yuksekligi=%.0f mod=%d max=%.0f",
+                            d, g_anchorMode, g_anchorMax);
+                }
+            }
+        }
         t->vis = 2;
         return;
     }
@@ -2555,7 +2609,9 @@ static void process_entity(E15EntRec& e, const float m[16],
     else
         t->vis = 2;
 
-    bool deadState = (t->state == E15_ST_DEAD);
+    /* S4a fix: box must disappear the moment the player dies -> DYING is
+       already hidden (no 150 ms fade). */
+    bool deadState = (t->state == E15_ST_DEAD || t->state == E15_ST_DYING);
     bool drawThis = allowDraw && !deadState && g_phase >= 4;
     if (cfg.teamMode == 1 && g_teamResolved && e.kind != 1) drawThis = false;
     if (cfg.teamMode == 2 && g_teamResolved && e.kind != 2) drawThis = false;
@@ -2690,11 +2746,6 @@ static void process_entity(E15EntRec& e, const float m[16],
                 colorRgb[0] = cfg.colEnemy[0];
                 colorRgb[1] = cfg.colEnemy[1];
                 colorRgb[2] = cfg.colEnemy[2];
-            }
-            if (t->state == E15_ST_DYING) {
-                ULONGLONG el = g_nowMs - t->stateSince;
-                if (el >= 150) alphaMul = 0;
-                else alphaMul = (int)(255 * (150 - el) / 150);
             }
             if (through) g_e15_stat_behind++;
             if (t->state == E15_ST_RESPAWNING) g_e15_stat_noviz++;

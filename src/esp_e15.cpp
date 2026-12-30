@@ -1622,31 +1622,7 @@ static int collect_silhouette_vertex(E15EntRec& e, E15Pts* pts)
         }
     }
 
-    /* S4a fix: ent_vertices does not return a usable count (NaN) and
-       vec_for_vertex yields NaN, but ent_getvertex returns a valid model-space
-       vertex pointer. Probe indices 0.. until first failure, translate the
-       model-space vertex to world by adding the entity origin (engine vector
-       order is X, Z_horiz, Y_up; e.p internal is X, Y_up, Z_horiz). */
-    {
-        int probed = 0;
-        for (int i = 0; i < E15_PROBE_MAX && pts->n < cap; i++) {
-            float v[3] = { 0, 0, 0 };
-            if (!safe_ent_getvertex(v, (void*)(uintptr_t)e.ptr, i)) break;
-            if (!isfinite(v[0]) || !isfinite(v[1]) || !isfinite(v[2])) break;
-            probed++;
-            if (v[0] == 0.f && v[1] == 0.f && v[2] == 0.f) continue;
-            float wx = v[0] + e.p[0];   /* X */
-            float wz = v[1] + e.p[2];   /* Z_horiz */
-            float wy = v[2] + e.p[1];   /* Y_up */
-            pts_add(pts, wx, wz, wy);   /* -> wp internal (X, Y_up, Z) */
-        }
-        if (pts->n >= 4) return pts->n;
-        if (probed >= 4) {
-            /* all probed vertices were (0,0,0): fall through to other paths */
-        }
-    }
-
-    /* legacy path: vec_for_vertex (kept as secondary; known to yield NaN) */
+    /* legacy path: vec_for_vertex (kept; known to yield NaN but no faults) */
     {
         int maxIdx = 64;
         if (nv >= 4 && nv <= 4096) maxIdx = nv;
@@ -2131,6 +2107,28 @@ static void measure_entity(E15EntRec& e, E15Trk* t, const float m[16],
             }
             out->path = E15_PATH_VERTEX;
         }
+    }
+
+    /* S4a fix (position+height box, G2 config): when all mesh-based extents
+       fail, build the box from entity world position + configured height
+       (cfg.boxH seed; learned height overrides once available) and width ratio
+       (cfg.boxRatio). The 8 world corners go through the same projection + MAD
+       path, so this is a real projected box, not a screen-space guess. */
+    if (pts->n < 4) {
+        float H = expectedH;
+        if (!(H > 0.f) || !isfinite(H)) H = cfg.boxH;
+        if (!(H > 0.f) || !isfinite(H)) H = 210.f;
+        float W = H * cfg.boxRatio;
+        if (!(W > 0.f) || !isfinite(W)) W = H * 0.42f;
+        float px = e.p[0], py = e.p[1], pz = e.p[2];
+        pts->n = 0;
+        for (int c = 0; c < 8; c++) {
+            float x = px + ((c & 1) ? W * 0.5f : -W * 0.5f);
+            float y = py + ((c & 2) ? H : 0.f);
+            float z = pz + ((c & 4) ? W * 0.5f : -W * 0.5f);
+            pts_add(pts, x, y, z);   /* -> wp internal (X, Y_up, Z) */
+        }
+        out->path = E15_PATH_VERTEX;
     }
 
     out->cand = pts->n;

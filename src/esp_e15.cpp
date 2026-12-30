@@ -1603,10 +1603,6 @@ static int collect_silhouette_vertex(E15EntRec& e, E15Pts* pts)
     if (cap < 4) cap = 4;
     if (cap > E15_PROBE_MAX) cap = E15_PROBE_MAX;
     int nv = safe_ent_var(g_ent_vertices, SEH_ENT_VERTICES, (void*)(uintptr_t)e.ptr);
-    int maxIdx = 64;
-    if (nv >= 4 && nv <= 4096) maxIdx = nv;
-    int step = (maxIdx > cap) ? (maxIdx / cap) : 1;
-    if (step < 1) step = 1;
 
     /* rate-limited geometric diagnostic: which vertex accessor actually works */
     {
@@ -1626,11 +1622,42 @@ static int collect_silhouette_vertex(E15EntRec& e, E15Pts* pts)
         }
     }
 
-    for (int i = 0; i < maxIdx && pts->n < cap; i += step) {
-        float w[3] = { 0, 0, 0 };
-        if (!safe_vec_for_vertex(w, (void*)(uintptr_t)e.ptr, i)) continue;
-        if (w[0] == 0.f && w[1] == 0.f && w[2] == 0.f) continue;
-        pts_add(pts, w[0], w[2], w[1]);
+    /* S4a fix: ent_vertices does not return a usable count (NaN) and
+       vec_for_vertex yields NaN, but ent_getvertex returns a valid model-space
+       vertex pointer. Probe indices 0.. until first failure, translate the
+       model-space vertex to world by adding the entity origin (engine vector
+       order is X, Z_horiz, Y_up; e.p internal is X, Y_up, Z_horiz). */
+    {
+        int probed = 0;
+        for (int i = 0; i < E15_PROBE_MAX && pts->n < cap; i++) {
+            float v[3] = { 0, 0, 0 };
+            if (!safe_ent_getvertex(v, (void*)(uintptr_t)e.ptr, i)) break;
+            if (!isfinite(v[0]) || !isfinite(v[1]) || !isfinite(v[2])) break;
+            probed++;
+            if (v[0] == 0.f && v[1] == 0.f && v[2] == 0.f) continue;
+            float wx = v[0] + e.p[0];   /* X */
+            float wz = v[1] + e.p[2];   /* Z_horiz */
+            float wy = v[2] + e.p[1];   /* Y_up */
+            pts_add(pts, wx, wz, wy);   /* -> wp internal (X, Y_up, Z) */
+        }
+        if (pts->n >= 4) return pts->n;
+        if (probed >= 4) {
+            /* all probed vertices were (0,0,0): fall through to other paths */
+        }
+    }
+
+    /* legacy path: vec_for_vertex (kept as secondary; known to yield NaN) */
+    {
+        int maxIdx = 64;
+        if (nv >= 4 && nv <= 4096) maxIdx = nv;
+        int step = (maxIdx > cap) ? (maxIdx / cap) : 1;
+        if (step < 1) step = 1;
+        for (int i = 0; i < maxIdx && pts->n < cap; i += step) {
+            float w[3] = { 0, 0, 0 };
+            if (!safe_vec_for_vertex(w, (void*)(uintptr_t)e.ptr, i)) continue;
+            if (w[0] == 0.f && w[1] == 0.f && w[2] == 0.f) continue;
+            pts_add(pts, w[0], w[2], w[1]);
+        }
     }
     return pts->n;
 }

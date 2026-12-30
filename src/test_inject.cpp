@@ -1264,21 +1264,51 @@ static void sc_oracle_prompt(const char* stage, unsigned idx, uint32_t ptr)
 static void sc_S4e(void)
 {
     if (sc_playerN == 0) { S4e.ok = -1; snprintf(S4e.why, sizeof(S4e.why), "oyuncu entity yok"); return; }
-    int n = sc_playerN < 5 ? sc_playerN : 5;
-    uint32_t origs[5] = { 0 };
-    for (int i = 0; i < n; i++) {
-        origs[i] = sc_rd32((uint64_t)sc_playerList[i] + 0x34);
-        sc_wr32((uint64_t)sc_playerList[i] + 0x34, origs[i] | 0x4000);
+    uint32_t teamOff = 0;
+    sc_ini_get_u32("teamOff", &teamOff);
+    /* yerel oyuncunun takimi -> dusmanlari sec */
+    uint32_t myTeam = 0;
+    bool haveTeam = false;
+    if (teamOff) {
+        SelfCtl s;
+        if (sc_selfctl_read(&s) && s.localPtr >= 0x10000u) {
+            myTeam = sc_rd32((uint64_t)s.localPtr + teamOff);
+            haveTeam = true;
+            sc_log("[S4e] yerel takim degeri=%u (teamOff=0x%X)", myTeam, teamOff);
+        }
     }
-    sc_oracle_prompt("S4e", (unsigned)n, sc_playerList[0]);
-    sc_log("[S4e] %d oyuncu botuna 0x4000 yazildi; proof_reply.txt: 1=gorunur 0=gorunmez bekleniyor", n);
+    uint32_t targets[5] = { 0 };
+    uint32_t origs[5] = { 0 };
+    int n = 0;
+    for (int i = 0; i < sc_playerN && n < 5; i++) {
+        uint32_t p = sc_playerList[i];
+        bool isEnemy = true;
+        if (haveTeam) {
+            uint32_t tv = sc_rd32((uint64_t)p + teamOff);
+            isEnemy = (tv != myTeam);
+            if (i < 8) sc_log("[S4e] oyuncu[%d] ptr=0x%08X team=%u %s", i, p, tv, isEnemy ? "DUSMAN" : "takim");
+        }
+        if (!isEnemy) continue;
+        targets[n] = p;
+        origs[n] = sc_rd32((uint64_t)p + 0x34);
+        sc_wr32((uint64_t)p + 0x34, origs[n] | 0x4000);
+        n++;
+    }
+    if (n == 0) {
+        S4e.ok = -1;
+        snprintf(S4e.why, sizeof(S4e.why), "dusman bulunamadi (takim cozuldu ama farkli deger yok)");
+        sc_log("[S4e] dusman yok");
+        return;
+    }
+    sc_oracle_prompt("S4e", (unsigned)n, targets[0]);
+    sc_log("[S4e] %d DUSMAN botuna 0x4000 yazildi; proof_reply.txt: 1=gorunur 0=gorunmez bekleniyor", n);
     int rep = 0;
     for (int t = 0; t < 20 && rep == 0; t++) {
         Sleep(300);
         rep = sc_oracle_read();
     }
     for (int i = 0; i < n; i++)
-        sc_wr32((uint64_t)sc_playerList[i] + 0x34, origs[i]);
+        sc_wr32((uint64_t)targets[i] + 0x34, origs[i]);
     if (rep == 1) {
         S4e.ok = 1;
         snprintf(S4e.why, sizeof(S4e.why), "5/5 bot gorunur (onay alindi)");
@@ -1453,8 +1483,8 @@ static int cmd_findoffsets(void)
     if (np < 3) { FO("yeterli oyuncu yok (min 3)\n"); if (lf) fclose(lf); return 2; }
 
     /* iki okuma: canli degisim tespiti icin */
-    static uint32_t v1[32][128], v2[32][128];   /* 32 oyuncu x 128 offset (4 bayt) */
-    const int NOFF = 128;                      /* 0x00..0x1FC */
+    static uint32_t v1[32][384], v2[32][384];   /* 32 oyuncu x 384 offset (4 bayt) */
+    const int NOFF = 384;                      /* 0x00..0x5FC */
     for (int o = 0; o < NOFF; o++)
         for (int i = 0; i < np; i++)
             v1[i][o] = sc_rd32((uint64_t)pl[i] + (uint32_t)(o * 4));
@@ -1463,7 +1493,7 @@ static int cmd_findoffsets(void)
         for (int i = 0; i < np; i++)
             v2[i][o] = sc_rd32((uint64_t)pl[i] + (uint32_t)(o * 4));
 
-    FO("\n--- HP adaylari (tum oyuncularda 1..100 + canli degisim) ---\n");
+    FO("\n--- HP adaylari (tum oyuncularda 1..100; degisim ayrica gosterilir) ---\n");
     for (int o = 0; o < NOFF; o++) {
         int inRange = 0, changed = 0;
         uint32_t mn = 0xFFFFFFFF, mx = 0;
@@ -1474,17 +1504,100 @@ static int cmd_findoffsets(void)
             if (a < mn) mn = a;
             if (a > mx) mx = a;
         }
-        if (inRange == np && changed >= 1)
-            FO("  hp? +0x%03X  aralik=%u..%u  degisen=%d/%d\n", o * 4, mn, mx, changed, np);
+        if (inRange == np)
+            FO("  hp(int)? +0x%03X  aralik=%u..%u  degisen=%d/%d\n", o * 4, mn, mx, changed, np);
     }
 
-    FO("\n--- TEAM adaylari (tum oyuncularda 0..8, 2..3 farkli deger, sabit) ---\n");
+    FO("\n--- HP adaylari FLOAT (bitler float olarak 1<=f<=200) ---\n");
+    for (int o = 0; o < NOFF; o++) {
+        int inRange = 0, changed = 0;
+        float mn = 1e30f, mx = -1e30f;
+        for (int i = 0; i < np; i++) {
+            float a, b;
+            memcpy(&a, &v1[i][o], 4);
+            memcpy(&b, &v2[i][o], 4);
+            bool okA = (a >= 1.f && a <= 200.f && isfinite(a));
+            bool okB = (b >= 1.f && b <= 200.f && isfinite(b));
+            if (okA && okB) inRange++;
+            if (v1[i][o] != v2[i][o]) changed++;
+            if (okA && a < mn) mn = a;
+            if (okA && a > mx) mx = a;
+        }
+        if (inRange == np)
+            FO("  hp(float)? +0x%03X  aralik=%.1f..%.1f  degisen=%d/%d\n", o * 4, mn, mx, changed, np);
+    }
+
+    FO("\n--- MODEL STRUCT HP taramasi (entity+0x260 -> +0x00..+0xFC, int 1..100) ---\n");
+    {
+        const int MNO = 64;
+        static uint32_t m1[32][64], m2[32][64];
+        for (int o = 0; o < MNO; o++)
+            for (int i = 0; i < np; i++) {
+                uint32_t mp = sc_rd32((uint64_t)pl[i] + 0x260);
+                m1[i][o] = (mp >= 0x10000u) ? sc_rd32((uint64_t)mp + (uint32_t)(o * 4)) : 0;
+            }
+        Sleep(400);
+        for (int o = 0; o < MNO; o++)
+            for (int i = 0; i < np; i++) {
+                uint32_t mp = sc_rd32((uint64_t)pl[i] + 0x260);
+                m2[i][o] = (mp >= 0x10000u) ? sc_rd32((uint64_t)mp + (uint32_t)(o * 4)) : 0;
+            }
+        for (int o = 0; o < MNO; o++) {
+            int inRange = 0, changed = 0;
+            uint32_t mn = 0xFFFFFFFF, mx = 0;
+            for (int i = 0; i < np; i++) {
+                uint32_t a = m1[i][o], b = m2[i][o];
+                if (a >= 1 && a <= 100 && b >= 1 && b <= 100) inRange++;
+                if (a != b) changed++;
+                if (a < mn) mn = a;
+                if (a > mx) mx = a;
+            }
+            if (inRange == np)
+                FO("  hp(model)? +0x%03X  aralik=%u..%u  degisen=%d/%d\n", o * 4, mn, mx, changed, np);
+        }
+        /* model struct bayt taramasi */
+        FO("\n--- MODEL STRUCT BYTE tarama (entity+0x260, bayt offseti 0..0xFC) ---\n");
+        {
+            const int MB = 0x100;
+            static unsigned char mb1[32][0x100], mb2[32][0x100];
+            for (int i = 0; i < np; i++) {
+                unsigned char tmp[0x100];
+                memset(tmp, 0, sizeof(tmp));
+                uint32_t mp = sc_rd32((uint64_t)pl[i] + 0x260);
+                if (mp >= 0x10000u) sc_read((uint64_t)mp, tmp, sizeof(tmp));
+                memcpy(mb1[i], tmp, sizeof(tmp));
+            }
+            Sleep(400);
+            for (int i = 0; i < np; i++) {
+                unsigned char tmp[0x100];
+                memset(tmp, 0, sizeof(tmp));
+                uint32_t mp = sc_rd32((uint64_t)pl[i] + 0x260);
+                if (mp >= 0x10000u) sc_read((uint64_t)mp, tmp, sizeof(tmp));
+                memcpy(mb2[i], tmp, sizeof(tmp));
+            }
+            for (int o = 0; o < MB; o++) {
+                int inRange = 0, changed = 0;
+                unsigned mn = 255, mx = 0;
+                for (int i = 0; i < np; i++) {
+                    unsigned char a = mb1[i][o], b = mb2[i][o];
+                    if (a >= 1 && a <= 100 && b >= 1 && b <= 100) inRange++;
+                    if (a != b) changed++;
+                    if (a < mn) mn = a;
+                    if (a > mx) mx = a;
+                }
+                if (inRange == np && (changed >= 1 || mn != mx))
+                    FO("  hp(model-byte)? +0x%03X  aralik=%u..%u  degisen=%d/%d\n", o, mn, mx, changed, np);
+            }
+        }
+    }
+
+    FO("\n--- TEAM adaylari (tum oyuncularda 0..32, en fazla 4 farkli deger, sabit) ---\n");
     for (int o = 0; o < NOFF; o++) {
         int smallCnt = 0;
         uint32_t vals[32];
         for (int i = 0; i < np; i++) {
             uint32_t a = v1[i][o], b = v2[i][o];
-            if (a <= 8 && b <= 8 && a == b) smallCnt++;
+            if (a <= 32 && b <= 32 && a == b) smallCnt++;
             vals[i] = a;
         }
         if (smallCnt != np) continue;
@@ -1495,12 +1608,70 @@ static int cmd_findoffsets(void)
             for (int k = 0; k < distinct; k++) if (dv[k] == vals[i]) seen = true;
             if (!seen) dv[distinct++] = vals[i];
         }
-        if (distinct >= 2 && distinct <= 3) {
+        if (distinct >= 1 && distinct <= 4) {
             FO("  team? +0x%03X  farkli=%d :", o * 4, distinct);
             for (int k = 0; k < distinct; k++) FO(" %u", dv[k]);
-            FO("  ornekler:");
-            for (int i = 0; i < np && i < 8; i++) FO(" %u", vals[i]);
             FO("\n");
+            if (distinct >= 2) {
+                for (int i = 0; i < np; i++)
+                    FO("      [%d] %-24s = %u\n", i, names[i], vals[i]);
+            }
+        }
+    }
+    FO("\n--- BYTE HP taramasi (her bayt offseti, 1..100, tum oyuncularda) ---\n");
+    {
+        const int BOFF = 0x600;
+        static unsigned char b1[32][0x600], b2[32][0x600];
+        for (int i = 0; i < np; i++) {
+            unsigned char tmp[0x600];
+            memset(tmp, 0, sizeof(tmp));
+            sc_read((uint64_t)pl[i], tmp, sizeof(tmp));
+            memcpy(b1[i], tmp, sizeof(tmp));
+        }
+        Sleep(400);
+        for (int i = 0; i < np; i++) {
+            unsigned char tmp[0x600];
+            memset(tmp, 0, sizeof(tmp));
+            sc_read((uint64_t)pl[i], tmp, sizeof(tmp));
+            memcpy(b2[i], tmp, sizeof(tmp));
+        }
+        for (int o = 0; o < BOFF; o++) {
+            int inRange = 0, changed = 0;
+            unsigned mn = 255, mx = 0;
+            for (int i = 0; i < np; i++) {
+                unsigned char a = b1[i][o], b = b2[i][o];
+                if (a >= 1 && a <= 100 && b >= 1 && b <= 100) inRange++;
+                if (a != b) changed++;
+                if (a < mn) mn = a;
+                if (a > mx) mx = a;
+            }
+            if (inRange == np && (changed >= 1 || (mn != mx)))
+                FO("  hp(byte)? +0x%03X  aralik=%u..%u  degisen=%d/%d\n", o, mn, mx, changed, np);
+        }
+        FO("\n--- BYTE TEAM taramasi (her bayt offseti, 0..8, 2..4 farkli, sabit) ---\n");
+        for (int o = 0; o < BOFF; o++) {
+            int smallCnt = 0;
+            unsigned char vals[32];
+            for (int i = 0; i < np; i++) {
+                unsigned char a = b1[i][o], b = b2[i][o];
+                if (a <= 8 && b <= 8 && a == b) smallCnt++;
+                vals[i] = a;
+            }
+            if (smallCnt != np) continue;
+            int distinct = 0;
+            unsigned char dv[8] = { 0 };
+            for (int i = 0; i < np && distinct < 8; i++) {
+                bool seen = false;
+                for (int k = 0; k < distinct; k++) if (dv[k] == vals[i]) seen = true;
+                if (!seen) dv[distinct++] = vals[i];
+            }
+            if (distinct >= 2 && distinct <= 4) {
+                FO("  team(byte)? +0x%03X  farkli=%d :", o, distinct);
+                for (int k = 0; k < distinct; k++) FO(" %u", dv[k]);
+                FO("\n");
+                for (int i = 0; i < np && i < 8; i++)
+                    FO("      [%d] %-24s = %u\n", i, names[i], vals[i]);
+            }
         }
     }
     FO("\nbitti (findoffsets.log)\n");

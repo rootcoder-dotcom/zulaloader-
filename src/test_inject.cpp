@@ -1703,6 +1703,217 @@ static int cmd_findoffsets(void)
     return 0;
 }
 
+/* ================= --hpfind: hp offset kesfi (snapshot -> diff) =================
+   GOREV: hedef entity 0x00..0x5FC (4 bayt adim) "spawn" aninda snap'lenir,
+   200 ms'de bir okunur. Aday alani TAM sirayi gecmeli:
+       dolu (>=50)  ->  olum (<=5)  ->  tekrar dolu (>=50)
+   Bunu yapan alan hpOff'tur, hpfind.log'a yazilir. offsets.ini'de hpOff
+   BOS kalir (fail-closed); bulunan deger elle eklenir.
+   Mac icinde bir kez olmeniz / respawn olmaniz gerekir. */
+#define HPF_NOFF   384            /* 0x000..0x5FC, 4 bayt adim */
+#define HPF_POLL   200            /* ms */
+#define HPF_DUR    300000         /* 5 dk gozlem */
+
+static bool hpf_valid_ent(uint32_t p)
+{
+    if (p < 0x10000u || (p & 3u)) return false;
+    uint8_t cls = (uint8_t)(sc_rd32((uint64_t)p) >> 24);
+    if (cls != 4 && cls != 5) return false;
+    uint32_t mdl = sc_rd32((uint64_t)p + 0x260u);
+    return mdl >= 0x10000u;
+}
+
+static uint32_t hpf_acquire(char* name, size_t cap)
+{
+    /* 1) kendimiz: bize hasar gelir, respawn'da hp geri doner */
+    uint64_t ev = sc_ack + 0x251770u;            /* ENGINE_VARS */
+    uint32_t me = sc_rd32(ev + 0x928u);           /* EV_ME */
+    if (hpf_valid_ent(me)) { snprintf(name, cap, "kendi(EN)"); return me; }
+    uint32_t pl = sc_rd32(ev + 0x9B4u);           /* EV_PLAYER */
+    if (hpf_valid_ent(pl)) { snprintf(name, cap, "EN"); return pl; }
+    /* 2) liste ilk oyuncusu */
+    uint32_t cur = sc_rd32(sc_ack + 0x273E80u);
+    for (int i = 0; i < 1024 && cur && cur >= 0x10000u && !(cur & 3u); i++) {
+        uint8_t cls = (uint8_t)(sc_rd32((uint64_t)cur) >> 24);
+        if (cls == 4 || cls == 5) {
+            char nm[40];
+            sc_model_name(cur, nm, sizeof(nm));
+            if (sc_is_player_name(nm)) {
+                snprintf(name, cap, "%s", nm);
+                return cur;
+            }
+        }
+        uint32_t nxt = sc_rd32((uint64_t)cur + 4u);
+        if (!nxt || nxt == cur) break;
+        cur = nxt;
+    }
+    return 0;
+}
+
+static int hpf_score_u(uint32_t snapV, uint32_t mn, uint32_t mx)
+{
+    int s = 0;
+    if (mn == 0) s += 3; else if (mn <= 5) s += 2;   /* oluma dustu */
+    if (mx >= 90) s += 2; else if (mx >= 50) s += 1; /* tam dolum */
+    if (snapV >= 50) s += 1;                          /* spawn'da doluydu */
+    if (mx >= mn + 40) s += 1;                        /* genis hareket */
+    return s;
+}
+
+static int hpf_score_f(float snapV, float mn, float mx)
+{
+    int s = 0;
+    if (mn <= 0.f) s += 3; else if (mn <= 5.f) s += 2;
+    if (mx >= 90.f) s += 2; else if (mx >= 50.f) s += 1;
+    if (snapV >= 50.f) s += 1;
+    if (mx >= mn + 40.f) s += 1;
+    return s;
+}
+
+static int cmd_hpfind(void)
+{
+    DWORD pid = pid_find_any();
+    if (!pid) { puts("zula.exe yok"); return 2; }
+    sc_pid = pid;
+    sc_drv = drv_open();
+    if (sc_drv == INVALID_HANDLE_VALUE) { puts("surucu yok"); return 1; }
+    ZULA_GET_MODULE gm;
+    memset(&gm, 0, sizeof(gm));
+    gm.Pid = pid;
+    wcsncpy_s(gm.ModuleName, L"acknex.dll", _TRUNCATE);
+    DWORD ret = 0;
+    if (!DeviceIoControl(sc_drv, IOCTL_ZULA_GET_MODULE, &gm, sizeof(gm),
+                         &gm, sizeof(gm), &ret, NULL) || !gm.Base) {
+        puts("acknex.dll yok");
+        return 2;
+    }
+    sc_ack = gm.Base;
+
+    FILE* lf = fopen("C:\\zula\\hpfind.log", "w");
+    #define HF(...) do { if (lf) { fprintf(lf, __VA_ARGS__); fflush(lf); } printf(__VA_ARGS__); } while (0)
+
+    static uint32_t snapU[HPF_NOFF], prevU[HPF_NOFF];
+    static uint32_t minU[HPF_NOFF], maxU[HPF_NOFF];
+    static float    minF[HPF_NOFF], maxF[HPF_NOFF];
+    static uint8_t  phI[HPF_NOFF], phF[HPF_NOFF];  /* 0=bas 1=dolu 2=olum 3=dondu */
+    static uint8_t  okI[HPF_NOFF], okF[HPF_NOFF];  /* aralik gecerli (0 = elendi) */
+    static uint8_t  nPoll[HPF_NOFF];
+    static uint8_t  repI[HPF_NOFF], repF[HPF_NOFF];/* aday raporlandi */
+
+    for (int o = 0; o < HPF_NOFF; o++) {
+        snapU[o] = prevU[o] = 0;
+        minU[o] = 0xFFFFFFFFu; maxU[o] = 0;
+        minF[o] = 1e30f; maxF[o] = -1e30f;
+        phI[o] = phF[o] = 0;
+        okI[o] = okF[o] = 1;
+        nPoll[o] = 0;
+        repI[o] = repF[o] = 0;
+    }
+
+    HF("hpfind pid=%lu ack=0x%llX aralik=0x000..0x5FC adim=4 poll=%dms sure=%ds\n",
+       pid, (unsigned long long)sc_ack, HPF_POLL, HPF_DUR / 1000);
+    HF("beklenen sira: hp 100->0 (olum) -> 100 (respawn)\n");
+
+    uint32_t target = 0;
+    char tname[48] = "";
+    uint64_t t0 = GetTickCount64();
+    int polls = 0, acqN = 0, doneN = 0;
+    int bestOff = -1, bestFloat = 0, bestScore = 0;
+
+    while (GetTickCount64() - t0 < HPF_DUR) {
+        /* hedef: ilk bulustan sonra gecerlilik her poll'de kontrol */
+        if (!target || !hpf_valid_ent(target)) {
+            uint32_t t = hpf_acquire(tname, sizeof(tname));
+            if (!t) { Sleep(500); continue; }
+            target = t;
+            acqN++;
+            for (int o = 0; o < HPF_NOFF; o++) {
+                snapU[o] = prevU[o] = sc_rd32((uint64_t)target + (uint32_t)(o * 4));
+            }
+            HF("hedef #%d ptr=0x%08X %s snapshot alindi\n",
+               acqN, target, tname);
+        }
+
+        Sleep(HPF_POLL);
+        polls++;
+
+        for (int o = 0; o < HPF_NOFF; o++) {
+            uint32_t v = sc_rd32((uint64_t)target + (uint32_t)(o * 4));
+            if (nPoll[o] < 255) nPoll[o]++;
+
+            /* INT yorumu: 0..200 arasi makul sayi (aralik disi -> elenir) */
+            if (okI[o]) {
+                if (v > 200u) {
+                    okI[o] = 0;
+                } else {
+                    if (v < minU[o]) minU[o] = v;
+                    if (v > maxU[o]) maxU[o] = v;
+                    if (phI[o] == 0)      { if (v >= 50u) phI[o] = 1; }
+                    else if (phI[o] == 1) { if (v <= 5u)  phI[o] = 2; }
+                    else if (phI[o] == 2) { if (v >= 50u) phI[o] = 3; }
+                }
+            }
+            /* FLOAT yorumu: 0..200 arasi sonlu float */
+            if (okF[o]) {
+                float f;
+                memcpy(&f, &v, 4);
+                if (!isfinite(f) || f < 0.f || f > 200.f) {
+                    okF[o] = 0;
+                } else {
+                    if (f < minF[o]) minF[o] = f;
+                    if (f > maxF[o]) maxF[o] = f;
+                    if (phF[o] == 0)      { if (f >= 50.f) phF[o] = 1; }
+                    else if (phF[o] == 1) { if (f <= 5.f)  phF[o] = 2; }
+                    else if (phF[o] == 2) { if (f >= 50.f) phF[o] = 3; }
+                }
+            }
+            prevU[o] = v;
+        }
+
+        /* aday sirasi tamamlanmissa raporla + skor guncelle */
+        for (int o = 0; o < HPF_NOFF; o++) {
+            if (phI[o] == 3 && !repI[o] && okI[o] && nPoll[o] >= 8) {
+                repI[o] = 1; doneN++;
+                int sc = hpf_score_u(snapU[o], minU[o], maxU[o]);
+                HF("aday(int)  +0x%03X snap=%u min=%u max=%u poll=%u skor=%d\n",
+                   o * 4, snapU[o], minU[o], maxU[o], nPoll[o], sc);
+                if (sc > bestScore) { bestScore = sc; bestOff = o * 4; bestFloat = 0; }
+            }
+            if (phF[o] == 3 && !repF[o] && okF[o] && nPoll[o] >= 8) {
+                repF[o] = 1; doneN++;
+                float sv;
+                uint32_t sb = snapU[o];
+                memcpy(&sv, &sb, 4);
+                int sc = hpf_score_f(sv, minF[o], maxF[o]);
+                HF("aday(float) +0x%03X snap=%.1f min=%.1f max=%.1f poll=%u skor=%d\n",
+                   o * 4, sv, minF[o], maxF[o], nPoll[o], sc);
+                if (sc > bestScore) { bestScore = sc; bestOff = o * 4; bestFloat = 1; }
+            }
+        }
+
+        /* guclu aday erken cikis (olum+dolum+spawn = 6) */
+        if (bestScore >= 6) break;
+
+        if ((polls % 5) == 0)   /* 1 sn'de bir ilerleme */
+            HF("... poll=%d hedef=0x%08X aday=%d enIyi=%d\n",
+               polls, target, doneN, bestScore);
+    }
+
+    HF("\n--- SONUC ---\n");
+    if (bestOff >= 0 && bestScore >= 4) {
+        HF("hpOff=0x%03X (%s skor=%d)\n", bestOff,
+           bestFloat ? "float" : "int", bestScore);
+        HF("offsets.ini'ye elle ekleyin: hpOff=0x%03X\n", bestOff);
+        HF("not: birden fazla aday varsa skoru yuksek olan secildi\n");
+    } else {
+        HF("hpOff BULUNAMADI (skor<4 veya sira tamamlanmadi)\n");
+        HF("tekrar deneyin: mac icinde olup respawn bekleyin\n");
+    }
+    if (lf) fclose(lf);
+    if (sc_drv != INVALID_HANDLE_VALUE) { CloseHandle(sc_drv); sc_drv = INVALID_HANDLE_VALUE; }
+    return (bestOff >= 0 && bestScore >= 4) ? 0 : 2;
+}
+
 /* ================= main ================= */
 int main(int argc, char** argv)
 {
@@ -1715,6 +1926,7 @@ int main(int argc, char** argv)
         if (_stricmp(argv[i], "--console") == 0) console = true;
         else if (_stricmp(argv[i], "--selfcheck") == 0) return cmd_selfcheck();
         else if (_stricmp(argv[i], "--findoffsets") == 0) return cmd_findoffsets();
+        else if (_stricmp(argv[i], "--hpfind") == 0) return cmd_hpfind();
         else if (_stricmp(argv[i], "--pid") == 0 && i + 1 < argc)
             explicitPid = (DWORD)strtoul(argv[++i], NULL, 10);
     }

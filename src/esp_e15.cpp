@@ -3036,7 +3036,7 @@ enum {
 static bool g_whLoaded = false;
 static bool g_whForce = false;      /* from cheat.ini whForce=1 */
 static bool g_whEveryFrame = false; /* T2 fix: engine rewrites -> write every frame */
-static bool g_whDiagStop = false;   /* T0 hard stop (ver/whMode) */
+static int  g_whStop = 0;           /* 0 ok, 1 ver mismatch, 2 whMode != 1 */
 static int  g_whState = WHD_IDLE;
 
 static uint32_t g_whTarget = 0;     /* chosen enemy bot */
@@ -3097,12 +3097,12 @@ static void wh_diag_load(void)
 
     if (!verOk) {
         wh_diag_log("[T0] ver mismatch, yazma kapali");
-        g_whDiagStop = true;
+        g_whStop = 1;
         return;
     }
     if (cfg.whMode != 1) {
-        wh_diag_log("[T0] whMode yanlis (%d) -> DUR", cfg.whMode);
-        g_whDiagStop = true;
+        wh_diag_log("[T0] whMode yanlis (%d) -> DUR (menuden WH MODU=1 yap, kapi tekrar acilir)", cfg.whMode);
+        g_whStop = 2;
         return;
     }
     if (!g_off_team || g_teamConf < 2) {
@@ -3112,6 +3112,30 @@ static void wh_diag_load(void)
                 g_whForce ? "1 (kapi yok say, her kare her entity)" : "0 (normal proof)",
                 g_whForce ? "T1 basliyor" : "normal yol");
     if (g_whForce) g_whState = WHD_T1;
+}
+
+/* Per-frame T0 gate: re-opens automatically when cfg.whMode becomes 1
+   (menu UI writes cfg in memory and file on close). */
+static void wh_diag_gate(void)
+{
+    bool verOk = (g_ver_ok && cheat_ver_ok());
+    if (!verOk) {
+        if (g_whStop != 1) { g_whStop = 1; wh_diag_log("[T0] ver mismatch, yazma kapali"); }
+        return;
+    }
+    if (g_whStop == 1) {
+        g_whStop = 0;
+        wh_diag_log("[T0] ver gate yeniden uyumlu");
+    }
+    if (cfg.whMode != 1) {
+        if (g_whStop != 2) { g_whStop = 2; wh_diag_log("[T0] whMode yanlis (%d) -> DUR", cfg.whMode); }
+        return;
+    }
+    if (g_whStop == 2) {
+        g_whStop = 0;
+        wh_diag_log("[T0] whMode=1 -> test devam");
+        if (g_whForce && g_whState == WHD_IDLE) g_whState = WHD_T1;
+    }
 }
 
 static uint32_t wh_read_flags(void)
@@ -3477,9 +3501,10 @@ static void flags_tick(void)
 {
     flag_lock_init();
     wh_diag_load();
+    wh_diag_gate();
     bool verOk = (g_ver_ok && cheat_ver_ok());
 
-    if (g_whDiagStop) return;
+    if (g_whStop) return;
 
     /* whForce path: diag owns writes during T1-T5, then every-frame loop */
     if (g_whForce) {

@@ -787,6 +787,38 @@ static ScSt S0, S1, S2, S3, S4a, S4b, S4c, S4d, S4e, S4f;
 
 static uint32_t sc_entList[64];
 static int      sc_entN = 0;
+static uint32_t sc_playerList[64];
+static int      sc_playerN = 0;
+
+/* model adi oku (entity+0x260 -> model+0x10) */
+static void sc_model_name(uint32_t p, char* out, size_t cap)
+{
+    out[0] = 0;
+    uint32_t mp = p ? sc_rd32((uint64_t)p + 0x260) : 0;
+    if (mp < 0x10000u) return;
+    char buf[48];
+    memset(buf, 0, sizeof(buf));
+    sc_read((uint64_t)mp + 0x10, buf, sizeof(buf) - 1);
+    size_t j = 0;
+    for (; j + 1 < cap && buf[j]; j++) {
+        unsigned char c = (unsigned char)buf[j];
+        if (c < 32 || c > 126) break;
+        out[j] = (char)c;
+    }
+    out[j] = 0;
+}
+
+static bool sc_is_player_name(const char* n)
+{
+    if (!n || !*n) return false;
+    bool mesh = false, body = false;
+    for (const char* s = n; *s; s++) {
+        if (s[0] == 'M' && s[1] == 'E' && s[2] == 'S' && s[3] == 'H') mesh = true;
+        if (s[0] == 'C' && s[1] == 'H' && s[2] == 'A' && s[3] == 'R') body = true;
+        if (s[0] == 'F' && s[1] == 'P' && s[2] == 'S') body = true;
+    }
+    return mesh && body;
+}
 
 static bool sc_selfctl_read(SelfCtl* out)
 {
@@ -964,6 +996,30 @@ static void sc_S1(void)
     S1.ok = ok ? 1 : 0;
     snprintf(S1.why, sizeof(S1.why), "%s",
              ok ? ">=5 gecerli entity, dongu yok" : (firstBad[0] ? firstBad : "<5 gecerli entity"));
+
+    /* derin yuruyus: sadece OYUNCU entity'leri (CHAR ve FPS on ekli MESH modelleri) topla -
+       bayrak testleri (S4d/e/f) oyunculara yapilmali, silahlara degil */
+    sc_playerN = 0;
+    {
+        uint32_t c = head;
+        for (int i = 0; i < 1024 && c && c >= 0x10000u && !(c & 3u); i++) {
+            uint32_t hdr = sc_rd32((uint64_t)c);
+            uint8_t cls = (uint8_t)(hdr >> 24);
+            if (cls == 4 || cls == 5) {
+                char nm[40];
+                sc_model_name(c, nm, sizeof(nm));
+                if (sc_is_player_name(nm) && sc_playerN < 64) {
+                    sc_playerList[sc_playerN++] = c;
+                    if (sc_playerN <= 8)
+                        sc_log("[S1p] oyuncu[%d] ptr=0x%08X model=%s", sc_playerN - 1, c, nm);
+                }
+            }
+            uint32_t nxt = sc_rd32((uint64_t)c + 4u);
+            if (!nxt || nxt == c) break;
+            c = nxt;
+        }
+        sc_log("[S1p] derin yuruyus: %d oyuncu entity", sc_playerN);
+    }
 }
 
 static void sc_S2(void)
@@ -1143,8 +1199,8 @@ static void sc_S4c(void)
 
 static void sc_S4d(void)
 {
-    if (sc_entN == 0) { S4d.ok = -1; snprintf(S4d.why, sizeof(S4d.why), "S1 liste yok"); return; }
-    uint64_t e = sc_entList[0];
+    if (sc_playerN == 0) { S4d.ok = -1; snprintf(S4d.why, sizeof(S4d.why), "oyuncu entity yok"); return; }
+    uint64_t e = sc_playerList[0];
     uint32_t orig = sc_rd32(e + 0x34);
     sc_wr32(e + 0x34, orig | 0x4000);
     uint32_t r0 = sc_rd32(e + 0x34);
@@ -1152,7 +1208,7 @@ static void sc_S4d(void)
     uint32_t r1 = sc_rd32(e + 0x34);
     Sleep(600);
     uint32_t r60 = sc_rd32(e + 0x34);
-    sc_log("[S4d] ptr=0x%08X orig=0x%08X yaz=0x%08X aninda=0x%08X kare10=0x%08X kare60=0x%08X",
+    sc_log("[S4d] oyuncu ptr=0x%08X orig=0x%08X yaz=0x%08X aninda=0x%08X kare10=0x%08X kare60=0x%08X",
            (unsigned)(uint32_t)e, orig, orig | 0x4000, r0, r1, r60);
     if (r60 & 0x4000u) {
         sc_wr32(e + 0x34, orig);
@@ -1207,22 +1263,22 @@ static void sc_oracle_prompt(const char* stage, unsigned idx, uint32_t ptr)
 
 static void sc_S4e(void)
 {
-    if (sc_entN == 0) { S4e.ok = -1; snprintf(S4e.why, sizeof(S4e.why), "S1 liste yok"); return; }
-    int n = sc_entN < 5 ? sc_entN : 5;
+    if (sc_playerN == 0) { S4e.ok = -1; snprintf(S4e.why, sizeof(S4e.why), "oyuncu entity yok"); return; }
+    int n = sc_playerN < 5 ? sc_playerN : 5;
     uint32_t origs[5] = { 0 };
     for (int i = 0; i < n; i++) {
-        origs[i] = sc_rd32((uint64_t)sc_entList[i] + 0x34);
-        sc_wr32((uint64_t)sc_entList[i] + 0x34, origs[i] | 0x4000);
+        origs[i] = sc_rd32((uint64_t)sc_playerList[i] + 0x34);
+        sc_wr32((uint64_t)sc_playerList[i] + 0x34, origs[i] | 0x4000);
     }
-    sc_oracle_prompt("S4e", (unsigned)n, sc_entList[0]);
-    sc_log("[S4e] %d bota 0x4000 yazildi; proof_reply.txt: 1=gorunur 0=gorunmez bekleniyor", n);
+    sc_oracle_prompt("S4e", (unsigned)n, sc_playerList[0]);
+    sc_log("[S4e] %d oyuncu botuna 0x4000 yazildi; proof_reply.txt: 1=gorunur 0=gorunmez bekleniyor", n);
     int rep = 0;
-    for (int t = 0; t < 12 && rep == 0; t++) {
+    for (int t = 0; t < 20 && rep == 0; t++) {
         Sleep(300);
         rep = sc_oracle_read();
     }
     for (int i = 0; i < n; i++)
-        sc_wr32((uint64_t)sc_entList[i] + 0x34, origs[i]);
+        sc_wr32((uint64_t)sc_playerList[i] + 0x34, origs[i]);
     if (rep == 1) {
         S4e.ok = 1;
         snprintf(S4e.why, sizeof(S4e.why), "5/5 bot gorunur (onay alindi)");
@@ -1235,8 +1291,8 @@ static void sc_S4e(void)
 
 static void sc_S4f(void)
 {
-    if (sc_entN == 0) { S4f.ok = -1; snprintf(S4f.why, sizeof(S4f.why), "S1 liste yok"); return; }
-    uint64_t e = sc_entList[0];
+    if (sc_playerN == 0) { S4f.ok = -1; snprintf(S4f.why, sizeof(S4f.why), "oyuncu entity yok"); return; }
+    uint64_t e = sc_playerList[0];
     for (uint32_t bit = 1u; bit; bit <<= 1) {
         uint32_t orig = sc_rd32(e + 0x34);
         sc_wr32(e + 0x34, orig | bit);
@@ -1344,6 +1400,115 @@ static int cmd_selfcheck(void)
     return 0;
 }
 
+/* ================= --findoffsets: hp/team offset kesfi =================
+   Oyuncu entity'lerinde 0x00..0x200 arasi her 4 bayt alani tarar:
+   - hp adayi: tum oyuncularda deger 1..100 ve 500ms sonra degisiyor (canli hp)
+   - team adayi: tum oyuncularda deger 0..8, 2..3 farkli deger, zamanla sabit */
+static int cmd_findoffsets(void)
+{
+    DWORD pid = pid_find_any();
+    if (!pid) { puts("zula.exe yok"); return 2; }
+    sc_pid = pid;
+    sc_drv = drv_open();
+    if (sc_drv == INVALID_HANDLE_VALUE) { puts("surucu yok"); return 1; }
+    ZULA_GET_MODULE gm;
+    memset(&gm, 0, sizeof(gm));
+    gm.Pid = pid;
+    wcsncpy_s(gm.ModuleName, L"acknex.dll", _TRUNCATE);
+    DWORD ret = 0;
+    if (!DeviceIoControl(sc_drv, IOCTL_ZULA_GET_MODULE, &gm, sizeof(gm),
+                         &gm, sizeof(gm), &ret, NULL) || !gm.Base) {
+        puts("acknex.dll yok");
+        return 2;
+    }
+    sc_ack = gm.Base;
+
+    FILE* lf = fopen("C:\\zula\\findoffsets.log", "w");
+    #define FO(...) do { if (lf) { fprintf(lf, __VA_ARGS__); fflush(lf); } printf(__VA_ARGS__); } while (0)
+
+    /* oyunculari topla (derin yuruyus) */
+    uint32_t pl[32];
+    char names[32][40];
+    int np = 0;
+    {
+        uint32_t cur = sc_rd32(sc_ack + 0x273E80);
+        for (int i = 0; i < 1024 && cur && cur >= 0x10000u && !(cur & 3u); i++) {
+            uint8_t cls = (uint8_t)(sc_rd32((uint64_t)cur) >> 24);
+            if (cls == 4 || cls == 5) {
+                char nm[40];
+                sc_model_name(cur, nm, sizeof(nm));
+                if (sc_is_player_name(nm) && np < 32) {
+                    pl[np] = cur;
+                    snprintf(names[np], sizeof(names[0]), "%s", nm);
+                    np++;
+                }
+            }
+            uint32_t nxt = sc_rd32((uint64_t)cur + 4u);
+            if (!nxt || nxt == cur) break;
+            cur = nxt;
+        }
+    }
+    FO("oyuncu entity=%d\n", np);
+    for (int i = 0; i < np; i++) FO("  [%d] ptr=0x%08X %s\n", i, pl[i], names[i]);
+    if (np < 3) { FO("yeterli oyuncu yok (min 3)\n"); if (lf) fclose(lf); return 2; }
+
+    /* iki okuma: canli degisim tespiti icin */
+    static uint32_t v1[32][128], v2[32][128];   /* 32 oyuncu x 128 offset (4 bayt) */
+    const int NOFF = 128;                      /* 0x00..0x1FC */
+    for (int o = 0; o < NOFF; o++)
+        for (int i = 0; i < np; i++)
+            v1[i][o] = sc_rd32((uint64_t)pl[i] + (uint32_t)(o * 4));
+    Sleep(500);
+    for (int o = 0; o < NOFF; o++)
+        for (int i = 0; i < np; i++)
+            v2[i][o] = sc_rd32((uint64_t)pl[i] + (uint32_t)(o * 4));
+
+    FO("\n--- HP adaylari (tum oyuncularda 1..100 + canli degisim) ---\n");
+    for (int o = 0; o < NOFF; o++) {
+        int inRange = 0, changed = 0;
+        uint32_t mn = 0xFFFFFFFF, mx = 0;
+        for (int i = 0; i < np; i++) {
+            uint32_t a = v1[i][o], b = v2[i][o];
+            if (a >= 1 && a <= 100 && b >= 1 && b <= 100) inRange++;
+            if (a != b) changed++;
+            if (a < mn) mn = a;
+            if (a > mx) mx = a;
+        }
+        if (inRange == np && changed >= 1)
+            FO("  hp? +0x%03X  aralik=%u..%u  degisen=%d/%d\n", o * 4, mn, mx, changed, np);
+    }
+
+    FO("\n--- TEAM adaylari (tum oyuncularda 0..8, 2..3 farkli deger, sabit) ---\n");
+    for (int o = 0; o < NOFF; o++) {
+        int smallCnt = 0;
+        uint32_t vals[32];
+        for (int i = 0; i < np; i++) {
+            uint32_t a = v1[i][o], b = v2[i][o];
+            if (a <= 8 && b <= 8 && a == b) smallCnt++;
+            vals[i] = a;
+        }
+        if (smallCnt != np) continue;
+        int distinct = 0;
+        uint32_t dv[4] = { 0 };
+        for (int i = 0; i < np && distinct < 4; i++) {
+            bool seen = false;
+            for (int k = 0; k < distinct; k++) if (dv[k] == vals[i]) seen = true;
+            if (!seen) dv[distinct++] = vals[i];
+        }
+        if (distinct >= 2 && distinct <= 3) {
+            FO("  team? +0x%03X  farkli=%d :", o * 4, distinct);
+            for (int k = 0; k < distinct; k++) FO(" %u", dv[k]);
+            FO("  ornekler:");
+            for (int i = 0; i < np && i < 8; i++) FO(" %u", vals[i]);
+            FO("\n");
+        }
+    }
+    FO("\nbitti (findoffsets.log)\n");
+    if (lf) fclose(lf);
+    if (sc_drv != INVALID_HANDLE_VALUE) { CloseHandle(sc_drv); sc_drv = INVALID_HANDLE_VALUE; }
+    return 0;
+}
+
 /* ================= main ================= */
 int main(int argc, char** argv)
 {
@@ -1355,6 +1520,7 @@ int main(int argc, char** argv)
     for (int i = 1; i < argc; i++) {
         if (_stricmp(argv[i], "--console") == 0) console = true;
         else if (_stricmp(argv[i], "--selfcheck") == 0) return cmd_selfcheck();
+        else if (_stricmp(argv[i], "--findoffsets") == 0) return cmd_findoffsets();
         else if (_stricmp(argv[i], "--pid") == 0 && i + 1 < argc)
             explicitPid = (DWORD)strtoul(argv[++i], NULL, 10);
     }

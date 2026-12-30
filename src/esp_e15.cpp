@@ -3166,7 +3166,19 @@ static void wh_t1_tick(void)
         ULONGLONG now = GetTickCount64();
         if (!lastN || now - lastN >= 5000) {
             lastN = now;
-            wh_diag_log("[T1] canli dusman botu yok - bekleniyor (entities=%d)", g_entN);
+            char names[256];
+            names[0] = 0;
+            int shown = 0;
+            for (int i = 0; i < g_entN && shown < 5; i++) {
+                E15EntRec& e = g_ent[i];
+                if (e.self || e.cls != E15_CLASS_ENTITY_A && e.cls != E15_CLASS_ENTITY_B) continue;
+                if (e.modelOk) shown++;
+                char one[64];
+                snprintf(one, sizeof(one), " %s[%s%s]", e.nameOk ? e.name : "?",
+                         e.isPlayer ? "P" : "-", e.modelOk ? "M" : "-");
+                if (strlen(names) + strlen(one) + 1 < sizeof(names)) strcat(names, one);
+            }
+            wh_diag_log("[T1] canli dusman botu yok - bekleniyor (entities=%d) ornekler:%s", g_entN, names);
         }
         return;
     }

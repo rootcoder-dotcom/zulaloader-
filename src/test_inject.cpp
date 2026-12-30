@@ -893,13 +893,15 @@ static void sc_S0(void)
             } else {
                 uint32_t df = b.frameCount - a.frameCount;
                 uint32_t dt = b.espTick - a.espTick;
-                sc_log("[S0] present frames=%u espTick=%u (1.2sn)", df, dt);
-                if (df < 60) {
+                sc_log("[S0] present frames=%u espTick=%u (1.2sn) -> ~%.0f fps",
+                       df, dt, (double)df / 1.2);
+                /* hook canli: 1.2 sn'de >=30 kare (25+ fps yeterli) */
+                if (df < 30) {
                     allOk = false;
-                    snprintf(why, sizeof(why), "present sayaci 60 karede artmadi (%u)", df);
-                } else if (dt < 60) {
+                    snprintf(why, sizeof(why), "present sayaci artmadi (%u kare/1.2sn)", df);
+                } else if (dt < 30) {
                     allOk = false;
-                    snprintf(why, sizeof(why), "esp/aimbot thread tick'i artmadi (%u)", dt);
+                    snprintf(why, sizeof(why), "esp/aimbot thread tick'i artmadi (%u kare/1.2sn)", dt);
                 }
             }
         }
@@ -972,6 +974,19 @@ static void sc_S2(void)
     SelfCtl s;
     if (sc_selfctl_read(&s)) local = s.localPtr;
 
+    /* derin liste uyeligi: oyuncular ekipmanlardan sonra gelir, 64 adim yetmez */
+    auto inListDeep = [&](uint32_t ptr) -> bool {
+        if (ptr < 0x10000u) return false;
+        uint32_t cur = sc_rd32(sc_ack + 0x273E80);
+        for (int i = 0; i < 1024 && cur && cur >= 0x10000u && !(cur & 3u); i++) {
+            if (cur == ptr) return true;
+            uint32_t nxt = sc_rd32((uint64_t)cur + 4u);
+            if (!nxt || nxt == cur) break;
+            cur = nxt;
+        }
+        return false;
+    };
+
     struct { const char* nm; uint32_t p; } cands[3] = {
         { "proc_local(selfctl)", local }, { "me", me }, { "player", player }
     };
@@ -979,8 +994,7 @@ static void sc_S2(void)
     for (int i = 0; i < 3; i++) {
         uint32_t p = cands[i].p;
         uint8_t cls = p ? (uint8_t)(sc_rd32((uint64_t)p) >> 24) : 0;
-        bool inList = false;
-        for (int k = 0; k < sc_entN; k++) if (sc_entList[k] == p) inList = true;
+        bool inList = inListDeep(p);
         bool ok = (p >= 0x10000u && (cls == 4 || cls == 5) && inList);
         if (ok) pass++;
         /* model adini da oku (p+0x260 -> model+0x10) */

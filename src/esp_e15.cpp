@@ -406,13 +406,16 @@ enum {
     SEH_ENT_FRAMES,
     SEH_ENT_SKINS,
     SEH_VEC_FOR_ENT,
+    SEH_ENT_GETVERTEX,
+    SEH_ENT_NEXTVERTEX,
     SEH_KIND_N
 };
 
 static const char* kSehName[SEH_KIND_N] = {
     "ent_next", "vec_to_screen", "c_trace", "proc_local",
     "ent_bones", "ent_boneparent", "vec_for_bone", "vec_for_vertex",
-    "ent_vertices", "ent_frames", "ent_skins", "vec_for_ent"
+    "ent_vertices", "ent_frames", "ent_skins", "vec_for_ent",
+    "ent_getvertex", "ent_nextvertex"
 };
 static int  g_seh_consec[SEH_KIND_N];
 static bool g_seh_off[SEH_KIND_N];
@@ -445,6 +448,8 @@ typedef float* (__cdecl *pfn_vec_for_bone)(float*, void*, int);
 typedef float* (__cdecl *pfn_vec_for_vertex)(float*, void*, int);
 typedef int    (__cdecl *pfn_ent_var)(void*);
 typedef float* (__cdecl *pfn_vec_for_ent)(float*, void*, const float*);
+typedef float* (__cdecl *pfn_ent_getvertex)(void*, int);
+typedef float* (__cdecl *pfn_ent_nextvertex)(void*);
 
 static pfn_ent_next       g_ent_next = NULL;
 static pfn_vec_to_screen  g_vec_to_screen = NULL;
@@ -458,6 +463,8 @@ static pfn_ent_var        g_ent_vertices = NULL;
 static pfn_ent_var        g_ent_frames = NULL;
 static pfn_ent_var        g_ent_skins = NULL;
 static pfn_vec_for_ent    g_vec_for_ent = NULL;
+static pfn_ent_getvertex  g_ent_getvertex = NULL;
+static pfn_ent_nextvertex g_ent_nextvertex = NULL;
 
 struct E15ExpDef { const char* name; unsigned rva; };
 static const E15ExpDef k_exp[] = {
@@ -472,7 +479,9 @@ static const E15ExpDef k_exp[] = {
     { "vec_for_vertex",  0xAA730u },
     { "ent_vertices",    0xAE6C0u },
     { "ent_frames",      0xAF000u },
-    { "ent_skins",       0xAF020u }
+    { "ent_skins",       0xAF020u },
+    { "ent_getvertex",   0xAEB00u },
+    { "ent_nextvertex",  0xAEED0u }
 };
 
 static FARPROC exp_resolve(HMODULE hm, const char* name, unsigned rva)
@@ -506,6 +515,8 @@ static void exports_resolve(HMODULE hm)
     g_ent_vertices   = (pfn_ent_var)exp_resolve(hm, k_exp[9].name, k_exp[9].rva);
     g_ent_frames     = (pfn_ent_var)exp_resolve(hm, k_exp[10].name, k_exp[10].rva);
     g_ent_skins      = (pfn_ent_var)exp_resolve(hm, k_exp[11].name, k_exp[11].rva);
+    g_ent_getvertex  = (pfn_ent_getvertex)exp_resolve(hm, k_exp[12].name, k_exp[12].rva);
+    g_ent_nextvertex = (pfn_ent_nextvertex)exp_resolve(hm, k_exp[13].name, k_exp[13].rva);
     e15_log("[E15][EXPORT] ent_scale YOK (exports.txt: yalniz ent_bonescale)");
 }
 
@@ -609,6 +620,36 @@ static int safe_ent_var(pfn_ent_var fn, int kind, void* ent)
     __except (EXCEPTION_EXECUTE_HANDLER) { seh_note_fail(kind); return -1; }
     seh_note_ok(kind);
     return r;
+}
+
+static bool safe_ent_getvertex(float out[3], void* ent, int idx)
+{
+    if (!g_ent_getvertex || g_seh_off[SEH_ENT_GETVERTEX]) return false;
+    InterlockedIncrement(&g_ctr_eng_calls);
+    float* r = NULL;
+    __try { r = g_ent_getvertex(ent, idx); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { seh_note_fail(SEH_ENT_GETVERTEX); return false; }
+    seh_note_ok(SEH_ENT_GETVERTEX);
+    if (!r) return false;
+    __try {
+        out[0] = r[0]; out[1] = r[1]; out[2] = r[2];
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+    return isfinite(out[0]) && isfinite(out[1]) && isfinite(out[2]);
+}
+
+static bool safe_ent_nextvertex(float out[3], void* ent)
+{
+    if (!g_ent_nextvertex || g_seh_off[SEH_ENT_NEXTVERTEX]) return false;
+    InterlockedIncrement(&g_ctr_eng_calls);
+    float* r = NULL;
+    __try { r = g_ent_nextvertex(ent); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { seh_note_fail(SEH_ENT_NEXTVERTEX); return false; }
+    seh_note_ok(SEH_ENT_NEXTVERTEX);
+    if (!r) return false;
+    __try {
+        out[0] = r[0]; out[1] = r[1]; out[2] = r[2];
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+    return isfinite(out[0]) && isfinite(out[1]) && isfinite(out[2]);
 }
 
 /* ---------------- EV / module discovery ---------------- */
@@ -1493,6 +1534,25 @@ static int collect_silhouette_vertex(E15EntRec& e, E15Pts* pts)
     if (nv >= 4 && nv <= 4096) maxIdx = nv;
     int step = (maxIdx > cap) ? (maxIdx / cap) : 1;
     if (step < 1) step = 1;
+
+    /* rate-limited geometric diagnostic: which vertex accessor actually works */
+    {
+        static ULONGLONG lastVD = 0;
+        ULONGLONG now = GetTickCount64();
+        if (!lastVD || now - lastVD >= 3000) {
+            lastVD = now;
+            float vv[3] = { 0, 0, 0 }, gv[3] = { 0, 0, 0 }, nw[3] = { 0, 0, 0 };
+            bool vok = safe_vec_for_vertex(vv, (void*)(uintptr_t)e.ptr, 1);
+            bool gok = safe_ent_getvertex(gv, (void*)(uintptr_t)e.ptr, 1);
+            bool nok = safe_ent_nextvertex(nw, (void*)(uintptr_t)e.ptr);
+            e15_log("[E15][VX] ptr=0x%08X nv=%d vfv=(%.1f,%.1f,%.1f,%d) egv=(%.1f,%.1f,%.1f,%d) env=(%.1f,%.1f,%.1f,%d) model=%s",
+                    (unsigned)e.ptr, nv, vv[0], vv[1], vv[2], vok ? 1 : 0,
+                    gv[0], gv[1], gv[2], gok ? 1 : 0,
+                    nw[0], nw[1], nw[2], nok ? 1 : 0,
+                    e.nameOk ? e.name : "?");
+        }
+    }
+
     for (int i = 0; i < maxIdx && pts->n < cap; i += step) {
         float w[3] = { 0, 0, 0 };
         if (!safe_vec_for_vertex(w, (void*)(uintptr_t)e.ptr, i)) continue;

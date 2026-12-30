@@ -2992,10 +2992,505 @@ static E15FlagSlot* flag_slot_find(uint32_t ptr, bool create)
     return slot;
 }
 
+/* ============================================================
+   WH DIAG: T0-T7 - flag (0x4000) chain diagnostics
+   Logs: C:\zula\wh_diag.log. whForce=1 bypasses team/dead/version gates
+   and writes EVERY entity EVERY frame (K4 counter logged).
+   ============================================================ */
+static uint32_t g_flagBit = E15_FLAG_BIT;    /* T4 may correct this */
+
+static void wh_diag_log(const char* fmt, ...)
+{
+    char b[512];
+    va_list a;
+    va_start(a, fmt);
+    vsnprintf(b, sizeof(b), fmt, a);
+    va_end(a);
+    b[sizeof(b) - 1] = 0;
+    char line[560];
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    int n = snprintf(line, sizeof(line), "[%02d:%02d:%02d] %s\r\n",
+                     (int)t.wHour, (int)t.wMinute, (int)t.wSecond, b);
+    if (n <= 0) return;
+    HANDLE h = CreateFileA("C:\\zula\\wh_diag.log", FILE_APPEND_DATA,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h != INVALID_HANDLE_VALUE) {
+        DWORD wr = 0;
+        WriteFile(h, line, (DWORD)n, &wr, NULL);
+        CloseHandle(h);
+    }
+}
+
+enum {
+    WHD_IDLE = 0,
+    WHD_T1 = 1,     /* read health: +0x34 x10 frames */
+    WHD_T2 = 2,     /* write durability: write |0x4000, readback 0/1/5/30/60 */
+    WHD_T3 = 3,     /* write path check (scratch + page protection) */
+    WHD_T4 = 4,     /* single-bit scan on +0x34 */
+    WHD_T5 = 5,     /* offset scan +0x00..+0x200 step 4 */
+    WHD_DONE = 6
+};
+
+static bool g_whLoaded = false;
+static bool g_whForce = false;      /* from cheat.ini whForce=1 */
+static bool g_whEveryFrame = false; /* T2 fix: engine rewrites -> write every frame */
+static bool g_whDiagStop = false;   /* T0 hard stop (ver/whMode) */
+static int  g_whState = WHD_IDLE;
+
+static uint32_t g_whTarget = 0;     /* chosen enemy bot */
+static uint32_t g_whModel = 0;
+static int      g_whT1N = 0;
+static uint32_t g_whT1[10];
+static uint32_t g_whOrig = 0;
+static int      g_whT2Stage = 0;    /* 0 = write+read0, 1 = frame wait */
+static int      g_whFrame = 0;
+static int      g_whRead0 = -1;
+static int      g_whRead1 = -1;
+static bool     g_whBitSeen = false;
+static uint32_t g_whBitTry = 1;     /* T4 current single bit */
+static int      g_whT4Phase = 0;    /* 0 write, 1 wait+oracle, 2 verify */
+static uint32_t g_whT4Found = 0;
+static uint32_t g_whScanOff = 0;    /* T5 current offset */
+static int      g_whT5Phase = 0;
+static ULONGLONG g_whT = 0;
+
+static bool wh_diag_parse_ini_bool(const char* key)
+{
+    HANDLE h = CreateFileA("C:\\zula\\cheat.ini", GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                           OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    char buf[4096];
+    memset(buf, 0, sizeof(buf));
+    DWORD rd = 0;
+    ReadFile(h, buf, sizeof(buf) - 1, &rd, NULL);
+    CloseHandle(h);
+    buf[sizeof(buf) - 1] = 0;
+    size_t kl = strlen(key);
+    char* p = buf;
+    while (p && *p) {
+        char* line = p;
+        char* nl = strchr(p, '\n');
+        if (nl) { *nl = 0; p = nl + 1; } else p = NULL;
+        size_t l = strlen(line);
+        while (l && (line[l-1] == '\r' || line[l-1] == ' ' || line[l-1] == '\t')) line[--l] = 0;
+        if (strncmp(line, key, kl) == 0 && line[kl] == '=') {
+            return atoi(line + kl + 1) != 0;
+        }
+    }
+    return false;
+}
+
+static void wh_diag_load(void)
+{
+    if (g_whLoaded) return;
+    g_whLoaded = true;
+    g_whForce = wh_diag_parse_ini_bool("whForce");
+
+    bool verOk = (g_ver_ok && cheat_ver_ok());
+    wh_diag_log("[T0] whMode=%d teamMode=%d teamOff=0x%X teamConf=%d acknexVer=%s verGate=%s whForce=%d phase=%d",
+                cfg.whMode, cfg.teamMode, g_off_team, g_teamConf,
+                g_ver_ok ? "OK" : "MISMATCH",
+                verOk ? "uyumlu" : "uyumsuz", g_whForce ? 1 : 0, g_phase);
+
+    if (!verOk) {
+        wh_diag_log("[T0] ver mismatch, yazma kapali");
+        g_whDiagStop = true;
+        return;
+    }
+    if (cfg.whMode != 1) {
+        wh_diag_log("[T0] whMode yanlis (%d) -> DUR", cfg.whMode);
+        g_whDiagStop = true;
+        return;
+    }
+    if (!g_off_team || g_teamConf < 2) {
+        wh_diag_log("[T0] teamOff/conf zayif -> teamMode=0 ile devam (filtre kapali)");
+    }
+    wh_diag_log("[T0] hazir: whForce=%s -> %s",
+                g_whForce ? "1 (kapi yok say, her kare her entity)" : "0 (normal proof)",
+                g_whForce ? "T1 basliyor" : "normal yol");
+    if (g_whForce) g_whState = WHD_T1;
+}
+
+static uint32_t wh_read_flags(void)
+{
+    return lread32_silent((uintptr_t)g_whTarget + g_off_flags);
+}
+
+static bool wh_pick_target(void)
+{
+    if (g_whTarget) return true;
+    for (int i = 0; i < g_entN; i++) {
+        E15EntRec& e = g_ent[i];
+        if (e.self || !e.isPlayer || !e.model) continue;
+        if (e.cls != E15_CLASS_ENTITY_A && e.cls != E15_CLASS_ENTITY_B) continue;
+        g_whTarget = e.ptr;
+        g_whModel = e.model;
+        wh_diag_log("[T6] hedef ptr=0x%08X model=0x%08X (render ptr karsilastirmasi icin)",
+                    (unsigned)g_whTarget, (unsigned)g_whModel);
+        return true;
+    }
+    return false;
+}
+
+static void wh_t1_tick(void)
+{
+    if (!wh_pick_target()) {
+        static ULONGLONG lastN = 0;
+        ULONGLONG now = GetTickCount64();
+        if (!lastN || now - lastN >= 5000) {
+            lastN = now;
+            wh_diag_log("[T1] canli dusman botu yok - bekleniyor (entities=%d)", g_entN);
+        }
+        return;
+    }
+    if (g_whT1N < 10) {
+        uint32_t v = wh_read_flags();
+        g_whT1[g_whT1N++] = v;
+        wh_diag_log("[T1] +0x%X okuma %d/10 = 0x%08X", g_off_flags, g_whT1N, v);
+        return;
+    }
+    bool allBad = true;
+    for (int i = 0; i < 10; i++) {
+        if (g_whT1[i] != 0u && g_whT1[i] != 0xFFFFFFFFu) { allBad = false; break; }
+    }
+    if (allBad) {
+        wh_diag_log("[T1] 10/10 okuma 0/0xFFFFFFFF -> alan supheli -> T4");
+        g_whState = WHD_T4;
+        g_whBitTry = 1;
+        g_whT4Phase = 0;
+        g_whT = GetTickCount64();
+        return;
+    }
+    uint32_t first = g_whT1[0];
+    bool stable = true;
+    for (int i = 1; i < 10; i++) if (g_whT1[i] != first) stable = false;
+    g_whOrig = first;
+    wh_diag_log("[T1] alan okunabilir stabil=0x%08X (sabit=%d) -> T2", g_whOrig, stable ? 1 : 0);
+    g_whState = WHD_T2;
+    g_whT2Stage = 0;
+    g_whFrame = 0;
+    g_whRead0 = -1;
+    g_whRead1 = -1;
+    g_whBitSeen = false;
+}
+
+static void wh_t2_tick(void)
+{
+    uint32_t addr = (uintptr_t)g_whTarget + g_off_flags;
+    if (g_whT2Stage == 0) {
+        uint32_t want = g_whOrig | E15_FLAG_BIT;
+        bool ok = write_u32(addr, want);
+        uint32_t rb = lread32_silent(addr);
+        g_whRead0 = (int)rb;
+        wh_diag_log("[T2] yaz orig|0x4000 = 0x%08X ok=%d ANINDA geri=0x%08X",
+                    want, ok ? 1 : 0, rb);
+        if (rb & E15_FLAG_BIT) g_whBitSeen = true;
+        g_whT2Stage = 1;
+        g_whFrame = 0;
+        return;
+    }
+    g_whFrame++;
+    if (g_whFrame == 1) {
+        uint32_t rb = lread32_silent(addr);
+        g_whRead1 = (int)rb;
+        wh_diag_log("[T2] kare+1 geri=0x%08X", rb);
+        if (rb & E15_FLAG_BIT) g_whBitSeen = true;
+    } else if (g_whFrame == 5 || g_whFrame == 30) {
+        uint32_t rb = lread32_silent(addr);
+        wh_diag_log("[T2] kare+%d geri=0x%08X", g_whFrame, rb);
+        if (rb & E15_FLAG_BIT) g_whBitSeen = true;
+    }
+    if (g_whFrame < 60) return;
+
+    uint32_t rb60 = lread32_silent(addr);
+    wh_diag_log("[T2] kare+60 geri=0x%08X", rb60);
+    if (rb60 & E15_FLAG_BIT) g_whBitSeen = true;
+    write_u32(addr, g_whOrig);   /* restore (bit integrity) */
+
+    if (!g_whBitSeen) {
+        wh_diag_log("[T2] 0x4000 biti HIC geri okunmadi -> yazma yere dusmuyor -> T3+T6");
+        g_whState = WHD_T3;
+        return;
+    }
+    if ((g_whRead0 & (int)E15_FLAG_BIT) && !(g_whRead1 & (int)E15_FLAG_BIT)) {
+        wh_diag_log("[T2] bit 1 karede kayboldu -> MOTOR GERI YAZIYOR -> cozum: her kare yaz");
+        g_whEveryFrame = true;
+        wh_diag_log("[T2] change-only kurali gecersiz; her kare yazim aktif");
+        g_whState = WHD_DONE;
+        return;
+    }
+    wh_diag_log("[T2] bit 60 kare duruyor -> gorsel onay isteniyor (proof_reply.txt: 1=gorunur 0=gorunmez)");
+    proof_oracle_clear();
+    proof_oracle_prompt("T2", g_whTarget, g_off_flags, g_whOrig, g_whOrig | E15_FLAG_BIT);
+    g_whT = GetTickCount64();
+    g_whState = WHD_T4;
+    g_whT4Phase = 3;         /* phase 3 = T2 oracle poll */
+}
+
+static void wh_t3_tick(void)
+{
+    wh_diag_log("[T3] yazma yolu: esp_e15 in-process (VirtualProtect+memcpy). Driver IOCTL kullanilmiyor.");
+    static uint32_t scratch[2];
+    uint32_t before = 0x5A55C41Au;
+    scratch[0] = 0;
+    bool ok = write_mem((uintptr_t)&scratch[0], &before, 4);
+    uint32_t after = scratch[0];
+    wh_diag_log("[T3] scratch yazma ok=%d geri=0x%08X beklenen=0x%08X -> yol %s",
+                ok ? 1 : 0, after, before, (ok && after == before) ? "SAGLAM" : "BOZUK");
+    MEMORY_BASIC_INFORMATION mbi;
+    memset(&mbi, 0, sizeof(mbi));
+    if (VirtualQuery((LPCVOID)((uintptr_t)g_whTarget + g_off_flags), &mbi, sizeof(mbi))) {
+        wh_diag_log("[T3] hedef sayfa koruma=0x%X durum=0x%X bolge=0x%llX",
+                    mbi.Protect, mbi.State, (unsigned long long)(uintptr_t)mbi.BaseAddress);
+    }
+    wh_diag_log("[T6] bizim ptr=0x%08X model=0x%08X - repo render ptr ile karsilastir (0x513 dizisi vs liste dugumu)",
+                (unsigned)g_whTarget, (unsigned)g_whModel);
+    wh_diag_log("[T7] sonraki adim: repo DLL tek basina enjekte et (bizim cheat kapali) ve ghost oluyor mu bak.");
+    g_whState = WHD_DONE;
+}
+
+static void wh_t4_tick(void)
+{
+    uint32_t addr = (uintptr_t)g_whTarget + g_off_flags;
+    ULONGLONG now = GetTickCount64();
+
+    if (g_whT4Phase == 3) {
+        /* T2 visual oracle poll */
+        int rep = proof_oracle_read();
+        if (rep == 1) {
+            wh_diag_log("[T2] gorsel onay: bot gorunur -> 0x4000 CALISIYOR (KANITLI)");
+            proof_oracle_clear();
+            g_whState = WHD_DONE;
+            return;
+        }
+        if (rep == 2) {
+            wh_diag_log("[T2] gorsel onay: gorunmuyor -> alan/bit yanlis -> T4 bit taramasi");
+            proof_oracle_clear();
+            g_whState = WHD_T4;
+            g_whT4Phase = 0;
+            g_whBitTry = 1;
+            return;
+        }
+        if (now - g_whT >= 30000) {
+            wh_diag_log("[T2] gorsel onay yaniti yok (30sn) -> fail-closed -> T4 bit taramasi");
+            proof_oracle_clear();
+            g_whState = WHD_T4;
+            g_whT4Phase = 0;
+            g_whBitTry = 1;
+            return;
+        }
+        static ULONGLONG lastP = 0;
+        if (!lastP || now - lastP >= 5000) {
+            lastP = now;
+            wh_diag_log("[T2] gorsel onay bekleniyor (proof_reply.txt: 1=gorunur 0=gorunmez)");
+        }
+        return;
+    }
+
+    if (g_whT4Phase == 0) {
+        if (g_whBitTry == 0u || g_whBitTry == E15_FLAG_BIT) {
+            /* skip 0; also we already know 0x4000 alone does not show */
+            g_whBitTry <<= 1;
+            if (g_whBitTry == 0u) { g_whBitTry = 1; }
+            /* advance past 0x4000 without testing again */
+            if (g_whBitTry == E15_FLAG_BIT) { g_whBitTry <<= 1; if (!g_whBitTry) g_whBitTry = 1; }
+        }
+        uint32_t orig = lread32_silent(addr);
+        g_whOrig = orig;
+        uint32_t want = orig | g_whBitTry;
+        write_u32(addr, want);
+        proof_oracle_clear();
+        proof_oracle_prompt("T4", g_whTarget, g_off_flags, orig, want);
+        wh_diag_log("[T4] bit dene=0x%08X (orig=0x%08X) -> gorsel onay bekleniyor", g_whBitTry, orig);
+        g_whT = now;
+        g_whT4Phase = 1;
+        return;
+    }
+    if (g_whT4Phase == 1) {
+        if (now - g_whT < 300) return;
+        int rep = proof_oracle_read();
+        write_u32(addr, g_whOrig);   /* restore */
+        if (rep == 1) {
+            g_whT4Found = g_whBitTry;
+            wh_diag_log("[T4] GORUNEN BIT bulundu: 0x%08X", g_whBitTry);
+            proof_oracle_clear();
+            /* verify bit alone */
+            uint32_t orig = lread32_silent(addr);
+            write_u32(addr, orig | g_whT4Found);
+            proof_oracle_prompt("T4b", g_whTarget, g_off_flags, orig, orig | g_whT4Found);
+            wh_diag_log("[T4] dogrulama: bit 0x%08X tek basina deneniyor", g_whT4Found);
+            g_whT = now;
+            g_whT4Phase = 2;
+            return;
+        }
+        /* timeout or not visible -> next bit */
+        g_whBitTry <<= 1;
+        if (g_whBitTry == 0u) {
+            wh_diag_log("[T4] tum bitler denendi (1..0x80000000), gorunen yok -> T5 alan taramasi");
+            g_whState = WHD_T5;
+            g_whScanOff = 0;
+            g_whT5Phase = 0;
+            return;
+        }
+        g_whT4Phase = 0;
+        return;
+    }
+    if (g_whT4Phase == 2) {
+        if (now - g_whT < 300) return;
+        int rep = proof_oracle_read();
+        uint32_t orig = lread32_silent(addr);
+        write_u32(addr, orig);
+        if (rep == 1) {
+            wh_diag_log("[T4] bit 0x%08X TEK BASINA calisiyor -> 0x4000 varsayimi duzeltildi", g_whT4Found);
+            g_flagBit = g_whT4Found;
+        } else {
+            /* combination check: bit + 0x4000 */
+            write_u32(addr, orig | g_whT4Found | E15_FLAG_BIT);
+            proof_oracle_prompt("T4c", g_whTarget, g_off_flags, orig, orig | g_whT4Found | E15_FLAG_BIT);
+            wh_diag_log("[T4] bit tek basina calismadi -> kombinasyon 0x%08X|0x4000 deneniyor", g_whT4Found);
+            g_whT = now;
+            g_whT4Phase = 4;
+            return;
+        }
+        proof_oracle_clear();
+        wh_diag_log("[T4] duzeltilen bayrak biti=0x%08X -> DONE", g_flagBit);
+        g_whState = WHD_DONE;
+        return;
+    }
+    if (g_whT4Phase == 4) {
+        if (now - g_whT < 300) return;
+        int rep = proof_oracle_read();
+        uint32_t orig = lread32_silent(addr);
+        write_u32(addr, orig);
+        if (rep == 1) {
+            wh_diag_log("[T4] kombinasyon 0x%08X|0x4000 calisiyor -> bayrak=0x%08X", g_whT4Found, g_whT4Found | E15_FLAG_BIT);
+            g_flagBit = g_whT4Found | E15_FLAG_BIT;
+        } else {
+            wh_diag_log("[T4] kombinasyon da calismadi -> bit 0x%08X kabul (yalnizca taramada gorundu)", g_whT4Found);
+            g_flagBit = g_whT4Found;
+        }
+        proof_oracle_clear();
+        wh_diag_log("[T4] duzeltilen bayrak biti=0x%08X -> DONE", g_flagBit);
+        g_whState = WHD_DONE;
+        return;
+    }
+}
+
+static void wh_t5_tick(void)
+{
+    uint32_t addr = (uintptr_t)g_whTarget;
+    ULONGLONG now = GetTickCount64();
+    if (g_whT5Phase == 0) {
+        if (g_whScanOff > 0x200u) {
+            wh_diag_log("[T5] +0x00..+0x200 tarandi, gorunen offset yok -> T6/T7 insan dogrulamasi gerek");
+            wh_diag_log("[T6] bizim ptr=0x%08X model=0x%08X", (unsigned)g_whTarget, (unsigned)g_whModel);
+            wh_diag_log("[T7] repo DLL tek basina enjekte et ve karsilastir");
+            g_whState = WHD_DONE;
+            return;
+        }
+        uint32_t off = g_whScanOff;
+        uint32_t orig = lread32_silent(addr + off);
+        if (orig == 0u || orig == 0xFFFFFFFFu) {
+            g_whScanOff += 4;
+            return;
+        }
+        uint32_t want = orig | E15_FLAG_BIT;
+        write_u32(addr + off, want);
+        proof_oracle_clear();
+        proof_oracle_prompt("T5", g_whTarget, off, orig, want);
+        wh_diag_log("[T5] offset dene=0x%X (orig=0x%08X) -> gorsel onay", off, orig);
+        g_whT = now;
+        g_whT5Phase = 1;
+        return;
+    }
+    if (g_whT5Phase == 1) {
+        if (now - g_whT < 300) return;
+        int rep = proof_oracle_read();
+        uint32_t off = g_whScanOff;
+        write_u32(addr + off, lread32_silent(addr + off) & ~E15_FLAG_BIT);  /* restore */
+        if (rep == 1) {
+            wh_diag_log("[T5] found by scan offset=0x%X", off);
+            g_off_flags = off;
+            /* re-run T2 at the found offset */
+            g_whOrig = lread32_silent(addr + off);
+            wh_diag_log("[T5] bulunan offsette T2 tekrar ediliyor (orig=0x%08X)", g_whOrig);
+            g_whState = WHD_T2;
+            g_whT2Stage = 0;
+            g_whFrame = 0;
+            g_whRead0 = -1;
+            g_whRead1 = -1;
+            g_whBitSeen = false;
+            return;
+        }
+        g_whScanOff += 4;
+        g_whT5Phase = 0;
+        return;
+    }
+}
+
+static void wh_diag_tick(void)
+{
+    switch (g_whState) {
+    case WHD_T1: wh_t1_tick(); break;
+    case WHD_T2: wh_t2_tick(); break;
+    case WHD_T3: wh_t3_tick(); break;
+    case WHD_T4: wh_t4_tick(); break;
+    case WHD_T5: wh_t5_tick(); break;
+    case WHD_DONE: {
+        static bool s_done = false;
+        if (!s_done) {
+            s_done = true;
+            wh_diag_log("[DONE] whForce=%d everyFrame=%d flagBit=0x%08X -> final write loop aktif",
+                        g_whForce ? 1 : 0, g_whEveryFrame ? 1 : 0, g_flagBit);
+        }
+        break;
+    }
+    default: break;
+    }
+}
+
+static void wh_force_write_all(void)
+{
+    int writes = 0;
+    for (int i = 0; i < g_entN; i++) {
+        E15EntRec& e = g_ent[i];
+        if (e.self || !e.isPlayer || !e.model) continue;
+        if (e.cls != E15_CLASS_ENTITY_A && e.cls != E15_CLASS_ENTITY_B) continue;
+        uint32_t cur = lread32_silent((uintptr_t)e.ptr + g_off_flags);
+        uint32_t want = cur | g_flagBit;
+        if (g_whEveryFrame || (cur & g_flagBit) == 0) {
+            if (write_u32((uintptr_t)e.ptr + g_off_flags, want)) writes++;
+        }
+    }
+    static ULONGLONG lastC = 0;
+    ULONGLONG now = GetTickCount64();
+    if (!lastC || now - lastC >= 5000) {
+        lastC = now;
+        wh_diag_log("[WH] kare yazma sayisi=%d (entity=%d) bit=0x%08X", writes, g_entN, g_flagBit);
+    }
+}
+
 static void flags_tick(void)
 {
     flag_lock_init();
+    wh_diag_load();
     bool verOk = (g_ver_ok && cheat_ver_ok());
+
+    if (g_whDiagStop) return;
+
+    /* whForce path: diag owns writes during T1-T5, then every-frame loop */
+    if (g_whForce) {
+        if (g_whState >= WHD_T1 && g_whState <= WHD_T5) {
+            wh_diag_tick();
+        } else if (g_whState == WHD_DONE) {
+            wh_force_write_all();
+        }
+        return;
+    }
+
     if (g_phase < 7 || cfg.whMode == 0 || !verOk) {
         if (g_flagTableUsed) {
             EnterCriticalSection(&g_flagCs);
@@ -3051,8 +3546,8 @@ static void flags_tick(void)
         else if (e.kind == 1) wantSet = true;
         else if (e.kind == 2) wantSet = false;
         else wantSet = true;
-        uint32_t want = wantSet ? (s->orig | E15_FLAG_BIT)
-                                : (s->orig & ~E15_FLAG_BIT);
+        uint32_t want = wantSet ? (s->orig | g_flagBit)
+                                : (s->orig & ~g_flagBit);
         if (!e.flagsOk || e.flags != want) {
             if (write_u32((uintptr_t)e.ptr + g_off_flags, want)) {
                 s->applied = want;

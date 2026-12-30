@@ -36,7 +36,7 @@ extern volatile bool g_open;
 #define E15_HITENT_RVA      0x25209Cu
 
 #define E15_FLAG_BIT        0x4000u
-#define E15_MAX_WALK        128
+#define E15_MAX_WALK        1024      /* list has many weapon/suit entities before players */
 #define E15_REPEAT_WIN      8
 #define E15_MAX_ENT         128
 #define E15_MAX_TRK         128
@@ -1041,6 +1041,10 @@ static bool gather_decode(uint32_t cur, const unsigned char win[E15_WIN],
         }
     }
 
+    /* store only player entities: the list is full of weapons (SIL_*),
+       suits (SUT_*), smokes and props before the player bodies */
+    if (!e.isPlayer) return false;
+
     if (g_off_flags && (g_off_flags + 4u) <= E15_WIN) {
         e.flags = *(const uint32_t*)(win + g_off_flags);
         e.flagsOk = true;
@@ -1149,8 +1153,9 @@ static void gather_entities(void)
                 bool classOk = (cls == E15_CLASS_ENTITY_A || cls == E15_CLASS_ENTITY_B);
                 bool inArena = !useArena || (cur >= hmin && cur < hmax);
                 if (inArena && classOk) {
-                    if (g_walkPtrN < E15_MAX_ENT) g_walkPtrs[g_walkPtrN++] = cur;
-                    gather_decode(cur, win, cp, camPosOk);
+                    if (gather_decode(cur, win, cp, camPosOk)) {
+                        if (g_walkPtrN < E15_MAX_ENT) g_walkPtrs[g_walkPtrN++] = cur;
+                    }
                 }
             }
 

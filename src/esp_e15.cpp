@@ -56,6 +56,13 @@ extern volatile bool g_open;
 #define E15_MAX_DRAW        24
 #define E15_WIN             0x40u      /* per-entity batched read window */
 #define E15_LIST_REFRESH    15         /* walk structure refresh cadence */
+/* Authoritative entity layout (Acknex 8.4.6.1, verified offsets):
+   ENTITY + 0x04 = next, + 0x08 = name(char*), + 0x260 = character/model
+   data ptr; model data + 0x10 = file name (.mdl); ENTITY + 0x3DC = world
+   position (3 x float, engine order X,Z,Y). */
+#define E15_ENT_MODEL       0x260u
+#define E15_MODEL_NAME      0x10u
+#define E15_ENT_POS         0x3DCu
 
 /* ---------------- telemetry globals (ui_theme.h) ---------------- */
 float g_e15_last_ms = 0.f;
@@ -437,18 +444,22 @@ static void seh_note_ok(int kind)
     if (kind >= 0 && kind < SEH_KIND_N) g_seh_consec[kind] = 0;
 }
 
-/* function pointers resolved from acknex.dll with evidence RVA check */
+/* function pointers resolved from acknex.dll with evidence RVA check.
+   IMPORTANT: Acknex `var` = float (4 bytes). All ent_* / vec_for_* count and
+   index args are `var`, returns of ent_vertices/ent_bones/ent_frames/ent_skins
+   are `var` (float, in ST0/XMM0 - NOT EAX). Declaring them `int` yields
+   garbage (see [E15][VX] probe nv=2829312 / vfv=NaN). */
 typedef void*  (__cdecl *pfn_ent_next)(void*);
 typedef void   (__cdecl *pfn_vec_to_screen)(float*);
 typedef float  (__cdecl *pfn_c_trace)(const float*, const float*, float);
 typedef void*  (__cdecl *pfn_proc_local)(void);
-typedef int    (__cdecl *pfn_ent_bones)(void*);
-typedef int    (__cdecl *pfn_ent_boneparent)(void*, int);
-typedef float* (__cdecl *pfn_vec_for_bone)(float*, void*, int);
-typedef float* (__cdecl *pfn_vec_for_vertex)(float*, void*, int);
-typedef int    (__cdecl *pfn_ent_var)(void*);
-typedef float* (__cdecl *pfn_vec_for_ent)(float*, void*, const float*);
-typedef float* (__cdecl *pfn_ent_getvertex)(void*, int);
+typedef float  (__cdecl *pfn_ent_bones)(void*);
+typedef float  (__cdecl *pfn_ent_boneparent)(void*, float);
+typedef float* (__cdecl *pfn_vec_for_bone)(float*, void*, float);
+typedef float* (__cdecl *pfn_vec_for_vertex)(float*, void*, float);
+typedef float  (__cdecl *pfn_ent_var)(void*);
+typedef float* (__cdecl *pfn_vec_for_ent)(float*, void*);
+typedef float* (__cdecl *pfn_ent_getvertex)(void*, float);
 typedef float* (__cdecl *pfn_ent_nextvertex)(void*);
 
 static pfn_ent_next       g_ent_next = NULL;
@@ -571,22 +582,24 @@ static int safe_ent_bones(void* ent)
 {
     if (!g_ent_bones || g_seh_off[SEH_BONES]) return -1;
     InterlockedIncrement(&g_ctr_eng_calls);
-    int r = -1;
+    float r = -1.f;
     __try { r = g_ent_bones(ent); }
     __except (EXCEPTION_EXECUTE_HANDLER) { seh_note_fail(SEH_BONES); return -1; }
     seh_note_ok(SEH_BONES);
-    return r;
+    if (!isfinite(r)) return -1;
+    return (int)r;
 }
 
 static int safe_ent_boneparent(void* ent, int bone)
 {
     if (!g_ent_boneparent || g_seh_off[SEH_BONEPARENT]) return 0;
     InterlockedIncrement(&g_ctr_eng_calls);
-    int r = 0;
-    __try { r = g_ent_boneparent(ent, bone); }
+    float r = 0.f;
+    __try { r = g_ent_boneparent(ent, (float)bone); }
     __except (EXCEPTION_EXECUTE_HANDLER) { seh_note_fail(SEH_BONEPARENT); return 0; }
     seh_note_ok(SEH_BONEPARENT);
-    return r;
+    if (!isfinite(r)) return 0;
+    return (int)r;
 }
 
 static bool safe_vec_for_bone(float out[3], void* ent, int bone)
@@ -594,7 +607,7 @@ static bool safe_vec_for_bone(float out[3], void* ent, int bone)
     if (!g_vec_for_bone || g_seh_off[SEH_VEC_BONE]) return false;
     InterlockedIncrement(&g_ctr_eng_calls);
     out[0] = out[1] = out[2] = 0.f;
-    __try { g_vec_for_bone(out, ent, bone); }
+    __try { g_vec_for_bone(out, ent, (float)bone); }
     __except (EXCEPTION_EXECUTE_HANDLER) { seh_note_fail(SEH_VEC_BONE); return false; }
     seh_note_ok(SEH_VEC_BONE);
     return isfinite(out[0]) && isfinite(out[1]) && isfinite(out[2]);
@@ -605,7 +618,7 @@ static bool safe_vec_for_vertex(float out[3], void* ent, int idx)
     if (!g_vec_for_vertex || g_seh_off[SEH_VEC_VERTEX]) return false;
     InterlockedIncrement(&g_ctr_eng_calls);
     out[0] = out[1] = out[2] = 0.f;
-    __try { g_vec_for_vertex(out, ent, idx); }
+    __try { g_vec_for_vertex(out, ent, (float)idx); }
     __except (EXCEPTION_EXECUTE_HANDLER) { seh_note_fail(SEH_VEC_VERTEX); return false; }
     seh_note_ok(SEH_VEC_VERTEX);
     return isfinite(out[0]) && isfinite(out[1]) && isfinite(out[2]);
@@ -615,11 +628,12 @@ static int safe_ent_var(pfn_ent_var fn, int kind, void* ent)
 {
     if (!fn || g_seh_off[kind]) return -1;
     InterlockedIncrement(&g_ctr_eng_calls);
-    int r = -1;
+    float r = -1.f;
     __try { r = fn(ent); }
     __except (EXCEPTION_EXECUTE_HANDLER) { seh_note_fail(kind); return -1; }
     seh_note_ok(kind);
-    return r;
+    if (!isfinite(r)) return -1;
+    return (int)r;
 }
 
 static bool safe_ent_getvertex(float out[3], void* ent, int idx)
@@ -627,7 +641,7 @@ static bool safe_ent_getvertex(float out[3], void* ent, int idx)
     if (!g_ent_getvertex || g_seh_off[SEH_ENT_GETVERTEX]) return false;
     InterlockedIncrement(&g_ctr_eng_calls);
     float* r = NULL;
-    __try { r = g_ent_getvertex(ent, idx); }
+    __try { r = g_ent_getvertex(ent, (float)idx); }
     __except (EXCEPTION_EXECUTE_HANDLER) { seh_note_fail(SEH_ENT_GETVERTEX); return false; }
     seh_note_ok(SEH_ENT_GETVERTEX);
     if (!r) return false;
@@ -815,8 +829,9 @@ static bool read_model_name(uint32_t model, char* out, size_t cap)
     if (model < 0x10000u || (model & 3u)) return false;
     char buf[48];
     memset(buf, 0, sizeof(buf));
-    if (!lread((uintptr_t)model, buf, sizeof(buf))) {
-        if (!lread((uintptr_t)model, buf, 24)) return false;
+    /* file name lives inside the model data struct at +0x10 */
+    if (!lread((uintptr_t)model + E15_MODEL_NAME, buf, sizeof(buf))) {
+        if (!lread((uintptr_t)model + E15_MODEL_NAME, buf, 24)) return false;
     }
     buf[sizeof(buf) - 1] = 0;
     size_t i = 0;
@@ -917,9 +932,8 @@ static bool validate_entity_ptr(uint32_t p)
     if (!lread32((uintptr_t)p, &hdr)) return false;
     uint32_t cls = hdr >> 24;
     if (cls != E15_CLASS_ENTITY_A && cls != E15_CLASS_ENTITY_B) return false;
-    if (!g_off_model) return false;
     uint32_t model = 0;
-    if (!lread32((uintptr_t)p + g_off_model, &model)) return false;
+    if (!lread32((uintptr_t)p + E15_ENT_MODEL, &model)) return false;
     if (model < 0x10000u) return false;
     return true;
 }
@@ -983,11 +997,8 @@ static bool gather_decode(uint32_t cur, const unsigned char win[E15_WIN],
     e.cls = cls;
     e.self = (g_localPtr && cur == g_localPtr);
 
-    if (g_off_model && (g_off_model + 4u) <= E15_WIN) {
-        e.model = *(const uint32_t*)(win + g_off_model);
-    } else if (g_off_model) {
-        e.model = lread32_silent((uintptr_t)cur + g_off_model);
-    }
+    /* model/character data pointer lives at ENTITY + 0x260 (authoritative) */
+    e.model = lread32_silent((uintptr_t)cur + E15_ENT_MODEL);
     e.modelOk = (e.model >= 0x10000u);
     if (e.modelOk) {
         E15ModelInfo* mi = model_cache_get(e.model);
@@ -1006,27 +1017,21 @@ static bool gather_decode(uint32_t cur, const unsigned char win[E15_WIN],
         if (lread32((uintptr_t)cur + g_off_flags, &fl)) { e.flags = fl; e.flagsOk = true; }
     }
 
-    if (g_off_pos && (g_off_pos + 12u) <= E15_WIN) {
-        int32_t iv[3];
-        memcpy(iv, win + g_off_pos, sizeof(iv));
-        e.zeroPos = (iv[0] == 0 && iv[1] == 0 && iv[2] == 0);
-        bool big = false;
-        for (int k = 0; k < 3; k++) {
-            long long a = iv[k] < 0 ? -(long long)iv[k] : (long long)iv[k];
-            if (a >= 0x40000000LL) big = true;
-        }
-        if (!big) {
-            float x = (float)iv[0] / 1024.f;
-            float zh = (float)iv[1] / 1024.f;
-            float yu = (float)iv[2] / 1024.f;
-            if (isfinite(x) && isfinite(zh) && isfinite(yu)) {
-                e.p[0] = x; e.p[1] = yu; e.p[2] = zh;
-                e.rawPos[0] = iv[0]; e.rawPos[1] = iv[1]; e.rawPos[2] = iv[2];
+    /* world position: 3 x float at ENTITY + 0x3DC, engine order (X, Z, Y).
+       Reorder to (X, Y_up, Z_horiz) exactly like the camera read. */
+    {
+        float f[3] = { 0, 0, 0 };
+        if (lread((uintptr_t)cur + E15_ENT_POS, f, sizeof(f))) {
+            float x = f[0], y = f[2], z = f[1];
+            if (isfinite(x) && isfinite(y) && isfinite(z)) {
+                e.p[0] = x; e.p[1] = y; e.p[2] = z;
+                e.zeroPos = (x == 0.f && y == 0.f && z == 0.f);
+                e.rawPos[0] = (int32_t)(x * 1024.f);
+                e.rawPos[1] = (int32_t)(y * 1024.f);
+                e.rawPos[2] = (int32_t)(z * 1024.f);
                 e.posOk = true;
             }
         }
-    } else {
-        e.posOk = read_entity_pos(cur, e.p, e.rawPos, &e.zeroPos);
     }
 
     if (g_off_hp && (g_off_hp + 4u) <= E15_WIN) {

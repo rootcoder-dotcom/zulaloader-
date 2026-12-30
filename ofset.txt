@@ -2,7 +2,7 @@
   ZULA TUM GUNCEL OFSETLER (ofset.txt)
   dc : selda0911  |  by AhmetBanka
 ====================================================================================================
-Tarih           : 2026-12-25 02:02:51
+Tarih           : 2026-12-30 03:18:29
 Zula Klasoru    : C:\Program Files (x86)\Steam\steamapps\common\Zula Online
 acknex.dll Base : 0x10000000 (Boyut: 0x00A4C000)
 zula.exe Base   : 0x00400000 (EntryPoint RVA: 0x001ED600)

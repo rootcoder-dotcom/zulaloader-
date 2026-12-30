@@ -2740,7 +2740,12 @@ static void proof_tick(void)
             g_prCand[g_prN++] = e.ptr;
         }
         if (g_prN < 3) {
-            e15_log("[E15][PROOF] aday=%d < 3 -> bekleniyor", g_prN);
+            static ULONGLONG s_prIdle = 0;
+            ULONGLONG now = GetTickCount64();
+            if (!s_prIdle || now - s_prIdle >= 5000) {
+                s_prIdle = now;
+                e15_log("[E15][PROOF] aday=%d < 3 -> bekleniyor", g_prN);
+            }
             return;
         }
         g_prReads = 0;

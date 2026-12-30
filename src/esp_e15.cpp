@@ -3485,9 +3485,14 @@ static void wh_force_write_all(void)
         if (e.cls != E15_CLASS_ENTITY_A && e.cls != E15_CLASS_ENTITY_B) continue;
         uint32_t cur = lread32_silent((uintptr_t)e.ptr + g_off_flags);
         uint32_t want = cur | g_flagBit;
-        if (g_whEveryFrame || (cur & g_flagBit) == 0) {
-            if (write_u32((uintptr_t)e.ptr + g_off_flags, want)) writes++;
-        }
+        /* whForce: write EVERY frame (diag proved the field decays over
+           seconds: 0x4220 -> 0x220 -> 0x0). Do not skip when bit is set. */
+        if (write_u32((uintptr_t)e.ptr + g_off_flags, want)) writes++;
+        /* secondary target: character/model data struct (entity+0x260) same
+           offset - bounded, evidence-guided (renderer may read model flags) */
+        uint32_t mcur = lread32_silent((uintptr_t)e.model + g_off_flags);
+        uint32_t mwant = mcur | g_flagBit;
+        if (write_u32((uintptr_t)e.model + g_off_flags, mwant)) writes++;
     }
     static ULONGLONG lastC = 0;
     ULONGLONG now = GetTickCount64();

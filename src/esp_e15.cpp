@@ -3299,6 +3299,9 @@ static void wh_t4_tick(void)
     ULONGLONG now = GetTickCount64();
 
     if (g_whT4Phase == 3) {
+        /* keep the flag applied while the human observes */
+        uint32_t cur = lread32_silent(addr);
+        if (!(cur & E15_FLAG_BIT)) write_u32(addr, cur | E15_FLAG_BIT);
         /* T2 visual oracle poll */
         int rep = proof_oracle_read();
         if (rep == 1) {
@@ -3309,14 +3312,16 @@ static void wh_t4_tick(void)
         }
         if (rep == 2) {
             wh_diag_log("[T2] gorsel onay: gorunmuyor -> alan/bit yanlis -> T4 bit taramasi");
+            write_u32(addr, g_whOrig);   /* clear */
             proof_oracle_clear();
             g_whState = WHD_T4;
             g_whT4Phase = 0;
             g_whBitTry = 1;
             return;
         }
-        if (now - g_whT >= 30000) {
-            wh_diag_log("[T2] gorsel onay yaniti yok (30sn) -> fail-closed -> T4 bit taramasi");
+        if (now - g_whT >= 60000) {
+            wh_diag_log("[T2] gorsel onay yaniti yok (60sn) -> fail-closed -> T4 bit taramasi");
+            write_u32(addr, g_whOrig);   /* clear */
             proof_oracle_clear();
             g_whState = WHD_T4;
             g_whT4Phase = 0;

@@ -668,6 +668,653 @@ static bool game_alive(DWORD pid)
     return w == WAIT_TIMEOUT;
 }
 
+/* ================= SELFCHECK: S0-S4 (tek komut, tek rapor) =================
+   Dis ortamdan surucu IOCTL ile okur/yazar; DLL sayaçlarini
+   Local\zula_self mapping'inden alir. Surec oldurulmez. */
+static HANDLE   sc_drv = INVALID_HANDLE_VALUE;
+static DWORD    sc_pid = 0;
+static uint64_t sc_ack = 0, sc_ackSize = 0;
+static FILE*    sc_logf = NULL;
+
+static void sc_log(const char* fmt, ...)
+{
+    char b[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(b, sizeof(b), fmt, ap);
+    va_end(ap);
+    if (sc_logf) {
+        SYSTEMTIME t;
+        GetLocalTime(&t);
+        fprintf(sc_logf, "[%02d:%02d:%02d] %s\n", t.wHour, t.wMinute, t.wSecond, b);
+        fflush(sc_logf);
+    }
+}
+
+static bool sc_read(uint64_t addr, void* buf, size_t n)
+{
+    size_t total = FIELD_OFFSET(ZULA_READ_MEMORY, Data) + n;
+    ZULA_READ_MEMORY* rm = (ZULA_READ_MEMORY*)malloc(total);
+    if (!rm) return false;
+    memset(rm, 0, total);
+    rm->Pid = sc_pid;
+    rm->Address = addr;
+    rm->Size = n;
+    DWORD ret = 0;
+    BOOL ok = DeviceIoControl(sc_drv, IOCTL_ZULA_READ_MEMORY,
+                              rm, (DWORD)total, rm, (DWORD)total, &ret, NULL);
+    bool good = (ok && ret >= FIELD_OFFSET(ZULA_READ_MEMORY, Data) + n);
+    if (good) memcpy(buf, rm->Data, n);
+    else memset(buf, 0, n);
+    free(rm);
+    return good;
+}
+
+static uint32_t sc_rd32(uint64_t a)
+{
+    uint32_t v = 0;
+    sc_read(a, &v, 4);
+    return v;
+}
+
+static bool sc_write(uint64_t addr, const void* buf, size_t n)
+{
+    size_t total = FIELD_OFFSET(ZULA_WRITE_MEMORY, Data) + n;
+    ZULA_WRITE_MEMORY* wm = (ZULA_WRITE_MEMORY*)malloc(total);
+    if (!wm) return false;
+    memset(wm, 0, total);
+    wm->Pid = sc_pid;
+    wm->Address = addr;
+    wm->Size = n;
+    memcpy(wm->Data, buf, n);
+    DWORD ret = 0;
+    BOOL ok = DeviceIoControl(sc_drv, IOCTL_ZULA_WRITE_MEMORY,
+                              wm, (DWORD)total, wm, (DWORD)total, &ret, NULL);
+    free(wm);
+    return ok != FALSE;
+}
+
+static bool sc_wr32(uint64_t a, uint32_t v)
+{
+    return sc_write(a, &v, 4);
+}
+
+static unsigned sc_crc32(const unsigned char* p, unsigned n)
+{
+    unsigned c = 0xFFFFFFFFu;
+    for (unsigned i = 0; i < n; i++) {
+        c ^= p[i];
+        for (int k = 0; k < 8; k++)
+            c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1u)));
+    }
+    return ~c;
+}
+
+static bool sc_ini_get(const char* key, char* out, size_t cap)
+{
+    out[0] = 0;
+    const char* paths[2] = { "C:\\zula\\cheat.ini", "C:\\zula\\offsets.ini" };
+    size_t kl = strlen(key);
+    for (int f = 0; f < 2; f++) {
+        FILE* fp = fopen(paths[f], "r");
+        if (!fp) continue;
+        char line[256];
+        while (fgets(line, sizeof(line), fp)) {
+            if (strncmp(line, key, kl) == 0 && line[kl] == '=') {
+                char* v = line + kl + 1;
+                size_t l = strlen(v);
+                while (l && (v[l-1] == '\n' || v[l-1] == '\r' || v[l-1] == ' ')) v[--l] = 0;
+                snprintf(out, cap, "%s", v);
+                fclose(fp);
+                return true;
+            }
+        }
+        fclose(fp);
+    }
+    return false;
+}
+
+static bool sc_ini_get_u32(const char* key, uint32_t* out)
+{
+    char v[64];
+    if (!sc_ini_get(key, v, sizeof(v))) return false;
+    *out = (uint32_t)strtoul(v, NULL, 16);
+    return true;
+}
+
+struct ScSt { int ok; char why[200]; };   /* 1 PASS, 0 FAIL, -1 SKIP */
+static ScSt S0, S1, S2, S3, S4a, S4b, S4c, S4d, S4e, S4f;
+
+static uint32_t sc_entList[64];
+static int      sc_entN = 0;
+
+static bool sc_selfctl_read(SelfCtl* out)
+{
+    memset(out, 0, sizeof(*out));
+    HANDLE m = OpenFileMappingW(FILE_MAP_READ, FALSE, SELFCTL_NAME);
+    if (!m) return false;
+    SelfCtl* s = (SelfCtl*)MapViewOfFile(m, FILE_MAP_READ, 0, 0, sizeof(SelfCtl));
+    if (!s) { CloseHandle(m); return false; }
+    if (s->magic != SELFCTL_MAGIC || s->ver != SELFCTL_VER) { UnmapViewOfFile(s); CloseHandle(m); return false; }
+    memcpy(out, s, sizeof(SelfCtl));
+    UnmapViewOfFile(s);
+    CloseHandle(m);
+    return true;
+}
+
+static void sc_S0(void)
+{
+    DWORD pid = pid_find_any();
+    if (!pid) { S0.ok = 0; snprintf(S0.why, sizeof(S0.why), "zula.exe calismiyor"); return; }
+    sc_pid = pid;
+
+    bool allOk = true;
+    char why[200] = { 0 };
+    ULONGLONG up = 0;
+    {
+        HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (hp) {
+            FILETIME cr, ex, k, u;
+            if (GetProcessTimes(hp, &cr, &ex, &k, &u)) {
+                ULONGLONG c = ((ULONGLONG)cr.dwHighDateTime << 32) | cr.dwLowDateTime;
+                FILETIME now;
+                GetSystemTimeAsFileTime(&now);
+                ULONGLONG n = ((ULONGLONG)now.dwHighDateTime << 32) | now.dwLowDateTime;
+                up = (n - c) / 10000000ULL;
+            }
+            CloseHandle(hp);
+        }
+        sc_log("[S0] zula.exe pid=%lu acik=%llus", pid, up);
+    }
+
+    sc_drv = drv_open();
+    if (sc_drv == INVALID_HANDLE_VALUE) {
+        S0.ok = 0; snprintf(S0.why, sizeof(S0.why), "surucu cihazi acilamadi");
+        sc_log("[S0] FAIL surucu yok"); return;
+    }
+    sc_log("[S0] surucu cihazi OK");
+
+    ZULA_GET_MODULE gm;
+    memset(&gm, 0, sizeof(gm));
+    gm.Pid = pid;
+    wcsncpy_s(gm.ModuleName, L"acknex.dll", _TRUNCATE);
+    DWORD ret = 0;
+    if (!DeviceIoControl(sc_drv, IOCTL_ZULA_GET_MODULE, &gm, sizeof(gm),
+                         &gm, sizeof(gm), &ret, NULL) || !gm.Base) {
+        S0.ok = 0; snprintf(S0.why, sizeof(S0.why), "acknex.dll PEB32'de yok");
+        sc_log("[S0] FAIL acknex.dll yok"); return;
+    }
+    sc_ack = gm.Base;
+    sc_ackSize = gm.Size;
+    sc_log("[S0] acknex.dll base=0x%llX size=0x%llX", (unsigned long long)sc_ack,
+           (unsigned long long)sc_ackSize);
+
+    /* acknexVer: disk dosyasi (boyut + ilk 8 bayt CRC) vs offsets.ini */
+    {
+        char key[64] = { 0 };
+        FILE* f = fopen("C:\\zula\\Game\\acknex.dll", "rb");
+        if (f) {
+            fseek(f, 0, SEEK_END);
+            long sz = ftell(f);
+            rewind(f);
+            unsigned char b8[8] = { 0 };
+            size_t rd = fread(b8, 1, 8, f);
+            fclose(f);
+            if (sz > 0 && rd == 8)
+                snprintf(key, sizeof(key), "%08lX_%08X", (unsigned long)sz, sc_crc32(b8, 8));
+        }
+        char want[64] = { 0 };
+        sc_ini_get("acknexVer", want, sizeof(want));
+        bool verMatch = (want[0] && strcmp(want, key) == 0);
+        sc_log("[S0] acknexVer disk=%s offsets.ini=%s eslesme=%d", key, want, verMatch ? 1 : 0);
+        if (!verMatch) { allOk = false; snprintf(why, sizeof(why), "acknexVer uyusmuyor (disk=%s ini=%s)", key, want); }
+    }
+
+    /* cheat.ini kombinasyonu */
+    uint32_t whMode = 0, teamMode = 0, aim = 0, esp = 0;
+    sc_ini_get_u32("whMode", &whMode);
+    sc_ini_get_u32("teamMode", &teamMode);
+    sc_ini_get_u32("aim", &aim);
+    sc_ini_get_u32("esp", &esp);
+    sc_log("[S0] cheat.ini whMode=%u teamMode=%u aim=%u esp=%u", whMode, teamMode, aim, esp);
+
+    /* hook sagligi + ESP/aimbot thread tick'i (Local\zula_self) */
+    {
+        SelfCtl a, b;
+        if (!sc_selfctl_read(&a)) {
+            allOk = false;
+            snprintf(why, sizeof(why), "DLL enjekte degil / Local\\zula_self yok");
+            sc_log("[S0] FAIL selfctl mapping yok");
+        } else {
+            Sleep(1200);
+            if (!sc_selfctl_read(&b)) {
+                allOk = false;
+                snprintf(why, sizeof(why), "selfctl okuma 2 basarisiz");
+            } else {
+                uint32_t df = b.frameCount - a.frameCount;
+                uint32_t dt = b.espTick - a.espTick;
+                sc_log("[S0] present frames=%u espTick=%u (1.2sn)", df, dt);
+                if (df < 60) {
+                    allOk = false;
+                    snprintf(why, sizeof(why), "present sayaci 60 karede artmadi (%u)", df);
+                } else if (dt < 60) {
+                    allOk = false;
+                    snprintf(why, sizeof(why), "esp/aimbot thread tick'i artmadi (%u)", dt);
+                }
+            }
+        }
+    }
+
+    S0.ok = allOk ? 1 : 0;
+    snprintf(S0.why, sizeof(S0.why), "%s", allOk ? "ortam saglikli" : why);
+    sc_log("[S0] %s", allOk ? "PASS" : "FAIL");
+}
+
+static void sc_S1(void)
+{
+    sc_log("[S1] entNextRva=0xAE230 ENGINE_VARS=0x%llX",
+           (unsigned long long)(sc_ack + 0x251770));
+    uint32_t head = sc_rd32(sc_ack + 0x273E80);
+    sc_log("[S1] head=0x%08X", head);
+    if (!head || head < 0x10000) {
+        S1.ok = 0;
+        snprintf(S1.why, sizeof(S1.why), "head gecersiz=0x%08X", head);
+        return;
+    }
+    uint32_t hmin = sc_rd32(sc_ack + 0x273E84);
+    uint32_t hmax = sc_rd32(sc_ack + 0x273E88);
+    uint32_t cur = head;
+    int steps = 0, plaus = 0, cls45 = 0, modelOk = 0, loops = 0;
+    uint32_t seen[64];
+    int seenN = 0;
+    char firstBad[120] = { 0 };
+    sc_entN = 0;
+
+    for (int i = 0; i < 64; i++) {
+        if (!cur || cur < 0x10000 || (cur & 3u)) {
+            snprintf(firstBad, sizeof(firstBad), "ilk gecersiz ptr=0x%08X adim=%d", cur, i);
+            break;
+        }
+        for (int k = 0; k < seenN; k++) {
+            if (seen[k] == cur) { loops = 1; snprintf(firstBad, sizeof(firstBad), "dongu ptr=0x%08X adim=%d", cur, i); break; }
+        }
+        if (loops) break;
+        if (seenN < 64) seen[seenN++] = cur;
+        steps++;
+        uint32_t hdr = sc_rd32((uint64_t)cur);
+        uint8_t cls = (uint8_t)(hdr >> 24);
+        uint32_t model = sc_rd32((uint64_t)cur + 0x260);
+        bool inArena = (hmin && hmax && hmin < hmax) ? (cur >= hmin && cur < hmax) : true;
+        if (inArena) plaus++;
+        if (cls == 4 || cls == 5) cls45++;
+        if (model >= 0x10000u) modelOk++;
+        if (i < 6)
+            sc_log("[S1] %02d ptr=0x%08X cls=0x%02X model=0x%08X", i, cur, cls, model);
+        if ((cls == 4 || cls == 5) && model >= 0x10000u && sc_entN < 64)
+            sc_entList[sc_entN++] = cur;
+        uint32_t nxt = sc_rd32((uint64_t)cur + 4u);
+        if (!nxt || nxt == cur) break;
+        cur = nxt;
+    }
+    sc_log("[S1] adim=%d plausible=%d cls45=%d modelOk=%d dongu=%d SEH=0 (surucu okuma)",
+           steps, plaus, cls45, modelOk, loops);
+    bool ok = (sc_entN >= 5) && loops == 0;
+    S1.ok = ok ? 1 : 0;
+    snprintf(S1.why, sizeof(S1.why), "%s",
+             ok ? ">=5 gecerli entity, dongu yok" : (firstBad[0] ? firstBad : "<5 gecerli entity"));
+}
+
+static void sc_S2(void)
+{
+    uint32_t me = sc_rd32(sc_ack + 0x252098);
+    uint32_t player = sc_rd32(sc_ack + 0x252124);
+    uint32_t local = 0;
+    SelfCtl s;
+    if (sc_selfctl_read(&s)) local = s.localPtr;
+
+    struct { const char* nm; uint32_t p; } cands[3] = {
+        { "proc_local(selfctl)", local }, { "me", me }, { "player", player }
+    };
+    int pass = 0;
+    for (int i = 0; i < 3; i++) {
+        uint32_t p = cands[i].p;
+        uint8_t cls = p ? (uint8_t)(sc_rd32((uint64_t)p) >> 24) : 0;
+        bool inList = false;
+        for (int k = 0; k < sc_entN; k++) if (sc_entList[k] == p) inList = true;
+        bool ok = (p >= 0x10000u && (cls == 4 || cls == 5) && inList);
+        if (ok) pass++;
+        sc_log("[S2] %s=0x%08X cls=0x%02X listede=%d -> %s",
+               cands[i].nm, p, cls, inList ? 1 : 0, ok ? "OK" : "HAYIR");
+    }
+    S2.ok = (pass >= 1) ? 1 : 0;
+    snprintf(S2.why, sizeof(S2.why), "%s", pass >= 1 ? "yerel oyuncu bulundu" : "uc yol da gecersiz/listedek yok");
+}
+
+static void sc_S3(void)
+{
+    uint32_t hpOff = 0, teamOff = 0;
+    sc_ini_get_u32("hpOff", &hpOff);
+    sc_ini_get_u32("teamOff", &teamOff);
+    sc_log("[S3] hpOff=0x%X teamOff=0x%X", hpOff, teamOff);
+
+    if (!hpOff && !teamOff) {
+        S3.ok = 0;
+        snprintf(S3.why, sizeof(S3.why), "teamOff/hpOff gecersiz (0/0)");
+        sc_log("[S3] FAIL teamOff/hpOff gecersiz");
+        return;
+    }
+    /* self hp + first-5 team diffs */
+    uint32_t selfP = 0;
+    SelfCtl s;
+    if (sc_selfctl_read(&s)) selfP = s.localPtr;
+    bool hpOk = false, teamDiff = false;
+    if (hpOff && selfP) {
+        uint32_t hp = sc_rd32((uint64_t)selfP + hpOff);
+        hpOk = (hp >= 1 && hp <= 100);
+        sc_log("[S3] kendi hp=%u (1..100:%d)", hp, hpOk ? 1 : 0);
+    }
+    if (teamOff && selfP) {
+        uint32_t myTeam = sc_rd32((uint64_t)selfP + teamOff);
+        int n = 0;
+        for (int i = 0; i < sc_entN && n < 5; i++) {
+            if (sc_entList[i] == selfP) continue;
+            uint32_t tv = sc_rd32((uint64_t)sc_entList[i] + teamOff);
+            sc_log("[S3] dusman[%d] team=%u", n, tv);
+            if (tv != myTeam) teamDiff = true;
+            n++;
+        }
+    }
+    bool ok = (hpOk || !hpOff) && (teamDiff || !teamOff) && (hpOff || teamOff);
+    S3.ok = ok ? 1 : 0;
+    snprintf(S3.why, sizeof(S3.why), "%s", ok ? "hp/team gecerli" : "hp/team aralik disi");
+}
+
+static void sc_S4a(void)
+{
+    SelfCtl a, b;
+    if (!sc_selfctl_read(&a)) { S4a.ok = -1; snprintf(S4a.why, sizeof(S4a.why), "selfctl yok"); return; }
+    Sleep(1500);
+    if (!sc_selfctl_read(&b)) { S4a.ok = -1; snprintf(S4a.why, sizeof(S4a.why), "selfctl yok"); return; }
+    uint32_t frames = b.espTick - a.espTick;
+    uint32_t boxFrames = b.boxFrames - a.boxFrames;
+    uint32_t boxes = b.boxCountSum - a.boxCountSum;
+    float hsum = b.boxHSum - a.boxHSum;
+    float avgH = boxes ? (hsum / (float)boxes) : 0.f;
+    uint32_t boxless = b.entLast > b.drawnLast ? (b.entLast - b.drawnLast) : 0;
+    sc_log("[S4a] frames=%u kutuCizilenKare=%u toplamKutu=%u ortKutuBoyu=%.1fpx kutusuz=%u",
+           frames, boxFrames, boxes, avgH, boxless);
+    bool ok = (boxes >= 1) && (boxFrames >= 50) && (frames >= 60);
+    S4a.ok = ok ? 1 : 0;
+    snprintf(S4a.why, sizeof(S4a.why), "%s", ok ? "kutu ciziliyor" : "kutu yok (siluet/projeksiyon kopuk)");
+}
+
+static void sc_S4b(void)
+{
+    uint32_t aim = 0;
+    sc_ini_get_u32("aim", &aim);
+    if (!aim) {
+        S4b.ok = 0;
+        snprintf(S4b.why, sizeof(S4b.why), "aim kapali (cheat.ini aim=0)");
+        sc_log("[S4b] FAIL aim kapali");
+        return;
+    }
+    SelfCtl a, b;
+    if (!sc_selfctl_read(&a)) { S4b.ok = -1; snprintf(S4b.why, sizeof(S4b.why), "selfctl yok"); return; }
+    Sleep(600);
+    if (!sc_selfctl_read(&b)) { S4b.ok = -1; snprintf(S4b.why, sizeof(S4b.why), "selfctl yok"); return; }
+    uint32_t fov = b.aimFovFrames - a.aimFovFrames;
+    uint32_t okF = b.aimOkFrames - a.aimOkFrames;
+    uint32_t cand = b.aimCandLast;
+    sc_log("[S4b] fovAdayKare=%u hedefSeciliKare=%u sonFovAday=%u", fov, okF, cand);
+    bool ok = (fov > 0) && (okF > 0);
+    S4b.ok = ok ? 1 : 0;
+    snprintf(S4b.why, sizeof(S4b.why), "%s", ok ? "FOV'da aday varken hedef seciliyor" : "hedef secilmiyor");
+}
+
+static void sc_S4c(void)
+{
+    uint32_t view = sc_rd32(sc_ack + 0x27FFB8);
+    if (view < 0x10000u) view = sc_rd32(sc_ack + 0x252090);
+    if (view < 0x10000u) view = sc_rd32(sc_ack + 0x252088);
+    if (view < 0x10000u) {
+        S4c.ok = 0;
+        snprintf(S4c.why, sizeof(S4c.why), "view ptr bulunamadi");
+        return;
+    }
+    uint32_t pan0 = sc_rd32((uint64_t)view + 0x34);
+    uint32_t mvPtr = sc_rd32(sc_ack + 0x252174);
+    unsigned char M0[64];
+    memset(M0, 0, sizeof(M0));
+    sc_read((uint64_t)mvPtr, M0, sizeof(M0));
+    sc_log("[S4c] view=0x%08X pan0=0x%08X matViewPtr=0x%08X", view, pan0, mvPtr);
+
+    static const char* uname[3] = { "aci*1024 derece", "aci*D2R*1024 radyan", "ham aci" };
+    double d[3] = { 1.0 * 1024.0, (3.14159265358979323846 / 180.0) * 1024.0, 1.0 };
+    for (int u = 0; u < 3; u++) {
+        int32_t delta = (int32_t)(d[u] + 0.5);
+        sc_wr32((uint64_t)view + 0x34, (uint32_t)((int32_t)pan0 + delta));
+        Sleep(60);
+        uint32_t rb = sc_rd32((uint64_t)view + 0x34);
+        unsigned char M1[64];
+        memset(M1, 0, sizeof(M1));
+        sc_read((uint64_t)mvPtr, M1, sizeof(M1));
+        bool matCh = (memcmp(M0, M1, sizeof(M0)) != 0);
+        sc_log("[S4c] birim %d (%s): yaz=0x%08X geri=0x%08X matrisDegisti=%d",
+               u, uname[u], (uint32_t)((int32_t)pan0 + delta), rb, matCh ? 1 : 0);
+        sc_wr32((uint64_t)view + 0x34, pan0);   /* geri al */
+        if (matCh) {
+            S4c.ok = 1;
+            snprintf(S4c.why, sizeof(S4c.why), "TUTTU: %s", uname[u]);
+            return;
+        }
+    }
+    S4c.ok = 0;
+    snprintf(S4c.why, sizeof(S4c.why), "hicbir birim kamerayi dondurmedi");
+}
+
+static void sc_S4d(void)
+{
+    if (sc_entN == 0) { S4d.ok = -1; snprintf(S4d.why, sizeof(S4d.why), "S1 liste yok"); return; }
+    uint64_t e = sc_entList[0];
+    uint32_t orig = sc_rd32(e + 0x34);
+    sc_wr32(e + 0x34, orig | 0x4000);
+    uint32_t r0 = sc_rd32(e + 0x34);
+    Sleep(110);
+    uint32_t r1 = sc_rd32(e + 0x34);
+    Sleep(600);
+    uint32_t r60 = sc_rd32(e + 0x34);
+    sc_log("[S4d] ptr=0x%08X orig=0x%08X yaz=0x%08X aninda=0x%08X kare10=0x%08X kare60=0x%08X",
+           (unsigned)(uint32_t)e, orig, orig | 0x4000, r0, r1, r60);
+    if (r60 & 0x4000u) {
+        sc_wr32(e + 0x34, orig);
+        S4d.ok = 1;
+        snprintf(S4d.why, sizeof(S4d.why), "bit 60 kare kalici");
+        return;
+    }
+    /* engine resets: her-kare yazim dene */
+    uint32_t last = r60;
+    for (int i = 0; i < 12; i++) {
+        last = sc_rd32(e + 0x34);
+        sc_wr32(e + 0x34, last | 0x4000);
+        Sleep(60);
+    }
+    last = sc_rd32(e + 0x34);
+    bool held = (last & 0x4000u) != 0;
+    sc_log("[S4d] engine resets -> her-kare yazim; son=0x%08X tuttu=%d", last, held ? 1 : 0);
+    sc_wr32(e + 0x34, orig);
+    S4d.ok = held ? 1 : 0;
+    snprintf(S4d.why, sizeof(S4d.why), "%s", held ? "her-kare yazim tutuyor (whForce)" : "bit tutmuyor");
+}
+
+static int sc_oracle_read(void)
+{
+    HANDLE h = CreateFileA("C:\\zula\\proof_reply.txt", GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                           OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    char b[16];
+    memset(b, 0, sizeof(b));
+    DWORD rd = 0;
+    bool ok = ReadFile(h, b, sizeof(b) - 1, &rd, NULL) != 0;
+    CloseHandle(h);
+    if (!ok || rd <= 0) return 0;
+    if (b[0] == '1') return 1;
+    if (b[0] == '0') return 2;
+    return 0;
+}
+
+static void sc_oracle_prompt(const char* stage, unsigned idx, uint32_t ptr)
+{
+    char b[192];
+    snprintf(b, sizeof(b), "stage=%s idx=%u ptr=0x%08X\r\n", stage, idx, ptr);
+    HANDLE h = CreateFileA("C:\\zula\\proof_prompt.txt", GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return;
+    DWORD wr = 0;
+    WriteFile(h, b, (DWORD)strlen(b), &wr, NULL);
+    CloseHandle(h);
+}
+
+static void sc_S4e(void)
+{
+    if (sc_entN == 0) { S4e.ok = -1; snprintf(S4e.why, sizeof(S4e.why), "S1 liste yok"); return; }
+    int n = sc_entN < 5 ? sc_entN : 5;
+    uint32_t origs[5] = { 0 };
+    for (int i = 0; i < n; i++) {
+        origs[i] = sc_rd32((uint64_t)sc_entList[i] + 0x34);
+        sc_wr32((uint64_t)sc_entList[i] + 0x34, origs[i] | 0x4000);
+    }
+    sc_oracle_prompt("S4e", (unsigned)n, sc_entList[0]);
+    sc_log("[S4e] %d bota 0x4000 yazildi; proof_reply.txt: 1=gorunur 0=gorunmez bekleniyor", n);
+    int rep = 0;
+    for (int t = 0; t < 12 && rep == 0; t++) {
+        Sleep(300);
+        rep = sc_oracle_read();
+    }
+    for (int i = 0; i < n; i++)
+        sc_wr32((uint64_t)sc_entList[i] + 0x34, origs[i]);
+    if (rep == 1) {
+        S4e.ok = 1;
+        snprintf(S4e.why, sizeof(S4e.why), "5/5 bot gorunur (onay alindi)");
+    } else {
+        S4e.ok = 0;
+        snprintf(S4e.why, sizeof(S4e.why), "gorsel onay alinamadi (0/yok)");
+    }
+    sc_log("[S4e] sonuc=%d", rep);
+}
+
+static void sc_S4f(void)
+{
+    if (sc_entN == 0) { S4f.ok = -1; snprintf(S4f.why, sizeof(S4f.why), "S1 liste yok"); return; }
+    uint64_t e = sc_entList[0];
+    for (uint32_t bit = 1u; bit; bit <<= 1) {
+        uint32_t orig = sc_rd32(e + 0x34);
+        sc_wr32(e + 0x34, orig | bit);
+        sc_oracle_prompt("S4f", bit, (uint32_t)e);
+        Sleep(200);
+        int rep = sc_oracle_read();
+        sc_wr32(e + 0x34, orig);
+        if (rep == 1) {
+            S4f.ok = 1;
+            snprintf(S4f.why, sizeof(S4f.why), "gorunen bit=0x%08X (0x4000 varsayimi yanlis)", bit);
+            sc_log("[S4f] gorunen bit=0x%08X", bit);
+            return;
+        }
+    }
+    S4f.ok = 0;
+    snprintf(S4f.why, sizeof(S4f.why), "0x0001..0x80000000 hicbiri gorunmedi");
+}
+
+static const char* sc_okName(int ok)
+{
+    return ok == 1 ? "PASS" : (ok == 0 ? "FAIL" : "SKIP");
+}
+
+static const char* sc_fixFor(const char* stage)
+{
+    if (!strcmp(stage, "S0")) return "surucu/oyun/DLL enjeksiyonu ve acknexVer dogrulanacak";
+    if (!strcmp(stage, "S1")) return "entNextRva (0xAE230) ve ENGINE_VARS/0x273E80 yeniden dogrulanacak";
+    if (!strcmp(stage, "S2")) return "proc_local/me/player cozumu duzeltilecek";
+    if (!strcmp(stage, "S3")) return "hpOff/teamOff yeniden bulunacak (filtre kapali kalir)";
+    if (!strcmp(stage, "S4a")) return "siluet/projeksiyon duzeltilecek";
+    if (!strcmp(stage, "S4b")) return "aimbot hedef secimi duzeltilecek";
+    if (!strcmp(stage, "S4c")) return "kamera birimi sabitlenecek";
+    if (!strcmp(stage, "S4d")) return "bayrak yazim dayanikliligi duzeltilecek";
+    if (!strcmp(stage, "S4e")) return "bayrak gorselligi dogrulanacak (5 bot)";
+    if (!strcmp(stage, "S4f")) return "dogru bayrak biti bulunacak";
+    return "?";
+}
+
+static int cmd_selfcheck(void)
+{
+    DeleteFileA("C:\\zula\\proof_reply.txt");
+    sc_logf = fopen("C:\\zula\\selfcheck.log", "w");
+    sc_log("selfcheck basladi");
+    S0.ok = S1.ok = S2.ok = S3.ok = S4a.ok = S4b.ok = S4c.ok = S4d.ok = S4e.ok = S4f.ok = -1;
+
+    sc_S0();
+    if (S0.ok == 1) sc_S1();
+    if (S0.ok == 1 && S1.ok == 1) sc_S2();
+    if (S0.ok == 1 && S1.ok == 1 && S2.ok == 1) sc_S3();
+
+    /* S4: S3 fail ise sadece whForce (4d/4e/4f) + aimbot unit (4c) */
+    bool s3ok = (S3.ok == 1);
+    if (S0.ok == 1 && S1.ok == 1 && S2.ok == 1) {
+        if (s3ok) {
+            sc_S4a();
+            sc_S4b();
+        } else {
+            S4a.ok = -1; snprintf(S4a.why, sizeof(S4a.why), "SKIP: S3 teamOff/hpOff gecersiz");
+            S4b.ok = -1; snprintf(S4b.why, sizeof(S4b.why), "SKIP: S3 teamOff/hpOff gecersiz");
+            sc_log("[S4a] SKIP (S3 fail)");
+            sc_log("[S4b] SKIP (S3 fail)");
+        }
+        sc_S4c();
+        sc_S4d();
+        if (S4d.ok == 1) {
+            sc_S4e();
+            if (S4e.ok == 0) sc_S4f();
+            else { S4f.ok = -1; snprintf(S4f.why, sizeof(S4f.why), "gerek yok (4e PASS)"); }
+        } else {
+            S4e.ok = -1; snprintf(S4e.why, sizeof(S4e.why), "SKIP: 4d FAIL");
+            S4f.ok = -1; snprintf(S4f.why, sizeof(S4f.why), "SKIP: 4d FAIL");
+        }
+    }
+
+    /* ilk kopuk halka */
+    const char* first = "YOK";
+    const char* fix = "yok";
+    struct { ScSt* r; const char* nm; } all[] = {
+        { &S0, "S0" }, { &S1, "S1" }, { &S2, "S2" }, { &S3, "S3" },
+        { &S4a, "S4a" }, { &S4b, "S4b" }, { &S4c, "S4c" },
+        { &S4d, "S4d" }, { &S4e, "S4e" }, { &S4f, "S4f" }
+    };
+    for (int i = 0; i < 10; i++) {
+        if (all[i].r->ok == 0) { first = all[i].nm; fix = sc_fixFor(first); break; }
+    }
+
+    char block[1400];
+    snprintf(block, sizeof(block),
+             "===== SELFCHECK RAPOR =====\n"
+             "S0 (%s) %s\nS1 (%s) %s\nS2 (%s) %s\nS3 (%s) %s\n"
+             "S4a (%s) %s\nS4b (%s) %s\nS4c (%s) %s\nS4d (%s) %s\nS4e (%s) %s\nS4f (%s) %s\n"
+             "ILK KOPUK HALKA: %s\n"
+             "ONERILEN DUZELTME: %s\n",
+             sc_okName(S0.ok), S0.why, sc_okName(S1.ok), S1.why,
+             sc_okName(S2.ok), S2.why, sc_okName(S3.ok), S3.why,
+             sc_okName(S4a.ok), S4a.why, sc_okName(S4b.ok), S4b.why,
+             sc_okName(S4c.ok), S4c.why, sc_okName(S4d.ok), S4d.why,
+             sc_okName(S4e.ok), S4e.why, sc_okName(S4f.ok), S4f.why,
+             first, fix);
+    sc_log("\n%s", block);
+    if (sc_logf) { fclose(sc_logf); sc_logf = NULL; }
+    if (sc_drv != INVALID_HANDLE_VALUE) { CloseHandle(sc_drv); sc_drv = INVALID_HANDLE_VALUE; }
+    fputs(block, stdout);
+    fflush(stdout);
+    return 0;
+}
+
 /* ================= main ================= */
 int main(int argc, char** argv)
 {
@@ -678,6 +1325,7 @@ int main(int argc, char** argv)
 
     for (int i = 1; i < argc; i++) {
         if (_stricmp(argv[i], "--console") == 0) console = true;
+        else if (_stricmp(argv[i], "--selfcheck") == 0) return cmd_selfcheck();
         else if (_stricmp(argv[i], "--pid") == 0 && i + 1 < argc)
             explicitPid = (DWORD)strtoul(argv[++i], NULL, 10);
     }

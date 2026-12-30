@@ -32,3 +32,29 @@ struct Zctl {
     char     log[64][192];
 };
 #pragma pack(pop)
+
+/* ================= selfcheck halkasi (Local\zula_self) =================
+   DLL (esp_e15_frame sonunda) her karede gunceller; test_inject.exe
+   --selfcheck buradan okur. Zctl'dan AYRI mapping: ctl_kapat/ac yarisi yok. */
+#pragma pack(push, 8)
+#define SELFCTL_MAGIC 0x5A534643u    /* "ZSC" */
+#define SELFCTL_VER   1u
+#define SELFCTL_NAME  L"Local\\zula_self"
+struct SelfCtl {
+    uint32_t magic, ver, pid;
+    uint32_t frameCount;      /* esp_e15_frame / present tikleri */
+    uint32_t espTick;         /* esp_e15_frame sayaci */
+    uint32_t drawnLast;       /* son karede cizilen kutu sayisi */
+    uint32_t entLast;         /* son karedeki gecerli oyuncu entity sayisi */
+    uint32_t boxFrames;       /* kumulatif: kutu cizilen kare sayisi */
+    uint32_t boxCountSum;     /* kumulatif: cizilen kutu toplami */
+    float    boxHSum;         /* kumulatif: kutu boylari toplami (px) */
+    uint32_t aimOkFrames;     /* kumulatif: aim hedef secili kareler */
+    uint32_t aimFovFrames;    /* kumulatif: FOV'da aday olan kareler */
+    uint32_t aimCandLast;     /* son kare FOV aday sayisi */
+    uint32_t localPtr;        /* DLL'in cozdugu yerel oyuncu ptr */
+    uint32_t whWrites;        /* kumulatif bayrak yazma sayisi */
+    uint64_t acknexBase;
+    uint32_t _pad;
+};
+#pragma pack(pop)

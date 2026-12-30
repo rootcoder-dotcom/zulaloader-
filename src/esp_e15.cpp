@@ -13,6 +13,7 @@
 #include <algorithm>
 #include "imgui.h"
 #include "ui_theme.h"
+#include "shared_ctl.h"
 
 extern void esp_e15_get_viewport(float* vx, float* vy, float* vw, float* vh);
 extern volatile bool g_open;
@@ -83,6 +84,9 @@ float g_e15_stat_circle_r = 0.f, g_e15_stat_cross_len = 0.f, g_e15_stat_cross_ga
 float g_e15_stat_h_near = 0.f, g_e15_stat_h_far = 0.f;
 float g_e15_stat_aim_r = 0.f;
 int   g_e15_aim_target_ok = 0;
+
+/* selfcheck kumulatif sayaclari (Local\zula_self icin) */
+static double g_selfBoxHSum = 0.0;
 
 /* ---------------- D1 per-frame instrumentation ---------------- */
 static volatile LONG g_ctr_eng_calls = 0;   /* guarded indirect engine calls */
@@ -2651,6 +2655,7 @@ static void process_entity(E15EntRec& e, const float m[16],
                             colorRgb, through, alphaMul, baseH);
                 t->everDrawn = true;
                 g_e15_drawn++;
+                if (b > t0) g_selfBoxHSum += (double)(b - t0);
             }
         }
     }
@@ -3793,6 +3798,47 @@ static int  g_perfDrawnSum = 0;
 static double g_t_vp = 0.0, g_t_mat = 0.0, g_t_gather = 0.0, g_t_team = 0.0;
 static double g_t_cam = 0.0, g_t_track = 0.0, g_t_proc = 0.0;
 
+/* ---------------- selfcheck counters (Local\zula_self) ---------------- */
+static HANDLE  g_selfH = NULL;
+static SelfCtl* g_self = NULL;
+static uint32_t g_selfBoxFrames = 0;
+static uint32_t g_selfBoxCount = 0;
+static uint32_t g_selfAimOkFrames = 0;
+static uint32_t g_selfAimFovFrames = 0;
+
+static void self_publish(void)
+{
+    if (!g_self) {
+        if (g_selfH) return;   /* once failed: do not retry every frame */
+        g_selfH = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, SELFCTL_NAME);
+        if (!g_selfH) {
+            g_selfH = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL,
+                                         PAGE_READWRITE, 0, sizeof(SelfCtl),
+                                         SELFCTL_NAME);
+            if (!g_selfH) return;
+        }
+        g_self = (SelfCtl*)MapViewOfFile(g_selfH, FILE_MAP_ALL_ACCESS, 0, 0,
+                                         sizeof(SelfCtl));
+        if (!g_self) { CloseHandle(g_selfH); g_selfH = NULL; return; }
+        g_self->magic = SELFCTL_MAGIC;
+        g_self->ver   = SELFCTL_VER;
+        g_self->pid   = (uint32_t)GetCurrentProcessId();
+        g_self->acknexBase = g_base;
+    }
+    g_self->frameCount++;
+    g_self->espTick++;
+    g_self->drawnLast  = (uint32_t)g_e15_drawn;
+    g_self->entLast    = (uint32_t)g_entN;
+    g_self->boxFrames  = g_selfBoxFrames;
+    g_self->boxCountSum = g_selfBoxCount;
+    g_self->boxHSum    = (float)g_selfBoxHSum;
+    g_self->aimOkFrames = g_selfAimOkFrames;
+    g_self->aimFovFrames = g_selfAimFovFrames;
+    g_self->aimCandLast = (uint32_t)g_e15_stat_aim;
+    g_self->localPtr   = g_localPtr;
+    g_self->whWrites   = (uint32_t)g_e15_writes;
+}
+
 void esp_e15_frame(void)
 {
     double t0 = e15_now_us();
@@ -3941,6 +3987,15 @@ void esp_e15_frame(void)
         g_perfWritePrev = g_e15_writes;
         g_perfDrawnSum = 0;
     }
+
+    /* selfcheck counters (Local\zula_self) */
+    if (g_e15_drawn > 0) g_selfBoxFrames++;
+    g_selfBoxCount += (uint32_t)g_e15_drawn;
+    if (cfg.aim) {
+        if (g_e15_stat_aim > 0) g_selfAimFovFrames++;
+        if (g_e15_aim_target_ok) g_selfAimOkFrames++;
+    }
+    self_publish();
 }
 
 void esp_e15_device_reset(void)

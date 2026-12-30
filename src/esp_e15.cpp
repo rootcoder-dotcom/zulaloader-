@@ -415,6 +415,8 @@ enum {
     SEH_VEC_FOR_ENT,
     SEH_ENT_GETVERTEX,
     SEH_ENT_NEXTVERTEX,
+    SEH_VEC_MIN,
+    SEH_VEC_MAX,
     SEH_KIND_N
 };
 
@@ -422,7 +424,7 @@ static const char* kSehName[SEH_KIND_N] = {
     "ent_next", "vec_to_screen", "c_trace", "proc_local",
     "ent_bones", "ent_boneparent", "vec_for_bone", "vec_for_vertex",
     "ent_vertices", "ent_frames", "ent_skins", "vec_for_ent",
-    "ent_getvertex", "ent_nextvertex"
+    "ent_getvertex", "ent_nextvertex", "vec_for_min", "vec_for_max"
 };
 static int  g_seh_consec[SEH_KIND_N];
 static bool g_seh_off[SEH_KIND_N];
@@ -461,6 +463,8 @@ typedef float  (__cdecl *pfn_ent_var)(void*);
 typedef float* (__cdecl *pfn_vec_for_ent)(float*, void*);
 typedef float* (__cdecl *pfn_ent_getvertex)(void*, float);
 typedef float* (__cdecl *pfn_ent_nextvertex)(void*);
+typedef float* (__cdecl *pfn_vec_for_min)(float*, void*);
+typedef float* (__cdecl *pfn_vec_for_max)(float*, void*);
 
 static pfn_ent_next       g_ent_next = NULL;
 static pfn_vec_to_screen  g_vec_to_screen = NULL;
@@ -476,6 +480,8 @@ static pfn_ent_var        g_ent_skins = NULL;
 static pfn_vec_for_ent    g_vec_for_ent = NULL;
 static pfn_ent_getvertex  g_ent_getvertex = NULL;
 static pfn_ent_nextvertex g_ent_nextvertex = NULL;
+static pfn_vec_for_min    g_vec_for_min = NULL;
+static pfn_vec_for_max    g_vec_for_max = NULL;
 
 struct E15ExpDef { const char* name; unsigned rva; };
 static const E15ExpDef k_exp[] = {
@@ -492,7 +498,9 @@ static const E15ExpDef k_exp[] = {
     { "ent_frames",      0xAF000u },
     { "ent_skins",       0xAF020u },
     { "ent_getvertex",   0xAEB00u },
-    { "ent_nextvertex",  0xAEED0u }
+    { "ent_nextvertex",  0xAEED0u },
+    { "vec_for_min",     0xAAD70u },
+    { "vec_for_max",     0xAADA0u }
 };
 
 static FARPROC exp_resolve(HMODULE hm, const char* name, unsigned rva)
@@ -528,6 +536,8 @@ static void exports_resolve(HMODULE hm)
     g_ent_skins      = (pfn_ent_var)exp_resolve(hm, k_exp[11].name, k_exp[11].rva);
     g_ent_getvertex  = (pfn_ent_getvertex)exp_resolve(hm, k_exp[12].name, k_exp[12].rva);
     g_ent_nextvertex = (pfn_ent_nextvertex)exp_resolve(hm, k_exp[13].name, k_exp[13].rva);
+    g_vec_for_min    = (pfn_vec_for_min)exp_resolve(hm, k_exp[14].name, k_exp[14].rva);
+    g_vec_for_max    = (pfn_vec_for_max)exp_resolve(hm, k_exp[15].name, k_exp[15].rva);
     e15_log("[E15][EXPORT] ent_scale YOK (exports.txt: yalniz ent_bonescale)");
 }
 
@@ -663,6 +673,28 @@ static bool safe_ent_nextvertex(float out[3], void* ent)
     __try {
         out[0] = r[0]; out[1] = r[1]; out[2] = r[2];
     } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+    return isfinite(out[0]) && isfinite(out[1]) && isfinite(out[2]);
+}
+
+static bool safe_vec_for_min(float out[3], void* ent)
+{
+    if (!g_vec_for_min || g_seh_off[SEH_VEC_MIN]) return false;
+    InterlockedIncrement(&g_ctr_eng_calls);
+    out[0] = out[1] = out[2] = 0.f;
+    __try { g_vec_for_min(out, ent); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { seh_note_fail(SEH_VEC_MIN); return false; }
+    seh_note_ok(SEH_VEC_MIN);
+    return isfinite(out[0]) && isfinite(out[1]) && isfinite(out[2]);
+}
+
+static bool safe_vec_for_max(float out[3], void* ent)
+{
+    if (!g_vec_for_max || g_seh_off[SEH_VEC_MAX]) return false;
+    InterlockedIncrement(&g_ctr_eng_calls);
+    out[0] = out[1] = out[2] = 0.f;
+    __try { g_vec_for_max(out, ent); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { seh_note_fail(SEH_VEC_MAX); return false; }
+    seh_note_ok(SEH_VEC_MAX);
     return isfinite(out[0]) && isfinite(out[1]) && isfinite(out[2]);
 }
 
@@ -2019,6 +2051,25 @@ static void measure_entity(E15EntRec& e, E15Trk* t, const float m[16],
         }
     }
     g_pt_sample_us += e15_now_us() - s0;
+
+    /* Fallback: engine AABB (vec_for_min/max) when mesh vertex/bone collection
+       yields nothing. Reuses the same projection + MAD rect path below. */
+    if (pts->n < 4 && (g_vec_for_min || g_vec_for_max)) {
+        float mn[3] = { 0, 0, 0 }, mx[3] = { 0, 0, 0 };
+        bool mnOk = safe_vec_for_min(mn, (void*)(uintptr_t)e.ptr);
+        bool mxOk = safe_vec_for_max(mx, (void*)(uintptr_t)e.ptr);
+        if (mnOk && mxOk && mx[0] >= mn[0] && mx[1] >= mn[1] && mx[2] >= mn[2]) {
+            pts->n = 0;
+            for (int c = 0; c < 8; c++) {
+                float x = (c & 1) ? mx[0] : mn[0];
+                float yu = (c & 2) ? mx[1] : mn[1];
+                float z = (c & 4) ? mx[2] : mn[2];
+                pts_add(pts, x, z, yu);   /* -> wp (X, Z, Y_up) */
+            }
+            out->path = E15_PATH_VERTEX;
+        }
+    }
+
     out->cand = pts->n;
     if (pts->n < 4) return;
 
